@@ -768,7 +768,7 @@ cmd_virt() {
     upstream
     command -v virsh >/dev/null || die "install libvirt and virt-manager first: omarchy pkg add libvirt virt-manager"
     img="$(resolve_image "${2:-}")"
-    local qemu dir="$IMAGES/vms/$name" port major; qemu="$(sb_qemu)"
+    local qemu dir="$IMAGES/vms/$name" port major serial; qemu="$(sb_qemu)"
     # macOS 27 guests ($dir/guest_major >= 27) need the 27-patched QEMU (0005-0007) and
     # the 27-era AVPBooter; see docs/graphics.md "macOS 27 updates".
     major="$(cat "$dir/guest_major" 2>/dev/null || echo 0)"
@@ -780,7 +780,17 @@ cmd_virt() {
         mkdir -p "$dir"
         for f in disk.img aux.img.trimmed vm.json; do cp --reflink=auto "$img/guest/$f" "$dir/$f"; chmod u+w "$dir/$f"; done
         [ -e "$dir/guest_user" ] || echo "$GUEST_USER" > "$dir/guest_user"
+        # A factory-model (v2) restore keeps the serial it has natively in
+        # guest/serial (the installer's --hardware-model factory); it becomes
+        # QEMU's serial= (libvirt-domain.py).
+        [ -s "$img/guest/serial" ] && install -m 600 "$img/guest/serial" "$dir/serial"
         ok "$name: disk cloned from $(basename "$img")"
+    fi
+    # Setup layers drop guest/serial; Virtualization.framework derives it from
+    # the ECID, so a v2 VM without one gets the same value (share/vz-serial.py).
+    # A legacy (v1) restore keeps QEMU's placeholder.
+    if [ ! -s "$dir/serial" ] && serial="$(python3 -I "$SHARE/vz-serial.py" "$dir/vm.json" 2>/dev/null)"; then
+        (umask 077; echo "$serial" > "$dir/serial"); ok "$name: native serial recorded in $dir/serial"
     fi
     # What the current definition (if any) has, to carry over on a redefine.
     local old_xml icd

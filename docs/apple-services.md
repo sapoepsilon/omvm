@@ -44,6 +44,20 @@ Mac: `omarchy-macos-vm apple-services import old-root|SRC`, then
 `omarchy-macos-vm apple-services enable` per VM (omarchy-mac-pkgs
 `omarchy-macos-vm/README.md`). They cannot ship in a package.
 
+The guest itself must be a **factory-model restore**: the restore image's own
+`VZMacHardwareModel` (DataRepresentationVersion 2) and its native serial. A
+guest restored with the forced version-1 model (the installer's and upstream
+`macos-restore.sh tahoe`'s default, which plain KVM needs) has strong identity
+disabled and QEMU's placeholder serial `1234`: it provisions anisette and passes
+host BAA signing, then Apple answers HTTP 403 at fetchAuthMode/SRP. Make one with
+`omarchy-macos-vm-restore run --hardware-model factory` (omarchy-mac-installer),
+which also writes the serial to the bundle's `guest/serial`. `omvm virt` copies
+it to `VMDIR/serial` (QEMU's `serial=`); for a v2 `vm.json` without one it
+derives the same value from the ECID, as Virtualization.framework does
+([`share/vz-serial.py`](../share/vz-serial.py)). A v2 guest cannot boot under
+plain QEMU (its data volume is keyed to the host identity), so its setup boots
+need the identity QEMU too.
+
 A VM whose libvirt definition already has `identity=on` (defined before this
 was opt-in) keeps it: its next `omvm virt NAME` writes the flag file for it. The
 root admission gate of the [Linux helpers](apple-helpers.md) runs only once those
