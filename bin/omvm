@@ -486,11 +486,40 @@ cmd_ingest() {
 }
 
 # ---------------------------------------------------------------- setup
+# A factory-model (v2) restore boots only with the identity device and its
+# native serial, and only with Apple's vendor capability on its disks (its data
+# volume stays unencrypted under QEMU). Setup's headless boots go through
+# upstream's launcher, so they get share/qemu-v2.sh as QEMU_BIN, which adds
+# both to the launcher's arguments and runs the identity-enabled QEMU.
+v2_setup_env() { # BUNDLE_DIR: no-op for a legacy (v1) restore
+    local img="$1" serial aq provider
+    serial="$(cat "$img/guest/serial" 2>/dev/null || python3 -I "$SHARE/vz-serial.py" "$img/guest/vm.json" 2>/dev/null)" || return 0
+    [ -n "$serial" ] || return 0
+    aq="$(cfg OMVM_APPLE_QEMU "$APPLE_QEMU")"
+    [ -x "$aq" ] || die "$(basename "$img") is a factory-model (v2) restore: it needs the identity-enabled QEMU at $aq (omarchy-macos-vm apple-services import)"
+    export OMVM_V2_QEMU="$aq" OMVM_V2_SERIAL="$serial" QEMU_BIN="$SHARE/qemu-v2.sh"
+    export OMVM_MAILBOX=1 ID_SELFDESC=1 ID_S3=1 ID_BLEN64=1 ID_BO4=1
+    provider="${XDG_CONFIG_HOME:-$HOME/.config}/omvm/apple-services/identity-provider.json"
+    if [ -f "$provider" ]; then
+        eval "$(python3 -I - "$provider" <<'PY'
+import json, os, shlex, sys
+p = sys.argv[1]; d = json.load(open(p)); base = os.path.dirname(p)
+for k, v in (("certificate_chain", "OMVM_IDENTITY_CERT_CHAIN"), ("public_key", "OMVM_IDENTITY_PUBLIC_KEY"),
+             ("trust_root", "OMVM_IDENTITY_TRUST_ROOT")):
+    print(f"export {v}={shlex.quote(os.path.abspath(os.path.join(base, d[k])))}")
+print(f"export OMVM_IDENTITY_SIGNER={shlex.quote(d['socket'])}")
+PY
+)"
+    fi
+    warn "$(basename "$img"): factory-model (v2) restore, setup boots use the identity QEMU with apple-vendor-cap"
+}
+
 cmd_setup() {
     need_hw; upstream; guest_env; headless_env
     test -f "$KEY" || ssh-keygen -q -t ed25519 -N '' -C omvm -f "$KEY"
     local src="$IMAGES/$BUNDLE-restore" v0="$IMAGES/$BUNDLE-v0" v1="$IMAGES/$BUNDLE-v1" v2="$IMAGES/$BUNDLE-v2"
     test -d "$src" || die "no restored bundle: run 'omvm ingest' first"
+    v2_setup_env "$src"
     test -e /sys/module/kvm/parameters/emulate_nisv_ldst || die "boot the patched kernel first (omvm doctor)"
     if [ -z "$GUEST_USER" ] && test -d "$v0"; then
         GUEST_USER="$LEGACY_GUEST_USER"   # made before the account was configurable
@@ -784,6 +813,14 @@ cmd_virt() {
         # guest/serial (the installer's --hardware-model factory); it becomes
         # QEMU's serial= (libvirt-domain.py).
         [ -s "$img/guest/serial" ] && install -m 600 "$img/guest/serial" "$dir/serial"
+        # A v2 guest's data volume, first booted here, stays unencrypted (no
+        # VZ keystore under QEMU), which its kernel refuses ("unencrypted data
+        # volume is not allowed") unless the disks carry Apple's vendor
+        # capability (transport encryption off). Only set for a new VM: turning
+        # it on for a guest that booted without it loses its protected data.
+        if python3 -I "$SHARE/vz-serial.py" "$dir/vm.json" >/dev/null 2>&1; then
+            touch "$dir/apple_vendor_cap"; ok "$name: v2 hardware model, apple-vendor-cap on"
+        fi
         ok "$name: disk cloned from $(basename "$img")"
     fi
     # Setup layers drop guest/serial; Virtualization.framework derives it from

@@ -44,19 +44,32 @@ Mac: `omarchy-macos-vm apple-services import old-root|SRC`, then
 `omarchy-macos-vm apple-services enable` per VM (omarchy-mac-pkgs
 `omarchy-macos-vm/README.md`). They cannot ship in a package.
 
-The guest itself must be a **factory-model restore**: the restore image's own
-`VZMacHardwareModel` (DataRepresentationVersion 2) and its native serial. A
-guest restored with the forced version-1 model (the installer's and upstream
-`macos-restore.sh tahoe`'s default, which plain KVM needs) has strong identity
-disabled and QEMU's placeholder serial `1234`: it provisions anisette and passes
-host BAA signing, then Apple answers HTTP 403 at fetchAuthMode/SRP. Make one with
+A **factory-model restore** (the restore image's own `VZMacHardwareModel`,
+DataRepresentationVersion 2, with its native serial) is supported but is not,
+by itself, enough for sign-in. Make one with
 `omarchy-macos-vm-restore run --hardware-model factory` (omarchy-mac-installer),
-which also writes the serial to the bundle's `guest/serial`. `omvm virt` copies
-it to `VMDIR/serial` (QEMU's `serial=`); for a v2 `vm.json` without one it
-derives the same value from the ECID, as Virtualization.framework does
-([`share/vz-serial.py`](../share/vz-serial.py)). A v2 guest cannot boot under
-plain QEMU (its data volume is keyed to the host identity), so its setup boots
-need the identity QEMU too.
+which writes the serial to the bundle's `guest/serial`. `omvm virt` copies it to
+`VMDIR/serial` (QEMU's `serial=`); for a v2 `vm.json` without one it derives the
+same value from the ECID, as Virtualization.framework does
+([`share/vz-serial.py`](../share/vz-serial.py)).
+
+Under QEMU a v2 guest has no Virtualization.framework keystore, so its data
+volume stays unencrypted and its kernel panics with "unencrypted data volume is
+not allowed", with or without the identity device. Booting it needs Apple's
+vendor capability on both disks (`apple-vendor-cap=on`, transport encryption
+off): `omvm virt` writes `VMDIR/apple_vendor_cap` for a new v2 VM, and
+`omvm setup` runs its headless boots through
+[`share/qemu-v2.sh`](../share/qemu-v2.sh) (identity QEMU, `identity=on`, the
+native serial and the vendor capability). Never add the vendor capability to a
+guest that already booted without it (its data-protected files become
+unreadable).
+
+Tested 2026-11-21 on Omarchy Dev: a fresh 26.4 (25E246) factory restore,
+`VirtualMac2,1` with its native serial, its own enrolled FairPlay helper
+(READY), provisions anisette (non-empty `adi.pb`) and passes `VMHostBAASigning`,
+but a fake `@example.com` sign-in still gets HTTP 403 at fetchAuthMode
+(`AKAuthenticationError -7029`), the same as the forced v1 guest. The hardware
+model and the serial are therefore not the cause of the 403.
 
 A VM whose libvirt definition already has `identity=on` (defined before this
 was opt-in) keeps it: its next `omvm virt NAME` writes the flag file for it. The

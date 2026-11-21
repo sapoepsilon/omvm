@@ -64,7 +64,9 @@ omvm_guest_login() {
         sudo -n defaults write "$f" SkipCloudSetup -bool true
         sudo -n defaults write "$f" SkipSiriSetup -bool true
         sudo -n defaults write "$f" SkipPrivacySetup -bool true
-        sudo -n chmod 644 "$f.plist"
+        # A v2 (factory model) guest can leave the plist unwritten here; the
+        # per-user keys above still skip the panes, so this stays best effort.
+        if sudo -n test -e "$f.plist"; then sudo -n chmod 644 "$f.plist"; fi
     done
 
     # Answer the "Update Mac Automatically" question for it: this guest is
