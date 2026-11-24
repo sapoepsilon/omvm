@@ -282,7 +282,7 @@ upstream() {
     git -C "$UPSTREAM" checkout -q "$UPSTREAM_REF"
 }
 
-latest_image() { ls -d "$IMAGES/$BUNDLE"-v* 2>/dev/null | sort -V | tail -1; }
+latest_image() { ls -d "$IMAGES/$BUNDLE"-v* 2>/dev/null | sort -V | tail -1 || true; }
 
 guest_env() {
     local booter
@@ -312,7 +312,7 @@ headless_env() {
 cmd_doctor() {
     local fails=0
     say "omvm $VERSION host check"
-    local soc; soc="$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null | awk '{print $2}')"
+    local soc; soc="$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null | awk '{print $2}' || true)"
     if [ "$(uname -m)" = aarch64 ] && hw_supported; then
         ok "supported Apple Silicon: $soc"
     elif [ "$(uname -m)" = aarch64 ] && grep -qs 'apple,arm-platform' /proc/device-tree/compatible; then
@@ -406,7 +406,7 @@ PY
         ls "$dir"/$KPKG-*.pkg.tar.*
         ;;
     install)
-        local pkg; pkg="$(ls "$DATA"/kernel/$KPKG-*.pkg.tar.* 2>/dev/null | tail -1)"
+        local pkg; pkg="$(ls "$DATA"/kernel/$KPKG-*.pkg.tar.* 2>/dev/null | tail -1 || true)"
         test -n "$pkg" || die "build it first: omvm kernel build"
         say "pinning m1n1 device trees to the stock kernel"
         if grep -qs dtb_overlays_kernel_modules /usr/lib/omarchy-mac/boot/dtb-overlays.sh; then
@@ -1175,7 +1175,7 @@ cmd_mode() {
         scr="$(local_screen)" || die "$n: screen unknown (set OMVM_LOCAL_RESOLUTION and OMVM_LOCAL_REFRESH)"
         [ -f "$(local_icd)" ] || die "no Mesa with Wayland WSI at $(local_icd) (docs/graphics.md, \"Local window\")"
         export WAYLAND_DISPLAY="$wl" XDG_RUNTIME_DIR="$xdg"
-        export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "$xdg/hypr" 2>/dev/null | head -1)}"
+        export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "$xdg/hypr" 2>/dev/null | head -1 || true)}"
     fi
     local backup="$IMAGES/vms/$n/domain-$cur-$(date +%Y%m%d-%H%M%S).xml"
     mkdir -p "$(dirname "$backup")"; "${VIRSH[@]}" dumpxml --inactive "$n" > "$backup"
@@ -1192,7 +1192,7 @@ cmd_mode() {
     fi
     echo "    previous definition: $backup"
 }
-vm_mode_res() { "${VIRSH[@]}" dumpxml --inactive "$1" | grep -o 'apple-gfx-mmio.resolution=[^"'"'"']*' | cut -d= -f2; }
+vm_mode_res() { "${VIRSH[@]}" dumpxml --inactive "$1" | grep -o 'apple-gfx-mmio.resolution=[^"'"'"']*' | cut -d= -f2 || true; }
 
 # ---------------------------------------------------------------- show
 # Bring a virt VM to the front: reims-vgpu's window in local mode, a VNC viewer in
@@ -1200,7 +1200,7 @@ vm_mode_res() { "${VIRSH[@]}" dumpxml --inactive "$1" | grep -o 'apple-gfx-mmio.
 # The "macOS" launcher entry and Ctrl+Alt+M (share/hypr-macos-vm.lua) run this.
 hypr_env() {
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1)}"
+    export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1 || true)}"
 }
 window_of() { # CLASS-REGEX -> address of the first window whose class matches
     hyprctl clients -j 2>/dev/null | jq -r --arg re "$1" 'first(.[] | select(.class | test($re; "i")) | .address) // empty'
@@ -1455,7 +1455,7 @@ cmd_usb() {
 }
 
 cmd_list()   { ls "$UPSTREAM/artifacts/runs" 2>/dev/null || true; }
-cmd_images() { ls -d "$IMAGES"/*/ 2>/dev/null | xargs -rn1 basename; }
+cmd_images() { ls -d "$IMAGES"/*/ 2>/dev/null | xargs -rn1 basename || true; }
 
 case "${1:-help}" in
 __priv)

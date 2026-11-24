@@ -6,3 +6,4 @@ artifacts/
 *.img
 vm.json
 __pycache__/
+.DS_Store
