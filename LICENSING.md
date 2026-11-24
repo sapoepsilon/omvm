@@ -6,25 +6,31 @@ option) any later version (`GPL-2.0-or-later`); the full text is in
 code derived from other projects, and things omvm deliberately does not
 include.
 
-## Not in this repository: the PAC kernel patch (unlicensed)
+## Not in this repository: the KVM kernel patches (GPL-2.0 / public domain)
 
-`omvm kernel build` needs two Linux patches. omvm does not include either of
-them. At build time it clones
+`omvm` does not bundle Linux kernel patches in this repository. Two small ARM64
+KVM changes are needed to boot macOS guests on Apple M1/M2:
+
+1. **MMIO load/store-immediate NISV abort emulation** (`GPL-2.0-only`, aquarat).
+2. **Apple PAuth virtualization state under VHE** (`GPL-2.0-only`, aquarat's
+   independent implementation). Anees Iqbal's (steelbrain) earlier PAC VM-key
+   patch in
+   [steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64)
+   was originally unlicensed, which previously blocked kernel packaging; on
+   2026-11-11 he placed it in the public domain in
+   [steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1).
+
+The packaged side kernel (`linux-aurora-vmapple`, in `omarchy-mac-pkgs`) builds
+from `sapoepsilon/linux-aurora` branch `vmapple/kvm-macos-guest`, which carries
+aquarat's two GPL-2.0 commits. When building locally with `omvm kernel build`,
+`omvm` still fetches the pinned upstream checkout
 [aquarat/apple-macos-arm64-vm-guest](https://github.com/aquarat/apple-macos-arm64-vm-guest)
-and concatenates them from that checkout (`bin/omvm`, `cmd_kernel`):
+and applies its two patches at build time (`bin/omvm`, `cmd_kernel`).
 
-| Patch (in the upstream checkout) | Licence |
+| Patch / commit | Licence |
 | --- | --- |
-| `patches/linux-7.1.13-vmapple-pac-vmkey.patch` | **None.** Anees Iqbal's (steelbrain) work, rebased to Linux 7.1.13 by aquarat; all rights reserved |
-| `patches/linux-7.1.13-kvm-nisv-ldst.patch` | GPL-2.0 (Linux) |
-
-The PAC patch comes from
-[steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64),
-which has no licence. A licence has been requested in
-[steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1).
-Until one is granted, omvm will not copy that patch into this repository, and
-no prebuilt kernel package is offered. The kernel you build stays on your
-machine.
+| `KVM: arm64: Handle Apple PAuth virtualization state under VHE` (aquarat, `linux-aurora-vmapple`) | GPL-2.0-only (steelbrain's original is public domain since 2026-11-11, `steelbrain#1`) |
+| `KVM: arm64: Emulate MMIO load/store-immediate aborts without a syndrome` (aquarat) | GPL-2.0-only |
 
 ## Patches to other projects
 
@@ -37,8 +43,13 @@ project's licence:
 | `patches/graphics/qemu/0001-vmapple-on-KVM-Asahi-port-aquarat-qemu-reims-vgpu-c6.patch` | [steelbrain/qemu-reims-vgpu](https://github.com/steelbrain/qemu-reims-vgpu) (QEMU) | GPL-2.0-or-later |
 | `patches/graphics/qemu/0002-hw-vmapple-virtio-blk-drop-the-macOS-27-vendor-capab.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
 | `patches/graphics/qemu/0003-hw-display-apple-gfx-headless-displays-follow-the-UI.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
-| `patches/graphics/reims-vgpu/0001-asahi-honeykrisp-host.patch` | [steelbrain/reims-vgpu](https://github.com/steelbrain/reims-vgpu) | GPL-2.0-or-later OR LGPL-3.0-or-later |
-| `patches/graphics/metal2vulkan/0001-dma-buf-importer-without-host-pointer.patch` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan) | GPL-2.0-or-later OR LGPL-3.0-or-later |
+| `patches/graphics/qemu/0004-hw-vmapple-virtio-blk-apple-vendor-cap-property-defa.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
+| `patches/graphics/qemu/0005-hw-vmapple-bdif-implement-backdoor-disk-writes-macOS.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
+| `patches/graphics/qemu/0006-hw-vmapple-virtio-blk-ascending-capabilities-without.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
+| `patches/graphics/qemu/0007-hw-audio-virtio-snd-pci-x-ascending-capabilities-for.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
+| `patches/usb/0001-hw-usb-hcd-xhci-IOC-event-after-a-short-packet.patch` | steelbrain/qemu-reims-vgpu (QEMU) | GPL-2.0-or-later |
+| `patches/graphics/reims-vgpu/0001`–`0003` | [steelbrain/reims-vgpu](https://github.com/steelbrain/reims-vgpu) | GPL-2.0-or-later OR LGPL-3.0-or-later |
+| `patches/graphics/metal2vulkan/0001`–`0004` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan) | GPL-2.0-or-later OR LGPL-3.0-or-later |
 
 `qemu/0001` is a port, not new work: it rebases the vmapple-on-KVM changes from
 [aquarat/qemu-reims-vgpu](https://github.com/aquarat/qemu-reims-vgpu)

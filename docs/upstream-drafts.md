@@ -14,15 +14,17 @@ Omarchy's own guidelines decide where each piece goes (research of 2026-11-07):
   then a PR against `main`.
 - **omacom/omarchy-pkgs**: one package per PR, from `master`, with every source
   pinned.
-- **Blocker for packaging the kernel:** the PAC VM-key patch is steelbrain's
-  work and has no licence (all rights reserved). See
-  [steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1),
-  still open. Until he licenses it, no Omarchy package can ship it. omvm gets
-  around this by downloading the patch on the user's machine at build time.
+- **Historical blocker for packaging the kernel (resolved 2026-11-11):** at the
+  time these drafts were written (2026-11-07), steelbrain's PAC VM-key patch had
+  no licence ([steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1)).
+  On 2026-11-11 steelbrain placed that work into the public domain, and aquarat
+  wrote an independent GPL-2.0 VHE PAuth implementation now carried in
+  `sapoepsilon/linux-aurora` (`vmapple/kvm-macos-guest`) for
+  `linux-aurora-vmapple`. See [LICENSING.md](../LICENSING.md).
 
-So the plan is: (1) publish omvm as a standalone repo and an AUR package,
-(2) open a Discussion in omarchy, (3) open a proposal issue in
-omarchy-mac-pkgs. A kernel PR waits until the patch licence is resolved.
+The original posting plan below is preserved as historical context: (1) publish
+omvm as a standalone repo and an AUR package, (2) open a Discussion in omarchy,
+(3) open a proposal issue in omarchy-mac-pkgs.
 
 ---
 

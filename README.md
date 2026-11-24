@@ -89,12 +89,18 @@ Xcode 27.2
 - **Sound:** the guest has a virtio-snd card ("Apple Virtual Sound Device") on the host's
   PipeWire: macOS output plays through the laptop's speakers (a stream named after the VM),
   and its input records from the host's default microphone.
-- **Apple Account sign-in:** an experimental Linux SEP/FairPlay bridge completed
-  sign-in in the existing test VM and a newly restored VM with a new identity.
-  The existing VM's account also survived a guest restart. The bridge is not yet
-  part of the normal installer; [automatic helper startup is planned](docs/TODO.md).
-  Recovery after a Linux host/helper restart and complete encrypted iCloud
-  syncing remain unverified. See the [work log](docs/log.md) for the tested scope.
+- **Basic tier (default, `OMVM_TIER=basic`):** runs KVM `vmapple`,
+  `host-passthrough` CPU, `reims-vgpu`/`metal2vulkan`/Honeykrisp GPU, NAT
+  networking, USB input, and PipeWire audio with `qemu-vmapple`. Supports both
+  legacy (v1) and factory-model (v2) restores with zero SEP signer, Apple
+  certificate, `omvm-uid1-provider`, FairPlay, or `OMVM_APPLE_QEMU`
+  dependencies.
+- **Apple Account sign-in (opt-in alpha tier, `OMVM_TIER=apple-services`):** an
+  isolated experimental Linux SEP/FairPlay bridge completed sign-in in the
+  existing test VM and a newly restored VM with a new identity; opt a VM in with
+  `omvm virt NAME --experimental-apple-services`. The bridge is not required for
+  basic VMs and is not part of the default profile; see
+  [docs/apple-services.md](docs/apple-services.md) and the [work log](docs/log.md).
 
 ## Requirements
 
@@ -193,11 +199,11 @@ know about the second kernel.
   patches and third-party code it carries and their licences. The upstream
   code it fetches has its own licences: see upstream's
   [LICENSING.md](https://github.com/aquarat/apple-macos-arm64-vm-guest/blob/master/LICENSING.md).
-  In particular, the PAC kernel patch is steelbrain's work and is
-  **unlicensed** (a licence was requested in
-  [steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1)).
-  That's why omvm downloads it at build time instead of including it, and why
-  no prebuilt kernel package is offered.
+  The earlier PAC kernel patch licensing blocker is resolved: steelbrain placed
+  his original work in the public domain on 2026-11-11
+  ([steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1)),
+  and `linux-aurora-vmapple` uses aquarat's independent GPL-2.0 VHE PAuth
+  implementation alongside the GPL-2.0 NISV MMIO patch.
 - Apple's licence (§2K) forbids redistributing its boot ROM and firmware, and
   the Xcode agreement (§2.7) forbids redistributing Xcode. Never publish guest
   disk images.

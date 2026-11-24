@@ -50,25 +50,45 @@ mac = "52:54:00:%02x:%02x:%02x" % tuple(dom_uuid.bytes[:3])
 xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 AUDIODEV = f"pipewire,id=snd0,out.stream-name={name},in.stream-name={name}"
 
-# Experimental Apple services (Apple Account, iMessage; docs/apple-services.md):
-# QEMU's identity device, the AVP config mailbox it needs, the identity-payload
-# switches and the optional SEP identity provider. Off unless the VM opted in:
-# VMDIR/apple_services exists (`omvm virt NAME --experimental-apple-services`
-# writes it) or OMVM_APPLE_SERVICES=1; OMVM_APPLE_SERVICES=0 forces it off.
-_apple_env = os.environ.get("OMVM_APPLE_SERVICES", "")
-apple = _apple_env == "1" or (_apple_env != "0" and os.path.exists(f"{vmdir}/apple_services"))
+# Profile tier (OMVM_TIER):
+#   basic          (default) KVM vmapple, host-passthrough CPU, reims-vgpu /
+#                  metal2vulkan / Honeykrisp GPU, NAT networking, USB input,
+#                  PipeWire audio; ZERO SEP, UID1, FairPlay, or Apple identity
+#                  devices, properties, or environment variables.
+#   apple-services experimental opt-in Apple-services alpha tier
+#                  (docs/apple-services.md): QEMU's identity device
+#                  (identity=on, serial/mlb), AVP config mailbox, ID_* payload
+#                  switches, optional FairPlay relay and SEP identity provider.
+# Opt-in: OMVM_TIER=apple-services, OMVM_APPLE_SERVICES=1, or VMDIR/apple_services
+# (written by `omvm virt NAME --experimental-apple-services`). Explicit
+# OMVM_TIER=basic or OMVM_APPLE_SERVICES=0 always forces basic tier.
+_tier_env = os.environ.get("OMVM_TIER", "").strip()
+if _tier_env and _tier_env not in ("basic", "apple-services"):
+    sys.exit(f"libvirt-domain.py: invalid OMVM_TIER={_tier_env!r} (expected 'basic' or 'apple-services')")
+_apple_env = os.environ.get("OMVM_APPLE_SERVICES", "").strip()
+if _tier_env == "basic" or _apple_env == "0":
+    tier = "basic"
+elif _tier_env == "apple-services" or _apple_env == "1" or os.path.exists(f"{vmdir}/apple_services"):
+    tier = "apple-services"
+else:
+    tier = "basic"
+apple = tier == "apple-services"
+if not apple and "omvm-apple-services" in qemu:
+    sys.exit("libvirt-domain.py: basic tier must not use identity QEMU (omvm-apple-services); "
+             "use qemu-vmapple or OMVM_TIER=apple-services")
 apple_machine = ",identity=on" if apple else ""
 
 # The SysCfg serial and MLB Apple personalised this VM with, if known. Both are
-# plain files beside the image so the values stay out of this script; without
-# them QEMU falls back to its placeholders (serial 1234, no MLB).
+# machine properties of the identity-enabled QEMU only (plain qemu-vmapple has
+# neither property, and basic tier emits zero Apple identity arguments).
 identity_args = ""
-for prop, fname in (("serial", "serial"), ("mlb", "mlb")):
-    path = os.path.join(vmdir, fname)
-    if os.path.isfile(path):
-        value = open(path).read().strip()
-        if value:
-            identity_args += f",{prop}={value}"
+if apple:
+    for prop, fname in (("serial", "serial"), ("mlb", "mlb")):
+        path = os.path.join(vmdir, fname)
+        if os.path.isfile(path):
+            value = open(path).read().strip()
+            if value:
+                identity_args += f",{prop}={value}"
 
 # These are the VM's only copy of its disks, so no cache=unsafe here (that one
 # drops guest flushes and belongs to throwaway vm-run overlays): writeback
@@ -154,39 +174,41 @@ if apple:
             os.environ.get("OMVM_FAIRPLAY") == "1"
             or os.path.exists("/usr/local/libexec/omvm-apple-helpers")):
         args += ["-device", f"apple-fairplay-pci,relay-socket=/run/omvm-fairplay-managed-{name}/relay.sock"]
-# Experimental real-SEP identity bridge, explicitly enabled per VM. Keep this
-# beside the VM artifacts so `omvm virt` preserves the operator's provider.
-# Without one, an opted-in VM uses the host's (one SEP key and certificate
-# chain serve every VM on the machine), which `omarchy-macos-vm apple-services
-# import` writes to $XDG_CONFIG_HOME/omvm/apple-services/identity-provider.json.
-provider_file = os.path.join(vmdir, "identity-provider.json")
-host_provider = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"),
-                             "omvm", "apple-services", "identity-provider.json")
-if apple and not os.path.exists(provider_file) and os.path.exists(host_provider):
-    provider_file = host_provider
-if os.path.exists(provider_file) and not apple:
+# Experimental real-SEP identity bridge, explicitly enabled in apple-services
+# tier only. Never read or emitted in basic tier. Without a per-VM provider, an
+# opted-in VM uses the host's (one SEP key and certificate chain serve every VM
+# on the machine), which `omarchy-macos-vm apple-services import` writes to
+# $XDG_CONFIG_HOME/omvm/apple-services/identity-provider.json.
+vmdir_provider = os.path.join(vmdir, "identity-provider.json")
+if apple:
+    provider_file = vmdir_provider
+    host_provider = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"),
+                                 "omvm", "apple-services", "identity-provider.json")
+    if not os.path.exists(provider_file) and os.path.exists(host_provider):
+        provider_file = host_provider
+    if os.path.exists(provider_file):
+        with open(provider_file) as provider_stream:
+            provider = json.load(provider_stream)
+        expected = {"certificate_chain", "public_key", "trust_root", "socket"}
+        if not isinstance(provider, dict) or set(provider) != expected:
+            raise SystemExit("identity-provider.json must contain exactly four provider paths")
+        for key, variable in (("certificate_chain", "OMVM_IDENTITY_CERT_CHAIN"),
+                              ("public_key", "OMVM_IDENTITY_PUBLIC_KEY"),
+                              ("trust_root", "OMVM_IDENTITY_TRUST_ROOT")):
+            value = provider[key]
+            if not isinstance(value, str) or not value:
+                raise SystemExit("identity provider file paths must be nonempty strings")
+            path = os.path.abspath(os.path.join(os.path.dirname(provider_file), value))
+            if not os.path.isfile(path):
+                raise SystemExit("identity provider file is missing: " + key)
+            env[variable] = path
+        endpoint = provider["socket"]
+        if not isinstance(endpoint, str) or not endpoint.startswith("/") or len(endpoint.encode()) >= 108:
+            raise SystemExit("identity provider socket must be a valid absolute Unix path")
+        env["OMVM_IDENTITY_SIGNER"] = endpoint
+elif _tier_env != "basic" and _apple_env != "0" and os.path.exists(vmdir_provider):
     sys.exit("libvirt-domain.py: VMDIR/identity-provider.json needs the experimental Apple services: "
-             "omvm virt NAME --experimental-apple-services (or remove the provider file)")
-if os.path.exists(provider_file):
-    with open(provider_file) as provider_stream:
-        provider = json.load(provider_stream)
-    expected = {"certificate_chain", "public_key", "trust_root", "socket"}
-    if not isinstance(provider, dict) or set(provider) != expected:
-        raise SystemExit("identity-provider.json must contain exactly four provider paths")
-    for key, variable in (("certificate_chain", "OMVM_IDENTITY_CERT_CHAIN"),
-                          ("public_key", "OMVM_IDENTITY_PUBLIC_KEY"),
-                          ("trust_root", "OMVM_IDENTITY_TRUST_ROOT")):
-        value = provider[key]
-        if not isinstance(value, str) or not value:
-            raise SystemExit("identity provider file paths must be nonempty strings")
-        path = os.path.abspath(os.path.join(os.path.dirname(provider_file), value))
-        if not os.path.isfile(path):
-            raise SystemExit("identity provider file is missing: " + key)
-        env[variable] = path
-    endpoint = provider["socket"]
-    if not isinstance(endpoint, str) or not endpoint.startswith("/") or len(endpoint.encode()) >= 108:
-        raise SystemExit("identity provider socket must be a valid absolute Unix path")
-    env["OMVM_IDENTITY_SIGNER"] = endpoint
+             "omvm virt NAME --experimental-apple-services (or set OMVM_TIER=basic / remove the provider file)")
 
 x = lambda s: quoteattr(str(s))
 t = lambda s: escape(str(s))   # element text
@@ -195,7 +217,7 @@ print(f"""<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/
   <uuid>{dom_uuid}</uuid>
   <title>macOS ({t(name)})</title>
   <description>omvm macOS guest. SSH: omvm ssh {t(name)} (port {t(ssh_port)}).</description>
-  <metadata><omvm xmlns='urn:omvm:domain:1'><vmdir>{t(vmdir)}</vmdir><ssh>{t(ssh_port)}</ssh></omvm></metadata>
+  <metadata><omvm xmlns='urn:omvm:domain:1'><tier>{t(tier)}</tier><vmdir>{t(vmdir)}</vmdir><ssh>{t(ssh_port)}</ssh></omvm></metadata>
   <memory unit='GiB'>{t(ram)}</memory>
   <memoryBacking><source type='memfd'/><access mode='shared'/></memoryBacking>
   <vcpu>{t(cpus)}</vcpu>

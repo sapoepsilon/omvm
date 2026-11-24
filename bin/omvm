@@ -11,14 +11,16 @@
 #   omvm qemu build             build the vmapple QEMU fork
 #   omvm macos-step             stage the one-time macOS script on the ESP
 #   omvm ingest                 import the VM restored in macOS (VMXFER)
-#   omvm setup [--xcode]        create account/SSH, headless layer + automatic login, Xcode
+#   omvm setup [--xcode] [--experimental-apple-services]
+#                               create account/SSH, headless layer + automatic login, Xcode
 #   omvm autologin NAME         turn the automatic login on in a running VM
 #   omvm run [IMAGE] -- CMD     run CMD in a throwaway guest (SSH)
 #   omvm start|stop|restart|pause|resume NAME (virt) | start NAME IMAGE | ssh NAME | list | images
 #   omvm gui NAME [IMAGE]       desktop over VNC (paravirtual GPU on the host GPU);
 #                               RESOLUTION=WxH[@PPI] picks the first mode
 #   omvm virt NAME [IMAGE]      persistent VM managed in virt-manager (libvirt);
-#                               --experimental-apple-services opts it in (docs/apple-services.md)
+#                               OMVM_TIER=basic (default, zero SEP/UID1/FairPlay) or
+#                               --tier apple-services / --experimental-apple-services (docs/apple-services.md)
 #   omvm virt rm [--yes] NAME   shut it down cleanly and remove it from libvirt (disk kept)
 #   omvm mode [local|remote] [NAME]  show or switch a virt VM's display: a window on
 #                               this screen (local) or VNC + Sunshine (remote, default)
@@ -70,6 +72,18 @@ cfg_save() { # VAR VALUE: set VAR in gui.env, keeping every other line
 GUEST_USER="${OMVM_GUEST_USER:-$(cfg_env OMVM_GUEST_USER)}"
 LEGACY_GUEST_USER=aquarat   # upstream create-account.sh's default; existing VMs only
 OMVM_VM="${OMVM_VM:-$(cfg_env OMVM_VM)}"
+# Runtime profile tier (OMVM_TIER, env or gui.env):
+#   basic          (default) KVM vmapple, host-passthrough CPU, reims-vgpu /
+#                  metal2vulkan / Honeykrisp GPU, NAT networking, USB input,
+#                  PipeWire audio; zero SEP signer, Apple cert, UID1,
+#                  FairPlay, or OMVM_APPLE_QEMU requirements.
+#   apple-services opt-in experimental alpha tier (docs/apple-services.md).
+valid_tier() { case "${1:-}" in basic|apple-services) return 0 ;; *) return 1 ;; esac; }
+omvm_tier() {
+    local t; t="$(cfg OMVM_TIER basic)"
+    valid_tier "$t" || die "invalid OMVM_TIER='$t' (expected 'basic' or 'apple-services')"
+    echo "$t"
+}
 SHARE="${OMVM_SHARE:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../share" && pwd)}"
 BUNDLE=tahoe-26.4-25E246
 KPKG=linux-aurora-vmapple
@@ -262,7 +276,7 @@ __priv_usb_revoke() { # BUS-PORT
 # Also starts a watchdog timer again that an interrupted `virt rm` had stopped.
 OMVM_TMPS=() OMVM_RESTORE_TIMER=""
 omvm_exit() {
-    rm -f -- "${OMVM_TMPS[@]}"
+    [ ${#OMVM_TMPS[@]} -eq 0 ] || rm -f -- "${OMVM_TMPS[@]}"
     [ -z "$OMVM_RESTORE_TIMER" ] || systemctl --user start "$OMVM_RESTORE_TIMER" >/dev/null 2>&1 || true
 }
 trap omvm_exit EXIT
@@ -312,6 +326,9 @@ headless_env() {
 cmd_doctor() {
     local fails=0
     say "omvm $VERSION host check"
+    local tier; tier="$(omvm_tier)"
+    if [ "$tier" = basic ]; then ok "profile tier: basic (KVM vmapple, no SEP/UID1/FairPlay required)"
+    else warn "profile tier: apple-services (experimental opt-in)"; fi
     local soc; soc="$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null | awk '{print $2}' || true)"
     if [ "$(uname -m)" = aarch64 ] && hw_supported; then
         ok "supported Apple Silicon: $soc"
@@ -486,18 +503,50 @@ cmd_ingest() {
 }
 
 # ---------------------------------------------------------------- setup
-# A factory-model (v2) restore boots only with the identity device and its
-# native serial, and only with Apple's vendor capability on its disks (its data
-# volume stays unencrypted under QEMU). Setup's headless boots go through
-# upstream's launcher, so they get share/qemu-v2.sh as QEMU_BIN, which adds
-# both to the launcher's arguments and runs the identity-enabled QEMU.
-v2_setup_env() { # BUNDLE_DIR: no-op for a legacy (v1) restore
-    local img="$1" serial aq provider
+# Whether a bundle directory holds a factory-model (DataRepresentationVersion 2)
+# restore (checked from guest/vm.json, or a staged guest/serial file).
+is_v2_bundle() {
+    local img="$1"
+    [ -s "$img/guest/serial" ] && return 0
+    [ -f "$img/guest/vm.json" ] && python3 -I "$SHARE/vz-serial.py" "$img/guest/vm.json" >/dev/null 2>&1
+}
+
+# A factory-model (v2) restore has no Virtualization.framework keystore under
+# QEMU, so its data volume stays unencrypted and its kernel panics ("unencrypted
+# data volume is not allowed") unless both vmapple-virtio-blk-pci disks carry
+# Apple's vendor capability (apple-vendor-cap=on, supported by basic-tier
+# qemu-vmapple via patches/graphics/qemu/0004).
+#
+# In basic tier (default), share/qemu-v2.sh wraps the basic-tier QEMU to add
+# ONLY apple-vendor-cap=on — zero OMVM_APPLE_QEMU, identity=on, serial=, SEP,
+# Apple certs, or UID1/FairPlay requirements.
+#
+# In apple-services tier (explicit opt-in), share/qemu-v2.sh wraps
+# OMVM_APPLE_QEMU with identity=on + the native serial and exports the AVP
+# mailbox, ID_* payload switches, and optional host identity-provider config.
+v2_setup_env() { # BUNDLE_DIR [TIER]: no-op for a legacy (v1) restore
+    local img="$1" tier="${2:-$(omvm_tier)}" base_q serial aq provider
+    is_v2_bundle "$img" || return 0
+    if [ "$tier" = basic ]; then
+        if [ -n "${QEMU_BIN:-}" ] && [ "${QEMU_BIN}" != "$SHARE/qemu-v2.sh" ]; then
+            base_q="$QEMU_BIN"
+        elif [ -x "$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64" ]; then
+            base_q="$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64"
+        else
+            base_q="$(sb_qemu)"
+        fi
+        [ -x "$base_q" ] || die "$(basename "$img") is a factory-model (v2) restore: no basic-tier QEMU at $base_q (install qemu-vmapple or run omvm qemu build)"
+        export OMVM_V2_QEMU="$base_q" OMVM_V2_IDENTITY=0 QEMU_BIN="$SHARE/qemu-v2.sh"
+        unset OMVM_V2_SERIAL OMVM_MAILBOX ID_SELFDESC ID_S3 ID_BLEN64 ID_BO4 ID_NB0 \
+            OMVM_IDENTITY_CERT_CHAIN OMVM_IDENTITY_PUBLIC_KEY OMVM_IDENTITY_TRUST_ROOT OMVM_IDENTITY_SIGNER
+        ok "$(basename "$img"): factory-model (v2) restore, basic tier using $(basename "$base_q") with apple-vendor-cap"
+        return 0
+    fi
     serial="$(cat "$img/guest/serial" 2>/dev/null || python3 -I "$SHARE/vz-serial.py" "$img/guest/vm.json" 2>/dev/null)" || return 0
     [ -n "$serial" ] || return 0
     aq="$(cfg OMVM_APPLE_QEMU "$APPLE_QEMU")"
-    [ -x "$aq" ] || die "$(basename "$img") is a factory-model (v2) restore: it needs the identity-enabled QEMU at $aq (omarchy-macos-vm apple-services import)"
-    export OMVM_V2_QEMU="$aq" OMVM_V2_SERIAL="$serial" QEMU_BIN="$SHARE/qemu-v2.sh"
+    [ -x "$aq" ] || die "$(basename "$img") is a factory-model (v2) restore in apple-services tier: it needs the identity-enabled QEMU at $aq (omarchy-macos-vm apple-services import)"
+    export OMVM_V2_QEMU="$aq" OMVM_V2_IDENTITY=1 OMVM_V2_SERIAL="$serial" QEMU_BIN="$SHARE/qemu-v2.sh"
     export OMVM_MAILBOX=1 ID_SELFDESC=1 ID_S3=1 ID_BLEN64=1 ID_BO4=1
     provider="${XDG_CONFIG_HOME:-$HOME/.config}/omvm/apple-services/identity-provider.json"
     if [ -f "$provider" ]; then
@@ -511,15 +560,33 @@ print(f"export OMVM_IDENTITY_SIGNER={shlex.quote(d['socket'])}")
 PY
 )"
     fi
-    warn "$(basename "$img"): factory-model (v2) restore, setup boots use the identity QEMU with apple-vendor-cap"
+    warn "$(basename "$img"): factory-model (v2) restore, apple-services tier using identity QEMU with apple-vendor-cap"
 }
 
 cmd_setup() {
+    local want_xcode=0 setup_tier=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --xcode) want_xcode=1 ;;
+        --experimental-apple-services) setup_tier=apple-services ;;
+        --no-experimental-apple-services) setup_tier=basic ;;
+        --tier)
+            shift; [ $# -gt 0 ] || die "--tier requires basic or apple-services"
+            valid_tier "$1" || die "invalid --tier '$1' (expected 'basic' or 'apple-services')"
+            setup_tier="$1" ;;
+        --tier=*)
+            setup_tier="${1#--tier=}"
+            valid_tier "$setup_tier" || die "invalid --tier '$setup_tier' (expected 'basic' or 'apple-services')" ;;
+        *) die "usage: omvm setup [--xcode] [--tier basic|apple-services]" ;;
+        esac
+        shift
+    done
+    [ -n "$setup_tier" ] || setup_tier="$(omvm_tier)"
     need_hw; upstream; guest_env; headless_env
     test -f "$KEY" || ssh-keygen -q -t ed25519 -N '' -C omvm -f "$KEY"
     local src="$IMAGES/$BUNDLE-restore" v0="$IMAGES/$BUNDLE-v0" v1="$IMAGES/$BUNDLE-v1" v2="$IMAGES/$BUNDLE-v2"
     test -d "$src" || die "no restored bundle: run 'omvm ingest' first"
-    v2_setup_env "$src"
+    v2_setup_env "$src" "$setup_tier"
     test -e /sys/module/kvm/parameters/emulate_nisv_ldst || die "boot the patched kernel first (omvm doctor)"
     if [ -z "$GUEST_USER" ] && test -d "$v0"; then
         GUEST_USER="$LEGACY_GUEST_USER"   # made before the account was configurable
@@ -555,7 +622,7 @@ cmd_setup() {
         { cat "$UPSTREAM/images/10-headless-clt.sh"; printf '%s\n' "$login"; } | OMVM_REPO="$UPSTREAM" GUEST_USER="$GUEST_USER" bash "$SHARE/bake-golden.sh" "$v0" "$v1" "$note" \
             "env CLT_VERSION=any GUEST_TZ=$tz bash -s"
     fi
-    if [ "${1:-}" = --xcode ] && ! test -d "$v2"; then
+    if [ "$want_xcode" = 1 ] && ! test -d "$v2"; then
         test -f "$IMAGES/Xcode.dmg" || die "no Xcode.dmg (the macOS step copies your installed Xcode.app)"
         say "installing Xcode (~15 min)"
         OMVM_REPO="$UPSTREAM" GUEST_USER="$GUEST_USER" bash "$SHARE/bake-xcode-dmg.sh" "$v1" "$v2" "$IMAGES/Xcode.dmg"
@@ -603,6 +670,7 @@ cmd_run() {
     local img=""; [ "${1:-}" != -- ] && { img="$1"; shift; }; [ "${1:-}" = -- ] && shift
     [ $# -gt 0 ] || die "usage: omvm run [IMAGE] -- COMMAND"
     img="$(resolve_image "$img")"
+    v2_setup_env "$img"
     (cd "$UPSTREAM" && GOLDEN="$img" CPUS="${CPUS:-8}" RAM="${RAM:-16G}" scripts/vm-job.sh "$*")
 }
 
@@ -613,6 +681,7 @@ cmd_start() {
     upstream; guest_env; headless_env
     local name="${1:?usage: omvm start NAME [IMAGE]}" img; need_name "$name"; img="$(resolve_image "${2:-}")"
     need_guest_user
+    v2_setup_env "$img"
     local port; port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
     (cd "$UPSTREAM" && GOLDEN="$img" SSH_PORT="$port" INJECT=0 CPUS="${CPUS:-8}" RAM="${RAM:-16G}" scripts/vm-run.sh start "$name")
     echo "$port" > "$UPSTREAM/artifacts/runs/$name/ssh_port"
@@ -694,8 +763,13 @@ cmd_gui() {
             window=1 view=""; [ -n "$res" ] || res="$(local_screen | cut -d' ' -f1)"
             export REIMS_VGPU_WINDOW_REFRESH="${REIMS_VGPU_WINDOW_REFRESH:-$(local_screen | cut -d' ' -f2)}" REIMS_VGPU_WINDOW_BORDERLESS=1
         fi
+        local gui_qemu="$sb/qemu-system-aarch64"
+        if is_v2_bundle "$img"; then
+            export OMVM_V2_QEMU="$gui_qemu" OMVM_V2_IDENTITY=0
+            gui_qemu="$SHARE/qemu-v2.sh"
+        fi
         (cd "$UPSTREAM" && GOLDEN="$img" SSH_PORT="$port" INJECT=0 CPUS="${CPUS:-8}" RAM="${RAM:-16G}" \
-            REIMS_VGPU_WINDOW=$window VK_DRIVER_FILES="${VK_DRIVER_FILES:-$sbicd}" QEMU_BIN="$sb/qemu-system-aarch64" \
+            REIMS_VGPU_WINDOW=$window VK_DRIVER_FILES="${VK_DRIVER_FILES:-$sbicd}" QEMU_BIN="$gui_qemu" \
             QEMU_EXTRA_ARGS="-L $sb/qemu-bundle/usr/local/share/qemu -machine aux-ram-share=on $view${res:+ -global apple-gfx-mmio.resolution=$res}" \
             scripts/vm-run.sh start "$name")
         echo "$port" > "$UPSTREAM/artifacts/runs/$name/ssh_port"
@@ -771,24 +845,41 @@ cmd_clip() {
 
 # A persistent VM managed by libvirt (qemu:///session): shows up in virt-manager,
 # which starts/stops it and shows its screen. Disk lives in $IMAGES/vms/NAME.
-# Experimental Apple services (docs/apple-services.md) are per VM and off by
-# default: --experimental-apple-services writes $IMAGES/vms/NAME/apple_services,
-# --no-experimental-apple-services removes it. A VM whose current libvirt
-# definition already has them (identity=on, from before they were opt-in) keeps
-# them: the flag file is written for it on its next `omvm virt`.
+# Basic tier (OMVM_TIER=basic, default) uses KVM vmapple, host-passthrough CPU,
+# reims-vgpu/Honeykrisp GPU, NAT networking, USB input, and PipeWire audio with
+# zero SEP signer, Apple cert, UID1, FairPlay, or OMVM_APPLE_QEMU dependencies.
+# Experimental Apple services (docs/apple-services.md) are isolated and opt-in
+# per VM: --tier apple-services or --experimental-apple-services writes
+# $IMAGES/vms/NAME/apple_services; --tier basic or --no-experimental-apple-services
+# removes it. A VM whose current libvirt definition already has identity=on keeps
+# it unless basic tier is requested explicitly.
 cmd_virt() {
-    local apple="" yes=0 a pos=()
-    for a in "$@"; do
-        case "$a" in
+    local apple="" tier_arg="" yes=0 pos=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
         --yes|-y) yes=1 ;;
         --experimental-apple-services) apple=on ;;
         --no-experimental-apple-services) apple=off ;;
-        *) pos+=("$a") ;;
+        --tier)
+            shift; [ $# -gt 0 ] || die "--tier requires basic or apple-services"
+            valid_tier "$1" || die "invalid --tier '$1' (expected 'basic' or 'apple-services')"
+            tier_arg="$1" ;;
+        --tier=*)
+            tier_arg="${1#--tier=}"
+            valid_tier "$tier_arg" || die "invalid --tier '$tier_arg' (expected 'basic' or 'apple-services')" ;;
+        *) pos+=("$1") ;;
         esac
+        shift
     done
+    if [ "$apple" = on ] && [ "$tier_arg" = basic ]; then
+        die "conflicting options: --experimental-apple-services and --tier basic"
+    fi
+    if [ "$apple" = off ] && [ "$tier_arg" = apple-services ]; then
+        die "conflicting options: --no-experimental-apple-services and --tier apple-services"
+    fi
     set -- "${pos[@]}"
     [ "${1:-}" = rm ] || need_hw
-    local name="${1:?usage: omvm virt NAME [IMAGE] [--[no-]experimental-apple-services] | omvm virt rm [--yes] NAME}" img
+    local name="${1:?usage: omvm virt NAME [IMAGE] [--tier basic|apple-services] [--[no-]experimental-apple-services] | omvm virt rm [--yes] NAME}" img
     if [ "$name" = rm ]; then
         name="${2:?usage: omvm virt rm [--yes] NAME}"; need_name "$name"
         virt_rm "$name" "$yes"; return
@@ -809,42 +900,53 @@ cmd_virt() {
         mkdir -p "$dir"
         for f in disk.img aux.img.trimmed vm.json; do cp --reflink=auto "$img/guest/$f" "$dir/$f"; chmod u+w "$dir/$f"; done
         [ -e "$dir/guest_user" ] || echo "$GUEST_USER" > "$dir/guest_user"
-        # A factory-model (v2) restore keeps the serial it has natively in
-        # guest/serial (the installer's --hardware-model factory); it becomes
-        # QEMU's serial= (libvirt-domain.py).
+        # Preserve a factory-model (v2) restore's native serial metadata on disk
+        # (only emitted to QEMU in apple-services tier; basic tier never uses it).
         [ -s "$img/guest/serial" ] && install -m 600 "$img/guest/serial" "$dir/serial"
         # A v2 guest's data volume, first booted here, stays unencrypted (no
         # VZ keystore under QEMU), which its kernel refuses ("unencrypted data
         # volume is not allowed") unless the disks carry Apple's vendor
-        # capability (transport encryption off). Only set for a new VM: turning
-        # it on for a guest that booted without it loses its protected data.
+        # capability (transport encryption off, supported by basic-tier
+        # qemu-vmapple via patches/graphics/qemu/0004). Only set for a new VM:
+        # turning it on for a guest that booted without it loses protected data.
         if python3 -I "$SHARE/vz-serial.py" "$dir/vm.json" >/dev/null 2>&1; then
             touch "$dir/apple_vendor_cap"; ok "$name: v2 hardware model, apple-vendor-cap on"
         fi
         ok "$name: disk cloned from $(basename "$img")"
     fi
-    # Setup layers drop guest/serial; Virtualization.framework derives it from
-    # the ECID, so a v2 VM without one gets the same value (share/vz-serial.py).
-    # A legacy (v1) restore keeps QEMU's placeholder.
-    if [ ! -s "$dir/serial" ] && serial="$(python3 -I "$SHARE/vz-serial.py" "$dir/vm.json" 2>/dev/null)"; then
+    # What the current definition (if any) has, to carry over on a redefine.
+    local old_xml icd vm_tier
+    old_xml="$("${VIRSH[@]}" dumpxml --inactive "$name" 2>/dev/null || true)"
+    if [ "$apple" = on ] || [ "$tier_arg" = apple-services ]; then
+        vm_tier=apple-services
+        touch "$dir/apple_services"; warn "$name: experimental Apple services on"
+    elif [ "$apple" = off ] || [ "$tier_arg" = basic ]; then
+        vm_tier=basic
+        rm -f "$dir/apple_services"
+    elif [ "${OMVM_TIER:-}" = basic ]; then
+        vm_tier=basic
+    elif [ "$(omvm_tier)" = apple-services ]; then
+        vm_tier=apple-services
+        touch "$dir/apple_services"; warn "$name: experimental Apple services on"
+    elif [ -e "$dir/apple_services" ]; then
+        vm_tier=apple-services
+    elif grep -q 'identity=on' <<<"$old_xml"; then
+        touch "$dir/apple_services"; vm_tier=apple-services
+        warn "$name: kept its experimental Apple services (turn off: omvm virt $name --tier basic)"
+    else
+        vm_tier=basic
+    fi
+    # Setup layers drop guest/serial; in apple-services tier, derive the native
+    # serial from the ECID for v2 VMs (share/vz-serial.py). Basic tier never
+    # requires or emits serial=.
+    if [ "$vm_tier" = apple-services ] && [ ! -s "$dir/serial" ] && serial="$(python3 -I "$SHARE/vz-serial.py" "$dir/vm.json" 2>/dev/null)"; then
         (umask 077; echo "$serial" > "$dir/serial"); ok "$name: native serial recorded in $dir/serial"
     fi
-    # What the current definition (if any) has, to carry over on a redefine.
-    local old_xml icd
-    old_xml="$("${VIRSH[@]}" dumpxml --inactive "$name" 2>/dev/null || true)"
-    case "$apple" in
-    on) touch "$dir/apple_services"; warn "$name: experimental Apple services on" ;;
-    off) rm -f "$dir/apple_services" ;;
-    *) if [ ! -e "$dir/apple_services" ] && grep -q 'identity=on' <<<"$old_xml"; then
-           touch "$dir/apple_services"
-           warn "$name: kept its experimental Apple services (turn off: omvm virt $name --no-experimental-apple-services)"
-       fi ;;
-    esac
-    # The identity device and FairPlay frontend are not in qemu-vmapple: an
-    # opted-in VM runs the identity-enabled QEMU (OMVM_APPLE_QEMU, default
+    # The identity device and FairPlay frontend are not in qemu-vmapple: only an
+    # apple-services VM runs the identity-enabled QEMU (OMVM_APPLE_QEMU, default
     # $APPLE_QEMU, put there by `omarchy-macos-vm apple-services import`).
-    # OMVM_QEMU / OMVM_QEMU27 still win.
-    if [ -e "$dir/apple_services" ] && [ -z "${OMVM_QEMU:-}${OMVM_QEMU27:-}" ]; then
+    # Basic tier always uses qemu-vmapple / sb_qemu; OMVM_QEMU / OMVM_QEMU27 still win.
+    if [ "$vm_tier" = apple-services ] && [ -z "${OMVM_QEMU:-}${OMVM_QEMU27:-}" ]; then
         local aq; aq="$(cfg OMVM_APPLE_QEMU "$APPLE_QEMU")"
         if [ -x "$aq" ]; then qemu="$aq"
         else warn "$name: no identity-enabled QEMU at $aq; Apple sign-in will fail (omarchy-macos-vm apple-services import)"; fi
@@ -878,7 +980,7 @@ cmd_virt() {
     fi
     [ -n "$icd" ] || icd="$(icd_for sb)"
     mktemp_var base; mktemp_var final
-    VK_DRIVER_FILES="$icd" python3 "$SHARE/libvirt-domain.py" "$name" "$dir" "$qemu" "$AVPBOOTER" \
+    OMVM_TIER="$vm_tier" VK_DRIVER_FILES="$icd" python3 "$SHARE/libvirt-domain.py" "$name" "$dir" "$qemu" "$AVPBOOTER" \
         "$("$UPSTREAM/scripts/extract-ecid.py" "$dir/vm.json")" "$port" "${CPUS:-8}" "${RAM_GIB:-16}" > "$base"
     if [ "$was" = local ]; then mode_xml local "$lscr" "$lwl" < "$base" > "$final"; else cp "$base" "$final"; fi
     "${VIRSH[@]}" define "$final" >/dev/null   # the one libvirt change, after everything above worked
@@ -1455,7 +1557,13 @@ cmd_usb() {
 }
 
 cmd_list()   { ls "$UPSTREAM/artifacts/runs" 2>/dev/null || true; }
-cmd_images() { ls -d "$IMAGES"/*/ 2>/dev/null | xargs -rn1 basename || true; }
+cmd_images() {
+    local d
+    for d in "$IMAGES"/*/; do
+        [ -d "$d" ] && basename "$d"
+    done
+    return 0
+}
 
 case "${1:-help}" in
 __priv)

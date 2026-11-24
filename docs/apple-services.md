@@ -19,13 +19,19 @@ guests and two-VM host-reboot recovery remain untested.
 
 ## Turning it on for a VM
 
-The guest-side pieces (QEMU's identity device, `identity=on`, the AVP config
-mailbox `OMVM_MAILBOX=1`, the `ID_*` payload switches and an
-`identity-provider.json` SEP provider) are off for every VM by default. Opt a VM
-in, and redefine it, with:
+By default `omvm` runs in the **basic tier** (`OMVM_TIER=basic`): KVM `vmapple`,
+`host-passthrough` CPU, `reims-vgpu`/`metal2vulkan`/Honeykrisp GPU, NAT
+networking, USB input, and PipeWire audio, using `qemu-vmapple` with zero SEP
+signer, Apple certificate, `omvm-uid1-provider`, FairPlay helper, or
+`OMVM_APPLE_QEMU` requirements.
 
-    omvm virt NAME --experimental-apple-services      # writes $OMVM_IMAGES/vms/NAME/apple_services
-    omvm virt NAME --no-experimental-apple-services   # back to a plain macOS guest
+The Apple-services alpha tier (`OMVM_TIER=apple-services`) — QEMU's identity
+device (`identity=on`, `serial=`, `mlb=`), the AVP config mailbox
+(`OMVM_MAILBOX=1`), the `ID_*` payload switches, `apple-fairplay-pci` and an
+`identity-provider.json` SEP provider — is isolated and opt-in per VM:
+
+    omvm virt NAME --experimental-apple-services      # or --tier apple-services; writes VMDIR/apple_services
+    omvm virt NAME --no-experimental-apple-services   # or --tier basic; back to basic tier
 
 An opted-in VM runs the identity-enabled QEMU at
 `/usr/lib/omvm-apple-services/qemu-system-aarch64` (`OMVM_APPLE_QEMU`;
@@ -45,24 +51,33 @@ Mac: `omarchy-macos-vm apple-services import old-root|SRC`, then
 `omarchy-macos-vm/README.md`). They cannot ship in a package.
 
 A **factory-model restore** (the restore image's own `VZMacHardwareModel`,
-DataRepresentationVersion 2, with its native serial) is supported but is not,
-by itself, enough for sign-in. Make one with
+DataRepresentationVersion 2, with its native serial) is supported in **both
+tiers** and is not, by itself, enough for Apple Account sign-in. Make one with
 `omarchy-macos-vm-restore run --hardware-model factory` (omarchy-mac-installer),
-which writes the serial to the bundle's `guest/serial`. `omvm virt` copies it to
-`VMDIR/serial` (QEMU's `serial=`); for a v2 `vm.json` without one it derives the
-same value from the ECID, as Virtualization.framework does
-([`share/vz-serial.py`](../share/vz-serial.py)).
+which writes the serial to the bundle's `guest/serial`.
 
 Under QEMU a v2 guest has no Virtualization.framework keystore, so its data
 volume stays unencrypted and its kernel panics with "unencrypted data volume is
 not allowed", with or without the identity device. Booting it needs Apple's
 vendor capability on both disks (`apple-vendor-cap=on`, transport encryption
-off): `omvm virt` writes `VMDIR/apple_vendor_cap` for a new v2 VM, and
-`omvm setup` runs its headless boots through
-[`share/qemu-v2.sh`](../share/qemu-v2.sh) (identity QEMU, `identity=on`, the
-native serial and the vendor capability). Never add the vendor capability to a
-guest that already booted without it (its data-protected files become
-unreadable).
+off, implemented in basic-tier `qemu-vmapple` by
+`patches/graphics/qemu/0004`):
+
+- **Basic tier (`OMVM_TIER=basic`, default):** `omvm virt` writes
+  `VMDIR/apple_vendor_cap` for a new v2 VM, and `omvm setup` / `run` / `start` /
+  `gui` wrap basic `qemu-vmapple` with [`share/qemu-v2.sh`](../share/qemu-v2.sh)
+  (`OMVM_V2_IDENTITY=0`) to add only `apple-vendor-cap=on`. No `OMVM_APPLE_QEMU`,
+  `identity=on`, `serial=`, `OMVM_MAILBOX`, SEP signer, or UID1 helper is
+  required or emitted.
+- **Apple-services tier (`OMVM_TIER=apple-services` / `--experimental-apple-services`):**
+  in addition to `apple-vendor-cap=on`, `omvm virt` records `VMDIR/serial` (from
+  `guest/serial` or derived from the ECID via [`share/vz-serial.py`](../share/vz-serial.py)),
+  selects `OMVM_APPLE_QEMU`, and emits `identity=on,serial=...`, `OMVM_MAILBOX=1`,
+  `ID_*`, and the optional SEP/FairPlay configuration; `omvm setup --tier apple-services`
+  runs [`share/qemu-v2.sh`](../share/qemu-v2.sh) with `OMVM_V2_IDENTITY=1`.
+
+Never add `apple-vendor-cap=on` to a legacy (v1) guest that already booted
+without it (its data-protected files become unreadable).
 
 Tested 2026-11-21 on Omarchy Dev: a fresh 26.4 (25E246) factory restore,
 `VirtualMac2,1` with its native serial, its own enrolled FairPlay helper
