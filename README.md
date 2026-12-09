@@ -158,44 +158,55 @@ kernel, as the old `omvm kernel install` did: a same-version
 `…aurora16vmapple` sorts above the stock kernel, so `update-m1n1` would
 otherwise take its device trees from the side kernel. Skip this if
 `grep -qs dtb_overlays_kernel_modules /usr/lib/omarchy-mac/boot/dtb-overlays.sh`
-succeeds (omarchy-mac-boot already takes them from `linux-aurora`) or
-`/etc/default/update-m1n1` already has an `omvm:` block:
+succeeds (omarchy-mac-boot already takes them from `linux-aurora`). The block
+adds nothing when the `omvm:` block is already there, and stops without adding
+it if the backup exists already or can't be made:
 
 ```sh
-sudo cp /etc/default/update-m1n1 /etc/default/update-m1n1.pre-omvm
-sudo tee -a /etc/default/update-m1n1 >/dev/null <<'EOF'
+f=/etc/default/update-m1n1
+if grep -qs '^# omvm:' "$f"; then echo "$f already has the omvm block"
+elif [ -e "$f.pre-omvm" ]; then echo "$f.pre-omvm exists: compare it with $f first" >&2; false
+else sudo cp "$f" "$f.pre-omvm" && sudo tee -a "$f" >/dev/null <<'EOF'
 
 # omvm: m1n1's device trees always come from the newest stock kernel, never
 # linux-aurora-vmapple. Remove this block (and the kernel) to undo.
 _stock_mods="$(/bin/ls -d /lib/modules/*-ARCH | grep -v vmapple | sort -rV | head -1)"
 if [ -n "$_stock_mods" ]; then DTBS="$_stock_mods/dtbs/*.dtb"; fi
 EOF
+fi
 ```
 
-Then build and install it:
+Then build and install it. The recipe is one `&&` chain: it builds only in a
+fresh clone checked out at `0d01c62212` (linux-aurora 7.2.11.aurora16), so a
+failed clone or checkout, a leftover `~/omarchy-pkgs-vmapple` (the clone
+refuses it: remove it to start again) or an unexpected PKGBUILD stops it before
+`makepkg`, and `pacman -U` gets the one package file this build made (no
+`.sig`, `-debug` or older package):
 
 ```sh
-git clone https://github.com/omacom/omarchy-pkgs ~/omarchy-pkgs
-cd ~/omarchy-pkgs && git checkout 0d01c62212   # linux-aurora 7.2.11.aurora16
-cd pkgbuilds/linux-aurora
-sed -i -e '/^_aurorarel=.*vmapple$/!s/^_aurorarel=\(.*\)$/_aurorarel=\1vmapple/' \
+git clone https://github.com/omacom/omarchy-pkgs ~/omarchy-pkgs-vmapple &&
+  cd ~/omarchy-pkgs-vmapple && git checkout --detach 0d01c62212 &&
+  cd pkgbuilds/linux-aurora && grep -q '^_aurorarel=16$' PKGBUILD &&
+  sed -i -e '/^_aurorarel=.*vmapple$/!s/^_aurorarel=\(.*\)$/_aurorarel=\1vmapple/' \
   -e 's/^pkgbase=linux-aurora$/pkgbase=linux-aurora-vmapple/' \
   -e 's|git+https://github.com/omacom/linux-aurora.git#commit=${_commit}|git+https://github.com/sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963|' \
   -e 's/^  provides=(WIREGUARD-MODULE linux-asahi=${pkgver})$/  provides=(WIREGUARD-MODULE)/' \
   -e '/^  conflicts=(linux-asahi)$/d' \
   -e 's|"$pkgdir/usr/lib/linux-aurora/extract-mesa-calibration"|"$pkgdir/usr/lib/$pkgbase/extract-mesa-calibration"|' \
-  -e 's/^pkgname=("$pkgbase" "$pkgbase-headers")$/pkgname=("$pkgbase")/' PKGBUILD
-# Every substitution must have matched, or this would build an unpatched kernel
-# under the vmapple name: makepkg, and the install after it, only run if they
-# all did (and the build succeeded).
-grep -q 'sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963' PKGBUILD &&
-  grep -q '^pkgbase=linux-aurora-vmapple$' PKGBUILD && grep -q '^_aurorarel=.*vmapple$' PKGBUILD &&
+  -e 's/^pkgname=("$pkgbase" "$pkgbase-headers")$/pkgname=("$pkgbase")/' PKGBUILD &&
+  grep -q 'sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963' PKGBUILD &&
+  grep -q '^pkgbase=linux-aurora-vmapple$' PKGBUILD && grep -q '^_aurorarel=16vmapple$' PKGBUILD &&
   grep -q '^pkgname=("$pkgbase")$' PKGBUILD && grep -q '^  provides=(WIREGUARD-MODULE)$' PKGBUILD &&
-  ! grep -q '^  conflicts=(linux-asahi[) ]\|/usr/lib/linux-aurora/extract-mesa' PKGBUILD &&
-  makepkg -s &&                                # 30-60 min
-  sudo pacman -U linux-aurora-vmapple-*.pkg.tar.* &&
+  ! grep -q -e '^  conflicts=(linux-asahi[) ]' -e '/usr/lib/linux-aurora/extract-mesa' PKGBUILD &&
+  makepkg -s &&
+  pkg="$(makepkg --packagelist | grep '/linux-aurora-vmapple-[0-9][^/]*\.pkg\.tar\.[^/]*$')" &&
+  [ -f "$pkg" ] && sudo pacman -U "$pkg" &&
   sudo omarchy-apple-silicon-boot-check
 ```
+
+Every `sed` substitution must have matched, or this would build an unpatched
+kernel under the vmapple name: the `grep`s after it stop the chain otherwise.
+`makepkg -s` takes 30-60 minutes.
 
 The recipe drops the `-headers` package (as the old `omvm kernel build` did),
 so no out-of-tree module can be built against this kernel: the apple-services tier's `uid1-provider` module
