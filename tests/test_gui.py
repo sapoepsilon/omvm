@@ -794,6 +794,21 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         self.assertEqual(gui.redact(plain), plain)
         self.assertEqual(gui.redact(""), "")
 
+    def _selftest(self, platform, run_fn, sep, defined=()):
+        """Run gui.selftest() with every external program mocked; -> (rc, output)."""
+        import io
+        buf = io.StringIO()
+        with mock.patch.object(gui.sys, "platform", platform), \
+             mock.patch.object(gui.shutil, "which", side_effect=lambda cmd, path=None: f"/usr/bin/{cmd}"), \
+             mock.patch.object(gui, "domains", return_value=list(defined)), \
+             mock.patch.object(gui, "run_sync", side_effect=run_fn), \
+             mock.patch.object(gui, "probe_sep", side_effect=lambda vm, run_fn=None: dict(sep)), \
+             mock.patch("subprocess.run", side_effect=AssertionError("no live commands")), \
+             mock.patch("subprocess.Popen", side_effect=AssertionError("no live commands")), \
+             mock.patch("sys.stdout", buf):
+            rc = gui.selftest()
+        return rc, buf.getvalue()
+
     def test_watchdog_parser_and_selftest_accept_local_mode_rc4(self):
         self.assertEqual(gui.parse_watchdog(0, "active", ""), (True, "active"))
         self.assertEqual(gui.parse_watchdog(3, "inactive", ""), (True, "inactive"))
@@ -826,19 +841,67 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
             "button_label": "Import (Terminal)",
             "subtitle": "Needs one-time import + reboot: SEP identity",
         }
-        import io
-        buf = io.StringIO()
-        with mock.patch.object(gui.sys, "platform", "linux"), \
-             mock.patch.object(gui.shutil, "which", side_effect=lambda cmd, path=None: f"/usr/bin/{cmd}"), \
-             mock.patch.object(gui, "domains", return_value=[gui.VM]), \
-             mock.patch.object(gui, "run_sync", side_effect=fake_run), \
-             mock.patch.object(gui, "probe_sep", return_value=fake_sep), \
-             mock.patch("sys.stdout", buf):
-            rc = gui.selftest()
-        out = buf.getvalue()
+        rc, out = self._selftest("linux", fake_run, fake_sep, defined=[gui.VM])
         self.assertEqual(rc, 0, out)
         self.assertIn(f"ok  watchdog: {gui.WATCHDOG} not installed (local mode)", out)
         self.assertNotIn("FAIL watchdog", out)
+
+    @staticmethod
+    def _no_guest_run(help_rc=0, help_err=""):
+        """A Linux host where omvm works but no libvirt guest is defined."""
+        def run(argv, timeout=30):
+            if len(argv) >= 2 and argv[1] == "help":
+                if help_rc:
+                    return help_rc, "", help_err
+                return 0, "  omvm start|stop|restart|pause|resume NAME\n  omvm mode NAME\n", ""
+            if "domstate" in argv:
+                return 1, "", f"error: failed to get domain '{gui.VM}'"
+            if len(argv) >= 2 and argv[1] == "mode":
+                return 1, "", f"error: {gui.VM}: no such VM"
+            if len(argv) >= 2 and argv[1] == "perf":
+                return 1, "", "error: perf unavailable"
+            if argv[:3] == ["systemctl", "--user", "is-active"]:
+                return 4, "inactive", f"Unit {gui.WATCHDOG} could not be found."
+            if argv[0] == "lsusb":
+                return 1, "", ""
+            return 0, "", ""
+        return run
+
+    def test_selftest_passes_on_linux_with_no_defined_guests(self):
+        # `omvm apple-services status NAME` exits 0 with JSON for an undefined VM
+        # (dumpxml fails -> empty XML; share/apple-services-status.py still reports),
+        # so the required SEP check holds; only domain-dependent checks relax.
+        for sep in ({"tier": "basic", "action": "unsupported", "subtitle": "Unavailable on unknown board"},
+                    {"tier": "apple-services", "action": "not_defined",
+                     "subtitle": f"{gui.VM} is not a libvirt VM yet (omvm virt {gui.VM})"}):
+            with self.subTest(action=sep["action"]):
+                rc, out = self._selftest("linux", self._no_guest_run(), sep)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("warn virsh domstate", out)
+                self.assertIn("ok  SEP status", out)
+                self.assertNotIn("FAIL", out)
+
+    def test_selftest_still_fails_on_linux_when_sep_status_errors(self):
+        # A failing status command is a broken supported feature, not an optional probe.
+        sep = gui.sep_unavailable(gui.VM, "omvm: apple-services: unknown command")
+        rc, out = self._selftest("linux", self._no_guest_run(), sep)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL SEP status", out)
+
+    def test_selftest_shows_omvm_help_error_where_it_is_required(self):
+        run = self._no_guest_run(help_rc=127, help_err="/usr/bin/omvm: No such file or directory")
+        sep = {"tier": "basic", "action": "unsupported", "subtitle": "x"}
+        rc, out = self._selftest("linux", run, sep)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL omvm help: rc 127, 0 commands (/usr/bin/omvm: No such file or directory)", out)
+        # off Linux it is only a warning, and the reason is still shown
+        rc, out = self._selftest("darwin", run, sep)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("warn omvm help: rc 127, 0 commands (/usr/bin/omvm: No such file or directory)", out)
+        # a passing help prints no stray reason
+        rc, out = self._selftest("linux", self._no_guest_run(), sep)
+        self.assertRegex(out, r"ok  omvm help: rc 0, \d+ commands\n")
+
     def test_zero_legacy_streaming_strings_in_omvm_gui(self):
         text = GUI_PATH.read_text()
         lower = text.lower()

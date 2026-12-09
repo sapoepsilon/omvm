@@ -736,7 +736,7 @@ def selftest():
     rc, out, err = run_sync([omvm_bin(), "help"], 10)
     feats = parse_features(out)
     check("omvm help", rc == 0 and "mode" in feats,
-          f"rc {rc}, {len(feats)} commands" + (f" ({last_line(err)})" if rc and not on_linux else ""),
+          f"rc {rc}, {len(feats)} commands" + (f" ({last_line(err, out)})" if rc else ""),
           required=on_linux)
     check("omvm power verbs", {"restart", "pause", "resume"} <= feats,
           "start|stop|restart|pause|resume listed" if {"restart", "pause", "resume"} <= feats else
