@@ -115,9 +115,10 @@ manifest: its file must match the manifest's `sha256`, its vermagic must match
 the running kernel, and a loaded module's build ID must match that file.
 `kernel` is either an exact release or `auto` (the running kernel, which the
 vermagic check then binds the module to). The manifest is therefore the trust
-anchor for the module: a new kernel or provider build still needs a new review
-before its hash goes into the manifest; do not update a manifest merely to
-silence a mismatch.
+anchor for the module: a new provider build still needs a new review before its
+hash goes into the manifest; do not update a manifest merely to silence a
+mismatch. The packaged module a kernel update replaces is re-pinned only through
+`repin` (below), which trusts pacman's record of the installed kernel package.
 
 `share/apple-helpers.py` no longer carries a hardcoded kernel release or
 module SHA-256 (they were one machine's values). Trust for this root helper,
@@ -128,6 +129,55 @@ vermagic and build-ID checks. With `kernel: "auto"` the release comparison is
 always true by construction, so the module's vermagic is the only kernel
 binding; pin an exact release instead when a manifest must refuse every other
 kernel.
+
+## Kernel and omvm updates
+
+The unified `linux-aurora` package ships the module at
+`/usr/lib/omvm-apple-services/omvm-uid1-provider.ko`, and every kernel update
+rebuilds it, so its digest always changes. The one exception to "a new build
+needs a new manifest" is that packaged module: `apple-helpers.py repin`
+re-pins the manifest's `provider.module` and `provider.kernel` (and the same two
+fields of `/etc/omvm/apple-helpers.template.json`, which omarchy-mac-pkgs'
+`import` writes and `enable` copies from) to it, only after checking that:
+
+- the manifest already pins that packaged path (a module copied in by an older
+  import, anywhere else, is never re-pinned: import again);
+- `linux-aurora` is installed and lists the module among its files in pacman's
+  local database (`/var/lib/pacman/local`, root-owned, read with the same
+  `secure_file` checks), and the module's bytes match the `sha256digest`
+  pacman recorded for it in that package's mtree;
+- the kernel release in the module's vermagic is one the same package installs
+  (`usr/lib/modules/RELEASE/vmlinuz` in its file list);
+- the resulting manifest validates.
+
+Anything else fails closed and leaves both files as they were; the replaced
+manifest is kept under `/var/lib/omvm/apple-helpers/install-backups`. The
+J314c gate comes first, as everywhere else. The kernel pin becomes the exact
+new release, so until the next boot the provider (already loaded from the old
+kernel) keeps running and `omvm doctor` says a restart is pending.
+
+The helper and its units are copies outside the package, so an omvm update
+leaves them behind as well. Both are handled by one idempotent command, which
+omvm's pacman hook (`packaging/pacman/omvm-apple-helpers.hook`, run after any
+transaction that touches the packaged module or the helper files) runs, and
+which is also the manual recovery on a single-install Mac:
+
+```sh
+sudo /usr/lib/omvm/share/install-apple-helpers.py --refresh
+# the same, from omarchy-mac-pkgs: omarchy-macos-vm apple-services repin
+```
+
+It copies this omvm's helper and units over the installed ones (the SEP signer's
+script and unit only where they are installed), backing up what it replaces,
+rewrites the helper sudo rule (which now also allows `check`), reloads systemd
+when it is running, then runs `repin`. It does nothing on a host without the
+helpers and never starts, stops or restarts a service. If the hook did not run,
+the UID1 provider service re-pins a stale packaged pin itself at boot, with the
+same checks, before it loads the module; a manifest that still does not match
+names the command above. `omvm helpers check` (sudo, no password, through the
+installed rule) reports the pin against the running kernel; `omvm doctor` runs
+it, and compares the installed copies with omvm's, for every host with an
+apple-services VM.
 
 Run from the reviewed repository checkout:
 

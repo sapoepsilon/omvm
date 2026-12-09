@@ -402,6 +402,15 @@ class OmvmEnv:
                 cp "$2" "$d/$n.xml" ;;
             undefine)
                 have "$2"; rm -f "$d/$2.xml" "$d/$2.autostart" ;;
+            list)
+                # --name output: every domain with --all, else the active ones.
+                all=0; for a in "$@"; do [ "$a" = --all ] && all=1; done
+                for f in "$d"/*.xml; do
+                    [ -f "$f" ] || continue
+                    n="$(basename "$f" .xml)"
+                    [ "$all" = 1 ] || [ -f "$d/$n.state" ] && echo "$n"
+                done
+                exit 0 ;;
             dumpxml)
                 shift; [ "${{1:-}}" = --inactive ] && shift
                 have "$1"; cat "$d/$1.xml" ;;

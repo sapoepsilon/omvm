@@ -10,6 +10,11 @@ User=root
 Group=root
 EnvironmentFile=/etc/omvm/sep-identity.conf
 ExecStartPre=/usr/bin/modprobe apple_sep provision_keybag=0
+# apple_sep creates /dev/sep-bio only once the enclave has booted, seconds after
+# the module loads: wait up to 60 s for the node instead of failing once per
+# boot. A plain poll: udevadm wait would need netlink, which
+# RestrictAddressFamilies=AF_UNIX refuses.
+ExecStartPre=/bin/sh -c 'i=0; while [ ! -c /dev/sep-bio ]; do i=$$((i+1)); [ $$i -le 120 ] || { echo "omvm-sep-identity: /dev/sep-bio did not appear" >&2; exit 1; }; sleep 0.5; done'
 ExecStart=/usr/bin/python3 /usr/local/libexec/omvm-sep-identity-provider.py --socket /run/omvm-identity/sep.sock --allow-uid ${SEP_IDENTITY_ALLOW_UID} --public-key ${SEP_IDENTITY_PUBLIC_KEY} --device /dev/sep-bio
 RuntimeDirectory=omvm-identity
 RuntimeDirectoryMode=0755
