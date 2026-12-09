@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -47,6 +48,21 @@ REVIEWED_DIAGNOSTIC_SHA256 = {
     'fafb4669df93ba421233ec309ae7ca41bead4dc6e25212de00cfde48f0676528',
 }
 SEEDS_SHA256 = '1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d'
+# The UID1 module the unified kernel package builds and installs (outside
+# /usr/lib/modules, so depmod never autoloads it). A kernel update replaces it,
+# and `repin` follows it there, but only to a file that pacman's own database
+# says that package installed with exactly these bytes. Any other module path
+# (an imported legacy build) is never re-pinned automatically.
+PACKAGED_MODULE_IN_PACKAGE = 'usr/lib/omvm-apple-services/omvm-uid1-provider.ko'
+PACKAGED_MODULE = Path('/' + PACKAGED_MODULE_IN_PACKAGE)
+MODULE_PACKAGES = ('linux-aurora',)
+PACMAN_LOCAL = Path('/var/lib/pacman/local')
+# omarchy-mac-pkgs' `omarchy-macos-vm apple-services import` keeps the provider
+# pins for later `enable` runs here; `repin` keeps it in step with the manifest.
+TEMPLATE = Path('/etc/omvm/apple-helpers.template.json')
+BACKUPS = Path('/var/lib/omvm/apple-helpers/install-backups')
+REPIN_HINT = ('sudo omarchy-macos-vm apple-services repin '
+              '(or sudo /usr/lib/omvm/share/install-apple-helpers.py --refresh)')
 
 
 class Failure(Exception):
@@ -155,7 +171,16 @@ def validate_provider(p):
     require(isinstance(p, dict) and required <= set(p) <= allowed, 'invalid provider fields')
     kernel = p['kernel']
     require(isinstance(kernel, str) and bool(KERNEL.fullmatch(kernel)), 'invalid provider kernel')
-    artifact(p['module'])
+    try:
+        artifact(p['module'])
+    except Failure as exc:
+        # A kernel package update replaces the packaged module: say how to
+        # follow it instead of only failing (still closed until re-pinned).
+        if (str(exc) == 'artifact digest mismatch' and isinstance(p['module'], dict)
+                and p['module'].get('path') == str(PACKAGED_MODULE)):
+            raise Failure('UID1 module changed since it was pinned (kernel package update?); '
+                          're-pin it to the package-owned module: ' + REPIN_HINT) from None
+        raise
     artifact(p['diagnostic'])
     require(p['diagnostic']['sha256'] in REVIEWED_DIAGNOSTIC_SHA256, 'unreviewed UID1 diagnostic')
     artifact(p['seeds'])
@@ -365,6 +390,185 @@ def initialize_provider(cfg):
         st=provider_status(cfg)
     require(st['state'] == 2, 'UID1 provider is not READY')
     require(st['flags'] & 6 == 6, 'READY provider has not retained its resources')
+
+
+def atomic_write(path, data, mode=0o600):
+    """Replace PATH with DATA (MODE, owned by this root process) atomically and durably."""
+    path = Path(path)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def pacman_entry(package):
+    """Pacman's local database entry of the installed PACKAGE: (version, entry dir, file list)."""
+    found = []
+    for entry in sorted(PACMAN_LOCAL.glob(package + '-*')):
+        desc = entry / 'desc'
+        if not desc.is_file():
+            continue
+        fields, key = {}, None
+        for line in secure_file(desc, 1024 * 1024).decode('utf-8', 'replace').splitlines():
+            if len(line) > 1 and line.startswith('%') and line.endswith('%'):
+                key = line
+                fields[key] = []
+            elif key and line:
+                fields[key].append(line)
+        if fields.get('%NAME%') == [package]:
+            found.append((fields.get('%VERSION%', ['?'])[0], entry))
+    require(len(found) == 1, package + ' is not installed (pacman local database)')
+    version, entry = found[0]
+    files, section = set(), False
+    for line in secure_file(entry / 'files', 64 * 1024 * 1024).decode('utf-8', 'surrogateescape').splitlines():
+        if len(line) > 1 and line.startswith('%') and line.endswith('%'):
+            section = line == '%FILES%'
+        elif section and line:
+            files.add(line)
+    return version, entry, files
+
+
+def mtree_sha256(entry, relative):
+    """The sha256digest pacman recorded for RELATIVE (a regular file) in ENTRY's mtree."""
+    data = gzip.decompress(secure_file(entry / 'mtree', 64 * 1024 * 1024))
+    defaults = {}
+    for line in data.decode('utf-8', 'surrogateescape').splitlines():
+        words = line.split()
+        if not words or words[0].startswith('#'):
+            continue
+        if words[0] == '/set':
+            defaults.update(w.split('=', 1) for w in words[1:] if '=' in w)
+            continue
+        if words[0] == '/unset':
+            for w in words[1:]:
+                defaults.pop(w, None)
+            continue
+        if words[0] != './' + relative:
+            continue
+        fields = dict(defaults)
+        fields.update(w.split('=', 1) for w in words[1:] if '=' in w)
+        require(fields.get('type') == 'file', relative + ' is not a regular file in its package')
+        digest = fields.get('sha256digest', '')
+        require(bool(HASH.fullmatch(digest)), 'its package recorded no SHA256 for ' + relative)
+        return digest
+    raise Failure(relative + ' is not in its package mtree')
+
+
+def packaged_module():
+    """Verify the package-owned UID1 module and return the pins it calls for:
+    {'kernel': release, 'module': {'path', 'sha256'}, 'package': 'name version'}.
+
+    Fails closed unless a MODULE_PACKAGES package is installed, lists both the
+    module and its kernel's usr/lib/modules/RELEASE/vmlinuz among its files,
+    and recorded exactly the module's current bytes in its mtree. RELEASE comes
+    from the module's own vermagic."""
+    relative = PACKAGED_MODULE_IN_PACKAGE
+    errors = []
+    for package in MODULE_PACKAGES:
+        try:
+            version, entry, files = pacman_entry(package)
+        except Failure as exc:
+            errors.append(str(exc))
+            continue
+        name = f'{package} {version}'
+        require(relative in files, f'{PACKAGED_MODULE} is not owned by {name}')
+        digest = mtree_sha256(entry, relative)
+        require(hashlib.sha256(secure_file(PACKAGED_MODULE)).hexdigest() == digest,
+                f'{PACKAGED_MODULE} differs from what {name} installed; not re-pinned')
+        vermagic = command(['/usr/bin/modinfo', '-F', 'vermagic', str(PACKAGED_MODULE)])
+        words = vermagic.decode('utf-8', 'replace').split()
+        require(bool(words) and bool(KERNEL.fullmatch(words[0])), 'the UID1 module has no usable vermagic')
+        release = words[0]
+        require(f'usr/lib/modules/{release}/vmlinuz' in files,
+                f'the UID1 module is built for kernel {release}, which {name} does not install')
+        return {'kernel': release, 'module': {'path': str(PACKAGED_MODULE), 'sha256': digest}, 'package': name}
+    raise Failure('no kernel package owns the UID1 module (' + '; '.join(errors) + ')')
+
+
+def repin():
+    """After a kernel package update, re-pin the manifest's (and the import
+    template's) UID1 module and kernel to the package-owned module. Nothing else
+    in either file changes, and the new manifest must validate before it
+    replaces the old one (kept under BACKUPS). Returns True when a pin changed."""
+    require_supported_board()
+    with locked(RUN / 'provider.lock'):
+        cfg = config()
+        require(isinstance(cfg, dict) and isinstance(cfg.get('provider'), dict)
+                and isinstance(cfg['provider'].get('module'), dict), 'invalid manifest fields')
+        pinned = cfg['provider']['module'].get('path')
+        require(pinned == str(PACKAGED_MODULE),
+                f'the manifest pins the UID1 module {pinned}, not the packaged {PACKAGED_MODULE}: '
+                'only the package-owned module is re-pinned (import the Apple services again)')
+        new = packaged_module()
+        provider = dict(cfg['provider'], kernel=new['kernel'], module=new['module'])
+        changed = provider != cfg['provider']
+        if changed:
+            updated = dict(cfg, provider=provider)
+            validate(updated)
+            old = secure_file(CONFIG, 1024 * 1024)
+            private_dir(BACKUPS.parent)
+            private_dir(BACKUPS)
+            atomic_write(BACKUPS / ('manifest.' + hashlib.sha256(old).hexdigest()[:12] + '.json'), old)
+            atomic_write(CONFIG, (json.dumps(updated, indent=2) + '\n').encode())
+        if TEMPLATE.exists():
+            template = json.loads(secure_file(TEMPLATE, 1024 * 1024))
+            tp = template.get('provider') if isinstance(template, dict) else None
+            if (isinstance(tp, dict) and isinstance(tp.get('module'), dict)
+                    and tp['module'].get('path') == str(PACKAGED_MODULE)
+                    and (tp.get('kernel') != new['kernel'] or tp['module'] != new['module'])):
+                template['provider'] = dict(tp, kernel=new['kernel'], module=new['module'])
+                atomic_write(TEMPLATE, (json.dumps(template, indent=2) + '\n').encode())
+                changed = True
+    release = os.uname().release
+    print(('UID1 provider re-pinned to ' if changed else 'UID1 provider already pinned to ')
+          + f"{new['package']} (kernel {new['kernel']})")
+    if release != new['kernel']:
+        print(f"Restart into {new['kernel']} (running {release}): the provider loads it at the next boot.")
+    return changed
+
+
+def provider_pin_stale(cfg):
+    """True when the manifest pins the packaged module and that file no longer
+    matches the pin (a kernel package update replaced it)."""
+    provider = cfg.get('provider') if isinstance(cfg, dict) else None
+    module = provider.get('module') if isinstance(provider, dict) else None
+    if not isinstance(module, dict) or module.get('path') != str(PACKAGED_MODULE):
+        return False
+    try:
+        return sha256_file(PACKAGED_MODULE) != module.get('sha256')
+    except (Failure, OSError):
+        return False
+
+
+def check(cfg):
+    """Read-only provider pin check (`omvm doctor`): 0 ok, 2 restart pending, 1 failed."""
+    require_supported_board()
+    try:
+        validate(cfg)
+    except Failure as exc:
+        print('UID1 provider pin: ' + str(exc))
+        return 1
+    p = cfg['provider']
+    release = os.uname().release
+    expected = resolve_kernel(p['kernel'])
+    if expected != release:
+        print(f'UID1 provider pinned to kernel {expected}, running {release}: restart into {expected}')
+        return 2
+    print(f"UID1 provider pin: kernel {release}, module {p['module']['path']} "
+          f"(sha256 {p['module']['sha256'][:12]})")
+    return 0
 
 
 def unit(name):
@@ -1043,7 +1247,7 @@ def gate(cfg,name,operation,phase,xml):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['validate','provider','serve','ready','gate','enroll','status'])
+    p.add_argument('action',choices=['validate','provider','serve','ready','gate','enroll','status','repin','check'])
     p.add_argument('args',nargs='*')
     a=p.parse_args()
     require(os.geteuid()==0,'root is required')
@@ -1051,7 +1255,18 @@ def main():
     if a.action=='validate':
         validate(cfg); print('manifest verified')
     elif a.action=='provider':
+        if provider_pin_stale(cfg):
+            # The pacman hook that follows kernel updates did not run (an older
+            # omvm, or hooks skipped): re-pin, fully verified, then go on.
+            repin()
+            cfg=config()
         ensure_provider(cfg)
+    elif a.action=='repin':
+        require(not a.args,'repin takes no arguments')
+        repin()
+    elif a.action=='check':
+        require(not a.args,'check takes no arguments')
+        return check(cfg)
     elif a.action=='serve':
         serve(cfg,*a.args)
     elif a.action=='ready':

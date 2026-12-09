@@ -4,7 +4,8 @@
 # aquarat/apple-macos-arm64-vm-guest. Ships no Apple software: the boot ROM
 # (AVPBooter), restore image (IPSW) and Xcode come from the user's own Mac.
 #
-#   omvm helpers status NAME | install-hook  Linux Apple Account helper readiness
+#   omvm helpers status NAME | check | install-hook  Linux Apple Account helper readiness;
+#                               check: the UID1 module pin against the running kernel
 #   omvm doctor                 check this host
 #   omvm kvm-params [status|apply|undo]  the kernel command line switches the macOS
 #                               guest needs (kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1)
@@ -540,16 +541,88 @@ cmd_kvm_params() {
 }
 
 # ---------------------------------------------------------------- doctor
+# The opt-in Apple helpers (docs/apple-helpers.md): installed by
+# share/install-apple-helpers.py outside the package, so a package update leaves
+# them behind until its pacman hook (packaging/pacman) or a --refresh copies
+# them again. OMVM_HELPERS_ROOT prefixes the installed paths (tests only).
+HELPERS_BIN=/usr/local/libexec/omvm-apple-helpers
+helpers_installed_copies() { # "installed-path share-file" pairs
+    local r="${OMVM_HELPERS_ROOT:-}"
+    printf '%s %s\n' \
+        "$r$HELPERS_BIN" apple-helpers.py \
+        "$r/etc/systemd/system/omvm-uid1-provider.service" omvm-uid1-provider.service \
+        "$r/etc/systemd/system/omvm-fairplay@.service" omvm-fairplay@.service \
+        "$r/usr/local/libexec/omvm-sep-identity-provider.py" sep-identity-provider.py \
+        "$r/etc/systemd/system/omvm-sep-identity.service" omvm-sep-identity.service
+}
+helpers_stale() { # the installed copies that differ from this omvm's share/ (none: helpers not installed or current)
+    local dst src
+    while read -r dst src; do
+        [ -f "$dst" ] || continue
+        cmp -s "$dst" "$SHARE/$src" || echo "$dst"
+    done < <(helpers_installed_copies)
+}
+HELPERS_REFRESH="sudo $SHARE/install-apple-helpers.py --refresh"
+# The VMs in the apple-services tier, as need_start_board decides: a VMDIR/apple_services
+# flag, or identity=on in the libvirt definition (one defined before the flag existed).
+apple_services_vms() {
+    local d n
+    {
+        for d in "$IMAGES"/vms/*/; do
+            [ -e "$d/apple_services" ] && basename "$d"
+        done
+        if command -v virsh >/dev/null; then
+            while IFS= read -r n; do
+                [ -n "$n" ] && valid_name "$n" || continue
+                grep -q 'identity=on' <<<"$("${VIRSH[@]}" dumpxml --inactive "$n" 2>/dev/null || true)" && echo "$n"
+            done < <("${VIRSH[@]}" list --all --name 2>/dev/null || true)
+        fi
+    } | sort -u
+    return 0
+}
+# doctor's Apple helper checks (J314c only): installed copies against this omvm,
+# then the root manifest's UID1 module pin (`omvm-apple-helpers check`, sudo -n).
+doctor_apple_helpers() {
+    local stale out rc=0 rc_check=0 r="${OMVM_HELPERS_ROOT:-}"
+    if [ ! -e "$r$HELPERS_BIN" ]; then
+        warn "Linux Apple helpers not installed (omarchy-macos-vm apple-services import, then enable)"
+        return 0
+    fi
+    stale="$(helpers_stale | tr '\n' ' ')"
+    if [ -n "$stale" ]; then
+        bad "installed Apple helpers differ from omvm $VERSION's (${stale% }): $HELPERS_REFRESH"
+        rc=1
+    else ok "installed Apple helpers match omvm $VERSION"; fi
+    out="$(sudo -n "$HELPERS_BIN" check 2>&1)" || rc_check=$?
+    case "$rc_check" in
+    0) ok "${out:-UID1 provider pin checked}" ;;
+    2) warn "$out" ;;
+    *)
+        if [ -z "$out" ] || grep -q '^sudo:' <<<"$out"; then
+            warn "UID1 provider pin not checked (sudo -n refused: ${out:-no output}); refresh the helpers' sudo rule: $HELPERS_REFRESH"
+        else
+            bad "$(tail -n 1 <<<"$out")"; rc=1
+        fi ;;
+    esac
+    return $rc
+}
+
 cmd_doctor() {
     local fails=0
     say "omvm $VERSION host check"
-    local tier; tier="$(omvm_tier)" || exit 1
-    if [ "$tier" = basic ]; then ok "profile tier: basic (KVM vmapple, no SEP/UID1/FairPlay required)"
+    local tier avms; tier="$(omvm_tier)" || exit 1
+    avms="$(apple_services_vms | tr '\n' ' ')"; avms="${avms% }"
+    if [ "$tier" = basic ] && [ -z "$avms" ]; then ok "profile tier: basic (KVM vmapple, no SEP/UID1/FairPlay required)"
     else
-        warn "profile tier: apple-services (experimental opt-in)"
+        # A VM's own tier counts as much as OMVM_TIER (the tier only of new VMs):
+        # start and status check an enrolled VM whatever the global setting.
+        if [ "$tier" = basic ]; then warn "profile tier: basic for new VMs; apple-services (experimental opt-in) VMs: $avms"
+        else warn "profile tier: apple-services (experimental opt-in)${avms:+; VMs: $avms}"; fi
         # The same gate setup, run and virt apply: fail here, not at the first start.
         local board
-        if has_compatible "$APPLE_SERVICES_BOARD"; then ok "apple-services board: J314c ($APPLE_SERVICES_BOARD)"
+        if has_compatible "$APPLE_SERVICES_BOARD"; then
+            ok "apple-services board: J314c ($APPLE_SERVICES_BOARD)"
+            doctor_apple_helpers || fails=1
         else
             board="$(board_name 2>/dev/null || true)"
             bad "the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c (14-inch MacBook Pro, M1 Max), not on this board (${board:-unknown, no device tree}): setup, run and virt refuse it here. Use the basic tier: OMVM_TIER=basic"
@@ -930,6 +1003,10 @@ need_start_board() { # NAME (also: the KVM switches every guest needs)
     local sxml; sxml="$("${VIRSH[@]}" dumpxml --inactive "$1" 2>/dev/null || true)"
     if grep -q 'identity=on' <<<"$sxml" || [ -e "$IMAGES/vms/$1/apple_services" ]; then
         need_apple_services_board "$1"
+        # Version skew after an omvm update whose pacman hook did not run: say
+        # so (the root gate still decides whether the guest may start).
+        local stale; stale="$(helpers_stale | tr '\n' ' ')"
+        [ -z "$stale" ] || warn "$1: installed Apple helpers differ from omvm $VERSION's (${stale% }): $HELPERS_REFRESH" >&2
     fi
 }
 is_virt() { valid_name "$1" && [ ! -d "$UPSTREAM/artifacts/runs/$1" ] && command -v virsh >/dev/null &&
@@ -2125,8 +2202,9 @@ usb) shift; cmd_usb "$@" ;;
 show) shift; cmd_show "$@" ;;
 helpers) shift; case "${1:-}" in
     status) need_name "${2:?usage: omvm helpers status NAME}"; sudo -n /usr/local/libexec/omvm-apple-helpers status "$2" ;;
+    check) sudo -n /usr/local/libexec/omvm-apple-helpers check ;;
     install-hook) python3 "$SHARE/apple-helpers-hook.py" ;;
-    *) die "usage: omvm helpers status NAME | install-hook" ;;
+    *) die "usage: omvm helpers status NAME | check | install-hook" ;;
     esac ;;
 virt-hook) shift
     export OMVM_BATCH=1   # no one can answer a prompt here

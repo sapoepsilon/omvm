@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Install reviewed helpers; enable host prerequisites and launch VM helpers on demand."""
+"""Install reviewed helpers; enable host prerequisites and launch VM helpers on demand.
+
+    install-apple-helpers.py MANIFEST   install (or change) the root manifest and helpers
+    install-apple-helpers.py --refresh  after a package update: copy this omvm's helper
+                                        and units over the installed ones, then re-pin
+                                        the UID1 module to the package-owned one
+"""
 import argparse
 import importlib.util
 import json
@@ -13,6 +19,24 @@ HERE=Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location('helpers',HERE/'apple-helpers.py')
 helpers=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
+
+HELPER=Path('/usr/local/libexec/omvm-apple-helpers')
+SUDOERS=Path('/etc/sudoers.d/omvm-apple-helpers')
+BACKUPS=Path('/var/lib/omvm/apple-helpers/install-backups')
+# Installed by this installer from share/, outside the package.
+DESTINATIONS={
+    HELPER:('apple-helpers.py',0o755),
+    Path('/etc/systemd/system/omvm-uid1-provider.service'):('omvm-uid1-provider.service',0o644),
+    Path('/etc/systemd/system/omvm-fairplay@.service'):('omvm-fairplay@.service',0o644),
+}
+# Installed from share/ by omarchy-mac-pkgs' apple-services import (the SEP
+# signer): refreshed only where they are already installed.
+SEP_DESTINATIONS={
+    Path('/usr/local/libexec/omvm-sep-identity-provider.py'):('sep-identity-provider.py',0o755),
+    Path('/etc/systemd/system/omvm-sep-identity.service'):('omvm-sep-identity.service',0o644),
+}
+# systemd is the running init (not a chroot or an image being built).
+SYSTEMD_RUNNING=Path('/run/systemd/system')
 
 
 def atomic(path,data,mode):
@@ -31,10 +55,72 @@ def atomic(path,data,mode):
         if os.path.exists(name):os.unlink(name)
 
 
+def sudoers(allow_uid):
+    content=(f"#{allow_uid} ALL=(root) NOPASSWD: {HELPER} gate *, {HELPER} status *, {HELPER} check\n")
+    with tempfile.NamedTemporaryFile(mode='w',prefix='omvm-sudoers-',delete=True) as f:
+        f.write(content); f.flush()
+        helpers.command(['/usr/bin/visudo','-cf',f.name])
+    return content
+
+
+def place(target,source,mode):
+    """Copy SOURCE over TARGET, keeping a backup of different old contents. -> changed"""
+    new=source.read_bytes()
+    if target.exists():
+        old=target.read_bytes()
+        if old==new and (target.stat().st_mode&0o7777)==mode:
+            return False
+        if old!=new:
+            BACKUPS.mkdir(parents=True,exist_ok=True,mode=0o700)
+            atomic(BACKUPS/(target.name+'.'+helpers.hashlib.sha256(old).hexdigest()[:12]),old,0o600)
+    atomic(target,new,mode)
+    return True
+
+
+def refresh():
+    """Idempotent: run by the omvm pacman hook after omvm or the kernel package
+    changes, and by `omarchy-macos-vm apple-services repin`. Only acts where the
+    helpers are installed; never starts, stops or restarts a service."""
+    helpers.require(os.geteuid()==0,'run installer as root')
+    if not (helpers.CONFIG.exists() or HELPER.exists()):
+        print('omvm Apple helpers are not installed here; nothing to refresh')
+        return 0
+    helpers.require_supported_board()
+    changed=[]
+    for target,(source,mode) in DESTINATIONS.items():
+        if place(target,HERE/source,mode):changed.append(str(target))
+    for target,(source,mode) in SEP_DESTINATIONS.items():
+        if target.exists() and place(target,HERE/source,mode):changed.append(str(target))
+    if helpers.CONFIG.exists():
+        content=sudoers(helpers.config()['allow_uid']).encode()
+        if not SUDOERS.exists() or SUDOERS.read_bytes()!=content:
+            atomic(SUDOERS,content,0o440); changed.append(str(SUDOERS))
+    if changed and SYSTEMD_RUNNING.is_dir():
+        helpers.command(['/usr/bin/systemctl','daemon-reload'])
+    print('Refreshed: '+', '.join(changed) if changed else 'Installed helpers already match this omvm.')
+    status=0
+    if helpers.CONFIG.exists():
+        try:
+            helpers.repin()
+        except (helpers.Failure,OSError,ValueError,KeyError,subprocess.TimeoutExpired) as exc:
+            print('UID1 provider not re-pinned: '+str(exc))
+            status=1
+    if changed:
+        print('No service was started, stopped or restarted: running helpers use the new files '
+              'from their next start (the UID1 provider and SEP signer at the next boot).')
+    return status
+
+
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('manifest',type=Path)
+    p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('manifest',type=Path,nargs='?')
+    p.add_argument('--refresh',action='store_true',
+                   help='update installed helper copies from this omvm and re-pin the UID1 module')
     a=p.parse_args()
+    if a.refresh:
+        helpers.require(a.manifest is None,'--refresh takes no manifest')
+        raise SystemExit(refresh())
+    helpers.require(a.manifest is not None,'usage: install-apple-helpers.py MANIFEST | --refresh')
     helpers.require(os.geteuid()==0,'run installer as root')
     helpers.require_supported_board()
     data=helpers.secure_file(a.manifest,1024*1024)
@@ -49,28 +135,15 @@ def main():
             for name in managed_names:
                 r=subprocess.run(['/usr/bin/systemctl','is-active','--quiet',helpers.unit(name)])
                 helpers.require(r.returncode!=0,'stop persistent FairPlay services before changing their manifest')
-    content=f"#{cfg['allow_uid']} ALL=(root) NOPASSWD: /usr/local/libexec/omvm-apple-helpers gate *, /usr/local/libexec/omvm-apple-helpers status *\n"
-    with tempfile.NamedTemporaryFile(mode='w',prefix='omvm-sudoers-',delete=True) as f:
-        f.write(content); f.flush()
-        helpers.command(['/usr/bin/visudo','-cf',f.name])
-    backups=Path('/var/lib/omvm/apple-helpers/install-backups')
-    backups.mkdir(parents=True,exist_ok=True,mode=0o700)
-    destinations={
-        Path('/usr/local/libexec/omvm-apple-helpers'):(HERE/'apple-helpers.py',0o755),
-        Path('/etc/systemd/system/omvm-uid1-provider.service'):(HERE/'omvm-uid1-provider.service',0o644),
-        Path('/etc/systemd/system/omvm-fairplay@.service'):(HERE/'omvm-fairplay@.service',0o644),
-    }
-    for target,(source,mode) in destinations.items():
-        new=source.read_bytes()
-        if target.exists() and target.read_bytes()!=new:
-            old=target.read_bytes()
-            atomic(backups/(target.name+'.'+helpers.hashlib.sha256(old).hexdigest()[:12]),old,0o600)
-        atomic(target,new,mode)
+    content=sudoers(cfg['allow_uid'])
+    for target,(source,mode) in DESTINATIONS.items():
+        place(target,HERE/source,mode)
     if helpers.CONFIG.exists() and helpers.secure_file(helpers.CONFIG)!=data:
         old=helpers.secure_file(helpers.CONFIG)
-        atomic(backups/('manifest.'+helpers.hashlib.sha256(old).hexdigest()[:12]+'.json'),old,0o600)
+        BACKUPS.mkdir(parents=True,exist_ok=True,mode=0o700)
+        atomic(BACKUPS/('manifest.'+helpers.hashlib.sha256(old).hexdigest()[:12]+'.json'),old,0o600)
     atomic(helpers.CONFIG,data,0o600)
-    atomic('/etc/sudoers.d/omvm-apple-helpers',content.encode(),0o440)
+    atomic(SUDOERS,content.encode(),0o440)
     for name in cfg['vms']:
         helpers.private_dir(helpers.paths(name)[1].parent)
     helpers.command(['/usr/bin/systemctl','daemon-reload'])

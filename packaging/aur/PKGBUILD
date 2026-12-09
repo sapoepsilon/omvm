@@ -1,5 +1,9 @@
 # Maintainer: Izzy Mansurov <47342870+sapoepsilon@users.noreply.github.com>
 pkgname=omvm-git
+# epoch 1: the history was squashed (0.1.0.r197, 673329f), counting fewer
+# commits than the r200+ builds before it; pacman upgrades past them only
+# with a higher epoch.
+epoch=1
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Run macOS guest VMs under KVM on Omarchy (Apple Silicon M1/M2); ships no Apple software"
@@ -82,6 +86,11 @@ package() {
   install -Dm644 packaging/systemd/omvm-power.service "$pkgdir/usr/lib/systemd/user/omvm-power.service"
   install -Dm644 packaging/sysusers-omvm.conf "$pkgdir/usr/lib/sysusers.d/omvm.conf"
   install -Dm644 packaging/tmpfiles/omvm-udmabuf.conf "$pkgdir/usr/lib/tmpfiles.d/omvm-udmabuf.conf"
+
+  # Keeps the opt-in Apple helpers' installed copies and UID1 module pin in step
+  # with omvm and kernel updates (share/install-apple-helpers.py --refresh); a
+  # no-op on hosts without them.
+  install -Dm644 packaging/pacman/omvm-apple-helpers.hook "$pkgdir/usr/share/libalpm/hooks/omvm-apple-helpers.hook"
 
   install -Dm644 -t "$pkgdir/usr/share/doc/omvm" README.md AGENTS.md LICENSING.md
   cp -r --no-preserve=ownership docs "$pkgdir/usr/share/doc/omvm/docs"
