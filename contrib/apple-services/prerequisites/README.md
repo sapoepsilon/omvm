@@ -152,10 +152,16 @@ QEMU source remains GPL-2.0-or-later with existing notices preserved.
 
 ## Checks and limits
 
-The checks below describe the source-preservation checkpoint. The later
+The checks below describe the source-preservation checkpoint. The
 [validation record](../../../docs/apple-services.md#validation-record) also
-records successful fresh QEMU configuration and a dry-run build graph from the
-published chain. Full compilation, dependency rebuilds and runtime acceptance
+records a fresh QEMU configure and a `ninja -n` dry-run build graph, but that
+run was on 2026-11-14 at checkpoint `fd4794f`. It predates the 2026-12-08
+rewrite of this patch's Kconfig and meson hunks (`depends on GNUTLS`,
+`select VMAPPLE_IDENTITY if GNUTLS` and the `VMAPPLE_DMA_MAILBOX` and
+`VMAPPLE_FAIRPLAY` symbols), so it does not cover the published chain: the
+current Kconfig and meson text has not been through a configure.
+`provenance.json` records this as `qemu_fresh_configure_current_chain`, not
+performed. Full compilation, dependency rebuilds and runtime acceptance
 remain separate.
 
 Both prerequisite patches apply to their exact baselines. The SEP chain matches
@@ -178,9 +184,12 @@ out unless its device config enables them (`OMVM_MAILBOX=1` then fails with
 an error). That `--without-default-devices` behaviour follows from the Kconfig
 text and was not built. Like upstream's `VMAPPLE_VIRTIO_BLK`, the new
 `VMAPPLE_IDENTITY` and `VMAPPLE_FAIRPLAY` symbols register virtio-pci devices
-without `depends on VIRTIO_PCI`; `VMAPPLE` only implies `PCI_DEVICES`, so a
-minimal device config that enables either symbol must also enable
-`VIRTIO_PCI` (as vmapple's own virtio-blk already requires). The AES
+without `depends on VIRTIO_PCI`, and `VMAPPLE` only implies `PCI_DEVICES`.
+`VMAPPLE` selects `VMAPPLE_IDENTITY` whenever gnutls is found and implies
+`VMAPPLE_FAIRPLAY`, so any device config with `CONFIG_VMAPPLE=y` and without
+`VIRTIO_PCI` is expected to fail at link, not only one that enables these
+symbols by hand; such a config must enable `VIRTIO_PCI`, as vmapple's own
+virtio-blk already requires. No such config was built. The AES
 command-context corrections are off unless
 `-global apple-aes.x-command-context=on` is given; with it off, `aes.c`
 produces upstream's cipher output.
@@ -192,10 +201,11 @@ available to this review, and the build, KUnit and hardware record of the
 unpublished kernel branch cannot be checked from this directory. The
 2026-12-08 compile and Rust parser results recorded in earlier revisions
 applied to a prototype that this regeneration replaces; no Rust check covers
-the published bytes. Beyond the fresh configure and dry-run build graph in
-the validation record, no QEMU compile/link, guest run,
-hardware operation or reboot was performed. Source reconstruction is distinct
-from those integration checks.
+the published bytes. For the published QEMU chain, no configure, dry-run
+build graph, full compile/link, guest run, hardware operation or reboot was
+performed; the 2026-11-14 configure and dry run in the validation record
+covered checkpoint `fd4794f` only. Source reconstruction is distinct from
+those integration checks.
 
 Unrelated KVM/PAC changes, display/power experiments, unreferenced driver drafts,
 scratch copies and local toolchain settings are excluded from this directory.

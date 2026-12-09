@@ -252,11 +252,11 @@
           "warnings_as_errors": true
         }
       ],
-      "limitation": "Uses the existing configured QEMU headers/build flags; no full fresh configure/link/runtime validation. warnings_as_errors describes the published files; packaging_time_* fields keep the earlier result where it differed."
+      "limitation": "Uses the existing configured QEMU headers/build flags, not a fresh configure of the published chain (see qemu_fresh_configure_current_chain); no link or runtime validation. warnings_as_errors describes the published files; packaging_time_* fields keep the earlier result where it differed."
     },
     {
       "check": "rust_parser_only",
-      "passed": true,
+      "passed": null,
       "files": [
         "drivers/soc/apple/der.rs",
         "drivers/soc/apple/keybag.rs",
@@ -272,6 +272,13 @@
       "limitation": "Ran on the superseded 2026-12-08 prototype, not on the files regenerated on 2026-12-09, so its pass does not cover the published bytes. kernel_rust_compile was not performed either: no Rust check covers the current revision in omvm.",
       "covers_published_bytes": false,
       "checked_revision": "2026-12-08 prototype"
+    },
+    {
+      "check": "qemu_fresh_configure_current_chain",
+      "performed": false,
+      "passed": null,
+      "scope": "The fresh out-of-tree configure and ninja -n dry run in docs/apple-services.md#validation-record ran on 2026-11-14 at checkpoint fd4794f. The 2026-12-08 round 3 rewrite of this patch's hw/vmapple/Kconfig and meson.build hunks (depends on GNUTLS, select VMAPPLE_IDENTITY if GNUTLS, VMAPPLE_DMA_MAILBOX, VMAPPLE_FAIRPLAY) came later, so that run does not cover the published chain.",
+      "limitation": "The current Kconfig and meson text has not been through minikconf or meson; an undefined symbol or a select/depends conflict would not have been caught."
     },
     {
       "check": "kernel_rust_compile",
