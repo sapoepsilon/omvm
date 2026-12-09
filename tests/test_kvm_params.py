@@ -303,6 +303,22 @@ class DoctorTests(unittest.TestCase):
     def test_one_reads_as_y(self):
         self.assertIn("kvm.apple_pauth: Y", self.doctor(apple_pauth="1"))
 
+    def test_off_switch_is_a_failure_and_a_predating_kernel_a_warning(self):
+        """doctor always exits 1 in the harness (no /dev/kvm), so the line's marker is what
+        says whether a switch counts as a failure: ✗ off, ! not in the kernel, ✓ on."""
+        def marker(out, text):
+            lines = [l.strip() for l in out.splitlines() if text in l]
+            self.assertEqual(len(lines), 1, out)
+            return lines[0][0]
+        out = self.doctor(emulate_nisv_ldst="N")
+        self.assertEqual(marker(out, "kvm.emulate_nisv_ldst is N"), "✗")
+        self.assertEqual(marker(out, "kvm.apple_pauth: Y"), "✓")
+        out = self.doctor(apple_pauth="N")
+        self.assertEqual(marker(out, "kvm.apple_pauth is N"), "✗")
+        out = self.doctor(apple_pauth=None)
+        self.assertEqual(marker(out, "predates the switch"), "!")
+        self.assertEqual(marker(out, "kvm.emulate_nisv_ldst: Y"), "✓")
+
 
 class StartGateTests(unittest.TestCase):
     def setUp(self):
@@ -330,6 +346,56 @@ class StartGateTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("kvm.emulate_nisv_ldst is N", r.stderr)
         self.assertEqual(self.h.state("macos"), "running")
+
+    def test_tier_checks_before_the_shutdown(self):
+        """`omvm tier` restarts a running VM in the new tier: with a switch off it must refuse
+        while the guest still runs, not shut it down and then fail to start it."""
+        xml = ("<domain type='kvm'><name>macos</name><devices><graphics type='vnc'/></devices>"
+               "<qemu:commandline xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>"
+               "<qemu:arg value='-machine'/><qemu:arg value='uuid=1,aux-ram-share=on,identity=on'/>"
+               "</qemu:commandline></domain>")
+        d = self.h.vmdir("macos")
+        d.mkdir(parents=True, exist_ok=True)
+        for f in ("disk.img", "aux.img.trimmed"):
+            (d / f).write_bytes(b"x")
+        (d / "vm.json").write_text(hz.make_vm_json(1))
+        (d / "guest_user").write_text("testuser\n")
+        (d / "apple_services").touch()
+        self.h.domain_path("macos").write_text(xml)
+        self.h.set_state("macos", "running")
+        self.h.set_kvm("emulate_nisv_ldst", "N")
+        r = self.h.run("tier", "macos", "basic", OMVM_FAIRPLAY="0")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("kvm.emulate_nisv_ldst is N", r.stderr)
+        self.assertEqual(self.h.state("macos"), "running")
+        self.assertNotIn("virsh shutdown", self.h.calls())
+        self.assertIn("identity=on", self.h.domain_path("macos").read_text())
+        # With the switch on the same call goes through: the refusal above was the gate.
+        self.h.set_kvm("emulate_nisv_ldst", "Y")
+        r = self.h.run("tier", "macos", "basic", OMVM_FAIRPLAY="0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.h.state("macos"), "running")
+        self.assertNotIn("identity=on", self.h.domain_path("macos").read_text())
+
+    def test_gui_and_setup_fail_before_qemu(self):
+        self.h.set_kvm("emulate_nisv_ldst", "N")
+        r = self.h.run("gui", "macos")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("kvm.emulate_nisv_ldst is N", r.stderr)
+        self.assertNotIn("vm-run.sh", self.h.calls())
+        # setup: past its earlier checks (a restored bundle exists), the switch stops it.
+        (self.h.images / (hz.BUNDLE.rsplit("-v", 1)[0] + "-restore")).mkdir(parents=True)
+        r = self.h.run("setup", OMVM_GUEST_USER="testuser")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("kvm.emulate_nisv_ldst is N", r.stderr)
+        # With the switch on both get past the gate.
+        self.h.set_kvm("emulate_nisv_ldst", "Y")
+        r = self.h.run("gui", "macos")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("vm-run.sh", self.h.calls())
+        r = self.h.run("setup", OMVM_GUEST_USER="testuser")
+        self.assertNotIn("kvm.emulate_nisv_ldst", r.stderr)
+        self.assertNotIn("no restored bundle", r.stderr)
 
     def test_virt_start_with_both_on(self):
         r = self.h.run("start", "macos")

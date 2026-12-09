@@ -186,34 +186,58 @@ class ReadmeKernelRecipeTests(unittest.TestCase):
         """)
 
     def recipe(self):
+        """The build block from the PKGBUILD edit through the install and boot
+        check (the clone/checkout lines before it need the network)."""
         readme = (ROOT / "README.md").read_text()
         start = readme.index("cd pkgbuilds/linux-aurora\n") + len("cd pkgbuilds/linux-aurora\n")
-        end = readme.index("# 30-60 min", start)
-        return readme[start:end]
+        end = readme.index("\n```", start)
+        return readme[start:end] + "\n"
 
-    def run_recipe(self, pkgbuild):
+    def run_recipe(self, pkgbuild, runs=1, makepkg_rc=0):
+        """Run the recipe with makepkg and sudo stubbed: makepkg leaves BUILT
+        (and exits makepkg_rc), sudo appends its command to INSTALLED."""
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            self.skipTest("the recipe is for GNU sed (sed -i without a suffix)")
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             (base / "PKGBUILD").write_text(pkgbuild)
-            fake = base / "bin" / "makepkg"
-            fake.parent.mkdir()
-            fake.write_text("#!/bin/sh\ntouch \"$(dirname \"$0\")/../BUILT\"\n")
-            fake.chmod(0o755)
-            env = dict(os.environ, PATH=f"{fake.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}")
-            r = subprocess.run(["bash", "-c", self.recipe()], cwd=base, env=env, capture_output=True, text=True)
-            return r, (base / "BUILT").exists(), (base / "PKGBUILD").read_text()
+            stubs = base / "bin"
+            stubs.mkdir()
+            for name, body in (
+                    ("makepkg", f"touch \"$(dirname \"$0\")/../BUILT\"\nexit {makepkg_rc}"),
+                    ("sudo", "echo \"$*\" >> \"$(dirname \"$0\")/../INSTALLED\"")):
+                (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+                (stubs / name).chmod(0o755)
+            env = dict(os.environ, PATH=f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+            for _ in range(runs):
+                r = subprocess.run(["bash", "-c", self.recipe()], cwd=base, env=env, capture_output=True, text=True)
+            installed = (base / "INSTALLED").read_text() if (base / "INSTALLED").exists() else ""
+            return r, (base / "BUILT").exists(), (base / "PKGBUILD").read_text(), installed
 
-    def test_matching_pkgbuild_builds_the_patched_kernel(self):
-        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
-            self.skipTest("the recipe is for GNU sed (sed -i without a suffix)")
-        r, built, out = self.run_recipe(self.PKGBUILD)
+    def test_matching_pkgbuild_builds_and_installs_the_patched_kernel(self):
+        r, built, out, installed = self.run_recipe(self.PKGBUILD)
         self.assertTrue(built, r.stderr)
         self.assertIn("sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963", out)
         self.assertIn("pkgbase=linux-aurora-vmapple\n", out)
+        self.assertEqual(installed.splitlines(), [
+            "pacman -U linux-aurora-vmapple-*.pkg.tar.*", "omarchy-apple-silicon-boot-check"])
+
+    def test_failed_build_installs_nothing(self):
+        r, built, _, installed = self.run_recipe(self.PKGBUILD, makepkg_rc=1)
+        self.assertTrue(built, r.stderr)
+        self.assertEqual(installed, "", "pacman -U ran after makepkg failed")
+
+    def test_rerun_does_not_rename_the_release_twice(self):
+        r, built, out, _ = self.run_recipe(self.PKGBUILD, runs=2)
+        self.assertIn("_aurorarel=16vmapple\n", out)
+        self.assertNotIn("vmapplevmapple", out)
+
+    def test_pin_comes_before_the_install(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertLess(readme.index("sudo tee -a /etc/default/update-m1n1"),
+                        readme.index("sudo pacman -U linux-aurora-vmapple-"))
 
     def test_changed_pkgbuild_stops_before_makepkg(self):
-        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
-            self.skipTest("the recipe is for GNU sed (sed -i without a suffix)")
         for label, old, new in (
                 ("source line", "omacom/linux-aurora.git#commit=${_commit}", "omacom/linux-aurora.git#tag=v1"),
                 ("pkgbase", "pkgbase=linux-aurora\n", "pkgbase='linux-aurora'\n"),
@@ -222,8 +246,9 @@ class ReadmeKernelRecipeTests(unittest.TestCase):
                 ("mesa path", "\"$pkgdir/usr/lib/linux-aurora/extract", "\"${pkgdir}/usr/lib/linux-aurora/extract"),
                 ("pkgname", 'pkgname=("$pkgbase" "$pkgbase-headers")', 'pkgname=("$pkgbase" "${pkgbase}-headers")')):
             with self.subTest(changed=label):
-                r, built, _ = self.run_recipe(self.PKGBUILD.replace(old, new))
+                r, built, _, installed = self.run_recipe(self.PKGBUILD.replace(old, new))
                 self.assertFalse(built, f"{label}: makepkg ran on a PKGBUILD the sed did not fully edit")
+                self.assertEqual(installed, "", f"{label}: pacman -U ran on a PKGBUILD the sed did not fully edit")
 
     def test_docs_match_the_kvm_checks(self):
         readme = (ROOT / "README.md").read_text().replace("\n", " ")

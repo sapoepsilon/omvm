@@ -342,18 +342,24 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
 
     def test_export_baseline_manifest_matches_the_prerequisite(self):
         """The baseline names exactly the files the export patch modifies (not
-        the ones it creates), with the prerequisite's hashes where they overlap."""
+        the ones it creates). The prerequisite leaves those files alone, so
+        their baseline is the base kernel's bytes, which the export patch
+        changes: no digest may equal the reconstruction's. The digests
+        themselves are checked against a kernel tree by
+        test_linux_base_hashes_and_application (OMVM_LINUX_AURORA_TREE)."""
         baseline = json.loads((EXPORT / "baseline-sha256.json").read_text(encoding="utf-8"))
         modified = [p for p, (is_new, _) in parse_patch(EXPORT / "export-attestation.patch").items()
                     if not is_new]
         self.assertEqual(sorted(baseline), sorted(modified))
         self.assertEqual(len(baseline), 5)
-        prereq = {f["path"]: f["prerequisite_sha256"] for f in self.data["patches"][0]["files"]}
+        prereq = {f["path"] for f in self.data["patches"][0]["files"]}
+        final = {f["path"]: f["sha256"] for f in
+                 self.validation("linux_prerequisite_then_export_reconstruction")["files"]}
         for path, digest in baseline.items():
             with self.subTest(path=path):
                 self.assertHex64(digest, path)
-                if path in prereq:
-                    self.assertEqual(digest, prereq[path])
+                self.assertNotIn(path, prereq)
+                self.assertNotEqual(digest, final[path])
 
     def test_reconstruction_hashes_follow_the_chain(self):
         check = self.validation("linux_prerequisite_then_export_reconstruction")

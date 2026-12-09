@@ -151,34 +151,12 @@ rebuilding.
 `vmapple/kvm-macos-guest` is `linux-aurora` 7.2.11.aurora16 (`omacom/linux-aurora`
 `bed544b`) plus the two KVM commits. Build it with Omarchy's PKGBUILD for that
 release, renamed to `linux-aurora-vmapple` so it installs next to the stock
-kernel, the way `omvm kernel build` used to:
+kernel, the way `omvm kernel build` used to.
 
-```sh
-git clone https://github.com/omacom/omarchy-pkgs ~/omarchy-pkgs
-cd ~/omarchy-pkgs && git checkout 0d01c62212   # linux-aurora 7.2.11.aurora16
-cd pkgbuilds/linux-aurora
-sed -i -e 's/^_aurorarel=\(.*\)$/_aurorarel=\1vmapple/' \
-  -e 's/^pkgbase=linux-aurora$/pkgbase=linux-aurora-vmapple/' \
-  -e 's|git+https://github.com/omacom/linux-aurora.git#commit=${_commit}|git+https://github.com/sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963|' \
-  -e 's/^  provides=(WIREGUARD-MODULE linux-asahi=${pkgver})$/  provides=(WIREGUARD-MODULE)/' \
-  -e '/^  conflicts=(linux-asahi)$/d' \
-  -e 's|"$pkgdir/usr/lib/linux-aurora/extract-mesa-calibration"|"$pkgdir/usr/lib/$pkgbase/extract-mesa-calibration"|' \
-  -e 's/^pkgname=("$pkgbase" "$pkgbase-headers")$/pkgname=("$pkgbase")/' PKGBUILD
-# Every substitution must have matched, or this would build an unpatched kernel
-# under the vmapple name: makepkg only runs if they all did.
-grep -q 'sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963' PKGBUILD &&
-  grep -q '^pkgbase=linux-aurora-vmapple$' PKGBUILD && grep -q '^_aurorarel=.*vmapple$' PKGBUILD &&
-  grep -q '^pkgname=("$pkgbase")$' PKGBUILD && grep -q '^  provides=(WIREGUARD-MODULE)$' PKGBUILD &&
-  ! grep -q '^  conflicts=(linux-asahi[) ]\|/usr/lib/linux-aurora/extract-mesa' PKGBUILD &&
-  makepkg -s                                   # 30-60 min
-sudo pacman -U linux-aurora-vmapple-*.pkg.tar.*
-sudo omarchy-apple-silicon-boot-check
-```
-
-Before that `pacman -U`, keep m1n1's device trees on the stock kernel, as the
-old `omvm kernel install` did: a same-version `…aurora16vmapple` sorts above
-the stock kernel, so `update-m1n1` would otherwise take its device trees from
-the side kernel. Skip this if
+First, before anything is installed, keep m1n1's device trees on the stock
+kernel, as the old `omvm kernel install` did: a same-version
+`…aurora16vmapple` sorts above the stock kernel, so `update-m1n1` would
+otherwise take its device trees from the side kernel. Skip this if
 `grep -qs dtb_overlays_kernel_modules /usr/lib/omarchy-mac/boot/dtb-overlays.sh`
 succeeds (omarchy-mac-boot already takes them from `linux-aurora`) or
 `/etc/default/update-m1n1` already has an `omvm:` block:
@@ -192,6 +170,31 @@ sudo tee -a /etc/default/update-m1n1 >/dev/null <<'EOF'
 _stock_mods="$(/bin/ls -d /lib/modules/*-ARCH | grep -v vmapple | sort -rV | head -1)"
 if [ -n "$_stock_mods" ]; then DTBS="$_stock_mods/dtbs/*.dtb"; fi
 EOF
+```
+
+Then build and install it:
+
+```sh
+git clone https://github.com/omacom/omarchy-pkgs ~/omarchy-pkgs
+cd ~/omarchy-pkgs && git checkout 0d01c62212   # linux-aurora 7.2.11.aurora16
+cd pkgbuilds/linux-aurora
+sed -i -e '/^_aurorarel=.*vmapple$/!s/^_aurorarel=\(.*\)$/_aurorarel=\1vmapple/' \
+  -e 's/^pkgbase=linux-aurora$/pkgbase=linux-aurora-vmapple/' \
+  -e 's|git+https://github.com/omacom/linux-aurora.git#commit=${_commit}|git+https://github.com/sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963|' \
+  -e 's/^  provides=(WIREGUARD-MODULE linux-asahi=${pkgver})$/  provides=(WIREGUARD-MODULE)/' \
+  -e '/^  conflicts=(linux-asahi)$/d' \
+  -e 's|"$pkgdir/usr/lib/linux-aurora/extract-mesa-calibration"|"$pkgdir/usr/lib/$pkgbase/extract-mesa-calibration"|' \
+  -e 's/^pkgname=("$pkgbase" "$pkgbase-headers")$/pkgname=("$pkgbase")/' PKGBUILD
+# Every substitution must have matched, or this would build an unpatched kernel
+# under the vmapple name: makepkg, and the install after it, only run if they
+# all did (and the build succeeded).
+grep -q 'sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963' PKGBUILD &&
+  grep -q '^pkgbase=linux-aurora-vmapple$' PKGBUILD && grep -q '^_aurorarel=.*vmapple$' PKGBUILD &&
+  grep -q '^pkgname=("$pkgbase")$' PKGBUILD && grep -q '^  provides=(WIREGUARD-MODULE)$' PKGBUILD &&
+  ! grep -q '^  conflicts=(linux-asahi[) ]\|/usr/lib/linux-aurora/extract-mesa' PKGBUILD &&
+  makepkg -s &&                                # 30-60 min
+  sudo pacman -U linux-aurora-vmapple-*.pkg.tar.* &&
+  sudo omarchy-apple-silicon-boot-check
 ```
 
 The recipe drops the `-headers` package (as the old `omvm kernel build` did),
@@ -216,15 +219,22 @@ kernel stays in the menu. `omarchy update` updates only the stock
 stock kernel (its boot check expects `linux-aurora`), then check that Limine
 still defaults to `linux-aurora-vmapple` and that `omvm doctor` passes from it.
 
-**Kernel command line.** The patched kernel keeps both KVM behaviours off
-unless its command line turns them on: `kvm.emulate_nisv_ldst=1` and
-`kvm.apple_pauth=1`. Without `kvm.apple_pauth` QEMU can't set the Apple PAuth
-registers (`KVM_SET_ONE_REG` fails with ENOENT). Add both once, then reboot:
+**Kernel command line.** A patched kernel with both switches keeps both KVM
+behaviours off unless its command line turns them on: `kvm.emulate_nisv_ldst=1`
+and `kvm.apple_pauth=1`. Without `kvm.apple_pauth` QEMU can't set the Apple
+PAuth registers (`KVM_SET_ONE_REG` fails with ENOENT). The kernel the recipe
+above builds (and an older omvm's side kernel) predates `kvm.apple_pauth`: only
+the NISV switch applies there, and its PAuth handling is always on. Add both
+once, then reboot:
 
 ```sh
 omvm kvm-params apply   # writes /etc/limine-entry-tool.d/omvm-kvm.conf, runs limine-update (sudo)
-omvm kvm-params         # after the reboot: both should read Y (exit 0 only then)
+omvm kvm-params         # after the reboot: each switch the kernel has should read Y
 ```
+
+`omvm kvm-params` exits 0 when every switch the kernel has reads Y; on a kernel
+that predates `kvm.apple_pauth` it warns that the switch is not in the kernel
+and still exits 0.
 
 The drop-in extends the default command line of every Limine entry (a
 kernel's own `KERNEL_CMDLINE` key would replace its whole line); a kernel
