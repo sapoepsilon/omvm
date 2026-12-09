@@ -118,6 +118,7 @@ class FreshVmCleanupTests(unittest.TestCase):
         self.h.define_fails.touch()
         r = self.h.run("virt", "vm1", hz.BUNDLE, "--mode", "remote")
         self.assertNotEqual(r.returncode, 0)
+        self.assertIn("disk cloned", r.stdout)   # it did get that far: the cleanup ran
         self.assertEqual(sorted(p.name for p in d.iterdir()), ["guest_user", "mac_wifi0", "notes.txt"])
         self.assertEqual((d / "guest_user").read_text(), "someone\n")
         self.assertEqual((d / "mac_wifi0").read_text(), "a2:00:00:00:00:01\n")
@@ -170,9 +171,13 @@ class RunStartDoctorTests(unittest.TestCase):
         # A v2 bundle (an `ok` line) and an oversized CPUS (a warning): both on
         # stderr, so x=$(omvm run -- cmd) holds only the command's output.
         h = hz.OmvmEnv(self.base, vm_json=hz.make_vm_json(2))
+        # The guest command's own output (vm-job.sh's stdout) must reach stdout.
+        job = h.upstream / "scripts" / "vm-job.sh"
+        job.write_text(job.read_text().replace("exit 0\n", "echo guest-output-marker\nexit 0\n"))
         r = h.run("run", hz.BUNDLE, "--", "true", CPUS="4096")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stdout, "guest-output-marker\n")
+        self.assertNotIn("guest-output-marker", r.stderr)
         self.assertIn("factory-model (v2) restore, basic tier", r.stderr)
         self.assertIn("CPUS=4096 is more than", r.stderr)
         self.assertIn("vm-job.sh true", h.calls())
@@ -305,11 +310,14 @@ class FleetQemuTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"no basic-tier QEMU with apple-vendor-cap at {plain} (QEMU_BIN)", r.stderr)
         self.assertEqual(line, "")
-        # One that has it is used as given.
-        self.fleet_qemu(True)
-        r, line = self.v2_qemu(QEMU_BIN=str(self.fleet))
+        # One that has it is used as given, though another capable QEMU
+        # (OMVM_QEMU) would be picked without it.
+        capable = self.h.base / "capable-qemu" / "qemu-system-aarch64"
+        hz.write_executable(capable, self.h.qemu.read_text())
+        self.fleet_qemu(False)
+        r, line = self.v2_qemu(QEMU_BIN=str(capable))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"OMVM_V2_QEMU={self.fleet} ", line)
+        self.assertIn(f"OMVM_V2_QEMU={capable} ", line)
 
 
 class GuiTests(unittest.TestCase):

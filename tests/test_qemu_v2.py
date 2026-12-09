@@ -53,11 +53,25 @@ class QemuV2WrapperTests(unittest.TestCase):
                 self.assertNotIn("identity=on", "\n".join(out))
                 self.assertNotIn("serial=", "\n".join(out))
 
-    def test_vendor_capability_is_not_doubled(self):
-        out = self.lines(self.run_wrapper(
-            ["-device", "vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=off,drive=aux"],
-            OMVM_V2_IDENTITY="0"))
-        self.assertEqual(out, ["-device", "vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=off,drive=aux"])
+    def test_vendor_capability_is_on_exactly_once(self):
+        for given, want in (
+            ("vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=on,drive=aux",
+             "vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=on,drive=aux"),
+            # =off panics a v2 guest: replaced in place.
+            ("vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=off,drive=aux",
+             "vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=on,drive=aux"),
+            ("vmapple-virtio-blk-pci,apple-vendor-cap=on,variant=aux,apple-vendor-cap=off",
+             "vmapple-virtio-blk-pci,apple-vendor-cap=on,variant=aux"),
+            # A bare device, with no properties, gets it too.
+            ("vmapple-virtio-blk-pci", "vmapple-virtio-blk-pci,apple-vendor-cap=on"),
+        ):
+            with self.subTest(given=given):
+                r = self.run_wrapper(["-device", given], OMVM_V2_IDENTITY="0")
+                self.assertEqual(self.lines(r), ["-device", want])
+                self.assertEqual("replaced by apple-vendor-cap=on" in r.stderr, "=off" in given)
+        # Other devices are left alone.
+        out = self.lines(self.run_wrapper(["-device", "virtio-blk-pci,drive=x"], OMVM_V2_IDENTITY="0"))
+        self.assertEqual(out, ["-device", "virtio-blk-pci,drive=x"])
 
     def test_apple_services_tier_identity_on_the_first_machine_only(self):
         args = SAMPLE + ["-machine", "aux-ram-share=on"]

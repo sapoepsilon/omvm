@@ -14,8 +14,9 @@ omarchy-settings' own omarchy-defaults.conf uses; limine-entry-tool appends
 each drop-in's value to the default line every Limine entry boots with (a
 kernel's own KERNEL_CMDLINE key would replace its whole command line instead).
 Only the two `kvm.` words change: any value they have (`=0`, `=N`, none) is
-replaced by `=1` in place, a repeat is dropped, every other word and line is
-kept as written. A missing switch goes on the first such line, or on a new line
+replaced by `=1` in place, a repeat is dropped, every other line is kept as
+written (a line that holds a switch keeps its words, single-spaced). Either
+quote style and a trailing `# comment` are recognised. A missing switch goes on the first such line, or on a new line
 when there is none. `undo` removes exactly these two words, any value, and a
 line left empty; exit 3 says only comments and blank lines remain (omvm then
 removes the file).
@@ -26,7 +27,10 @@ import sys
 PARAMS = ("kvm.emulate_nisv_ldst", "kvm.apple_pauth")
 HEADER = ("# omvm: macOS-guest KVM switches, off by default in the patched kernel.\n"
           "# Written by `omvm kvm-params apply`; `omvm kvm-params undo` takes them out.\n")
-LINE = re.compile(r'^(\s*KERNEL_CMDLINE\[("?)default\2\]\s*\+?=\s*")([^"\n]*)("\s*)$')
+# PREFIX (through the opening quote), VALUE, and the closing quote with any
+# trailing whitespace or comment; either quote style.
+LINE = re.compile(r'^(?P<prefix>\s*KERNEL_CMDLINE\[("?)default\2\]\s*\+?=\s*(?P<q>["\']))'
+                  r'(?P<value>(?:(?!(?P=q))[^\n])*)(?P<suffix>(?P=q)\s*(?:#.*)?)$')
 
 
 def param_of(word):
@@ -47,25 +51,28 @@ def edit(text, mode):
             out.append(line)
             continue
         words = []
-        for word in m.group(3).split():
+        for word in m.group("value").split():
             p = param_of(word)
             if p is None:
                 words.append(word)
             elif mode == "apply" and p not in seen:
                 seen.add(p)
                 words.append(p + "=1")
-        if mode == "undo" and not words and m.group(3).split():
+        if mode == "undo" and not words and m.group("value").split():
             continue   # a line that held only the switches
         if first is None:
             first = len(out)
-        out.append(m.group(1) + " ".join(words) + m.group(4) + line[len(body):])
+        if words == m.group("value").split():
+            out.append(line)   # no switch on it: kept byte for byte
+        else:
+            out.append(m.group("prefix") + " ".join(words) + m.group("suffix") + line[len(body):])
     if mode == "apply":
         missing = [p + "=1" for p in PARAMS if p not in seen]
         if missing and first is not None:
             m = LINE.match(out[first].rstrip("\n"))
-            words = m.group(3).split() + missing
+            words = m.group("value").split() + missing
             nl = out[first][len(out[first].rstrip("\n")):]
-            out[first] = m.group(1) + " ".join(words) + m.group(4) + nl
+            out[first] = m.group("prefix") + " ".join(words) + m.group("suffix") + nl
         elif missing:
             if not out:
                 out.append(HEADER)

@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 import xml.etree.ElementTree as ET
 
 CONFIG = Path('/etc/omvm/apple-helpers.json')
@@ -442,7 +443,10 @@ def pacman_entry(package):
 
 def mtree_sha256(entry, relative):
     """The sha256digest pacman recorded for RELATIVE (a regular file) in ENTRY's mtree."""
-    data = gzip.decompress(secure_file(entry / 'mtree', 64 * 1024 * 1024))
+    try:
+        data = gzip.decompress(secure_file(entry / 'mtree', 64 * 1024 * 1024))
+    except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise Failure(f'unreadable package mtree for {relative}: {exc}') from None
     defaults = {}
     for line in data.decode('utf-8', 'surrogateescape').splitlines():
         words = line.split()
@@ -514,23 +518,33 @@ def repin():
         new = packaged_module()
         provider = dict(cfg['provider'], kernel=new['kernel'], module=new['module'])
         changed = provider != cfg['provider']
+        updated = dict(cfg, provider=provider)
         if changed:
-            updated = dict(cfg, provider=provider)
             validate(updated)
-            old = secure_file(CONFIG, 1024 * 1024)
-            private_dir(BACKUPS.parent)
-            private_dir(BACKUPS)
-            atomic_write(BACKUPS / ('manifest.' + hashlib.sha256(old).hexdigest()[:12] + '.json'), old)
-            atomic_write(CONFIG, (json.dumps(updated, indent=2) + '\n').encode())
+        # Everything is read and checked before either file is written, so a
+        # bad template leaves the manifest as it was too.
+        template = template_mode = None
         if TEMPLATE.exists():
             template = json.loads(secure_file(TEMPLATE, 1024 * 1024))
+            template_mode = stat.S_IMODE(TEMPLATE.stat().st_mode)
             tp = template.get('provider') if isinstance(template, dict) else None
             if (isinstance(tp, dict) and isinstance(tp.get('module'), dict)
                     and tp['module'].get('path') == str(PACKAGED_MODULE)
                     and (tp.get('kernel') != new['kernel'] or tp['module'] != new['module'])):
                 template['provider'] = dict(tp, kernel=new['kernel'], module=new['module'])
-                atomic_write(TEMPLATE, (json.dumps(template, indent=2) + '\n').encode())
-                changed = True
+            else:
+                template = None
+        if changed:
+            old = secure_file(CONFIG, 1024 * 1024)
+            # Only the backup directory itself must be private: its parent is
+            # created by plain `mkdir -p` paths (0755) and holds nothing secret.
+            private_dir(BACKUPS)
+            atomic_write(BACKUPS / ('manifest.' + hashlib.sha256(old).hexdigest()[:12] + '.json'), old)
+            atomic_write(CONFIG, (json.dumps(updated, indent=2) + '\n').encode())
+        if template is not None:
+            # The template belongs to omarchy-mac-pkgs' import: keep its mode.
+            atomic_write(TEMPLATE, (json.dumps(template, indent=2) + '\n').encode(), template_mode)
+            changed = True
     release = os.uname().release
     print(('UID1 provider re-pinned to ' if changed else 'UID1 provider already pinned to ')
           + f"{new['package']} (kernel {new['kernel']})")

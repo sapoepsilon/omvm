@@ -290,6 +290,14 @@ class GeneratorMacTests(unittest.TestCase):
         self.assertEqual(self.mac("basic", OMVM_KEEP_MAC=JSON_MAC), JSON_MAC)
         self.assertEqual(self.pin(), (JSON_MAC, "legacy"))
 
+    def test_keep_mac_the_tier_does_not_give_is_kept_as_legacy(self):
+        # The apple-services tier gives vm.json's MAC; a kept MAC equal to the
+        # derived one is not its rule's, so it is pinned and stays put.
+        self.assertEqual(self.mac("apple-services", OMVM_KEEP_MAC=DERIVED), DERIVED)
+        self.assertEqual(self.pin(), (DERIVED, "legacy"))
+        self.assertEqual(self.mac("apple-services"), DERIVED)
+        self.assertEqual(self.mac("apple-services"), DERIVED)
+
     def test_keep_mac_never_beats_an_existing_pin(self):
         (self.vmdir / "mac_wifi0").write_text("a2:aa:bb:cc:dd:ee\n")
         self.assertEqual(self.mac("basic", OMVM_KEEP_MAC="52:54:00:ab:cd:ef"), "a2:aa:bb:cc:dd:ee")

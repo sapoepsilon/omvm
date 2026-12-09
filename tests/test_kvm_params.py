@@ -64,6 +64,28 @@ class CmdlineEditorTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(undone, '# keep\nKERNEL_CMDLINE[default]+="a=1 b kvm.other=0"\n')
 
+    def test_single_quotes_and_a_trailing_comment_are_edited_in_place(self):
+        for text in ("KERNEL_CMDLINE[default]+='quiet kvm.apple_pauth=0'\n",
+                     'KERNEL_CMDLINE[default]+="quiet kvm.apple_pauth=0"  # mine\n'):
+            with self.subTest(text=text):
+                rc, out = edit("apply", text)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                self.assertNotIn("=0", out)
+                self.assertIn("kvm.apple_pauth=1 kvm.emulate_nisv_ldst=1", out)
+                rc, undone = edit("undo", out)
+                self.assertEqual(rc, 0)
+                self.assertEqual(undone, text.replace(" kvm.apple_pauth=0", ""))
+        rc, undone = edit("undo", "KERNEL_CMDLINE[default]+='kvm.apple_pauth=0'\n")
+        self.assertEqual((rc, undone), (3, ""))
+
+    def test_lines_without_a_switch_keep_their_spacing(self):
+        text = 'KERNEL_CMDLINE[default]+="a   b"\nKERNEL_CMDLINE[default]+="c  kvm.apple_pauth=1  kvm.emulate_nisv_ldst=1"\n'
+        _, out = edit("apply", text)
+        self.assertEqual(out, text)
+        _, undone = edit("undo", out)
+        self.assertEqual(undone, 'KERNEL_CMDLINE[default]+="a   b"\nKERNEL_CMDLINE[default]+="c"\n')
+
     def test_undo_of_its_own_file_leaves_nothing(self):
         _, out = edit("apply", "")
         rc, undone = edit("undo", out)

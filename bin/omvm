@@ -2231,8 +2231,9 @@ virt-hook) shift
     # Only vmapple domains are sent: the test is a plain substring, looser than
     # the root gate's own (machine='vmapple' or a vmapple -machine type), so no
     # vmapple guest skips it, while other session VMs never depend on the
-    # helpers' sudoers/manifest being intact.
-    if [ -x /usr/local/libexec/omvm-apple-helpers ]; then
+    # helpers' sudoers/manifest being intact. OMVM_HELPERS_ROOT (tests only)
+    # prefixes the installed-helper test, as for doctor's checks.
+    if [ -x "${OMVM_HELPERS_ROOT:-}/usr/local/libexec/omvm-apple-helpers" ]; then
         case "${2:-}/${3:-}" in
         prepare/begin|started/begin|release/end)
             case "$xml" in

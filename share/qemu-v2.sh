@@ -8,7 +8,8 @@
 # volume is not allowed".
 #
 # Basic tier (OMVM_V2_IDENTITY=0, default): adds ONLY apple-vendor-cap=on on
-# vmapple-virtio-blk-pci devices; emits no identity=on, serial=, or SEP env.
+# vmapple-virtio-blk-pci devices (one, =on, whatever value or repeat the
+# launcher gave); emits no identity=on, serial=, or SEP env.
 # Apple-services tier (OMVM_V2_IDENTITY=1): also appends identity=on and
 # serial=$OMVM_V2_SERIAL to the first -machine / -M / --machine for the
 # identity-enabled QEMU, and refuses to start QEMU when there is none to patch
@@ -38,11 +39,22 @@ for a in "$@"; do
     fi
     [ "$a" = -L ] && has_l=1
     case "$a" in
-    vmapple-virtio-blk-pci,*)
-        case ",$a," in
-        *,apple-vendor-cap=*) ;;
-        *) a="$a,apple-vendor-cap=on" ;;
-        esac
+    vmapple-virtio-blk-pci | vmapple-virtio-blk-pci,*)
+        # Exactly one apple-vendor-cap, and =on: any value already given takes
+        # its place (=off would panic the guest), a repeat is dropped.
+        IFS=, read -r -a props <<<"$a"
+        out=() cap=0
+        for p in "${props[@]}"; do
+            case "$p" in
+            apple-vendor-cap=*)
+                [ "$p" = apple-vendor-cap=on ] || echo "qemu-v2.sh: $p replaced by apple-vendor-cap=on (a v2 guest needs it)" >&2
+                [ "$cap" = 1 ] || out+=(apple-vendor-cap=on)
+                cap=1 ;;
+            *) out+=("$p") ;;
+            esac
+        done
+        [ "$cap" = 1 ] || out+=(apple-vendor-cap=on)
+        a="$(IFS=,; printf '%s' "${out[*]}")"
         ;;
     esac
     args+=("$a")

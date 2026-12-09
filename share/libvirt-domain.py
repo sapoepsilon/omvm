@@ -196,10 +196,13 @@ def _resolve_mac(vm_dir, vm_uuid, from_vm_json, keep=""):
         if not _valid_mac(keep):
             sys.exit(f"libvirt-domain.py: OMVM_KEEP_MAC is not a unicast MAC: {keep!r}")
         keep = keep.strip().lower()
-        if keep == derived:
+        # Recorded under a rule only when this tier's rule gives that MAC;
+        # otherwise a later redefine would follow the rule away from it.
+        if from_vm_json and json_mac:
+            if keep == json_mac:
+                return keep, "vm.json", True
+        elif keep == derived:
             return keep, "derived", True
-        if from_vm_json and keep == json_mac:
-            return keep, "vm.json", True
         return keep, "legacy", True
 
     if from_vm_json and json_mac:

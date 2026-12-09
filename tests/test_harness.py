@@ -195,6 +195,10 @@ class DefaultEnvTests(unittest.TestCase):
             self.assertNotIn("OMVM_UNSUPPORTED_HW", e)
             self.assertEqual(e["TMPDIR"], str(env.tmp))
             self.assertTrue(e["OMVM_SYS_ICD"].startswith(td))
+            # Host packages and installed helpers never leak into a test.
+            for key in ("OMVM_PKG_QEMU", "OMVM_PKG_MESA", "OMVM_HELPERS_ROOT", "OMVM_APPLE_QEMU"):
+                self.assertTrue(e[key].startswith(td), key)
+                self.assertFalse(Path(e[key]).exists(), key)
         with tempfile.TemporaryDirectory() as td:
             self.assertFalse(hz.OmvmEnv(Path(td), board=None).dt.exists())
 
@@ -285,6 +289,34 @@ class StubVirshTests(unittest.TestCase):
         self.assertNotEqual(self.virsh("dumpxml", "--inactive", "vm1").returncode, 0)
         self.assertFalse(self.env.domain_path("vm1").exists())
         self.assertNotEqual(self.virsh("start", "vm1").returncode, 0)
+
+    def test_define_refuses_what_libvirt_refuses(self):
+        for label, text in (("path name", "<domain><name>../../evil</name></domain>"),
+                            ("no name", "<domain/>"), ("not xml", "<domain>")):
+            with self.subTest(label):
+                xml = self.env.base / "bad.xml"
+                xml.write_text(text)
+                r = self.virsh("define", str(xml))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("error:", r.stderr)
+                self.assertEqual(sorted(p.name for p in self.env.domains.iterdir()), [])
+        self.assertFalse((self.env.base / "evil.xml").exists())
+
+    def test_virt_hook_skips_the_helper_gate_without_installed_helpers(self):
+        xml = "<domain><name>vm1</name><os><type machine='vmapple'/></os></domain>"
+        for op in (("prepare", "begin"), ("started", "begin")):
+            with self.subTest(op=op):
+                r = subprocess.run([str(self.env.omvm), "virt-hook", "vm1", *op, "-"], input=xml,
+                                   env=self.e, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("DENIED sudo", self.env.calls())
+        # Installed under OMVM_HELPERS_ROOT, the gate is asked (and the stub sudo refuses).
+        helper = Path(self.e["OMVM_HELPERS_ROOT"]) / "usr/local/libexec/omvm-apple-helpers"
+        hz.write_executable(helper, "#!/bin/sh\nexit 0\n")
+        r = subprocess.run([str(self.env.omvm), "virt-hook", "vm1", "prepare", "begin", "-"], input=xml,
+                           env=self.e, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("DENIED sudo -n /usr/local/libexec/omvm-apple-helpers gate vm1 prepare begin", self.env.calls())
 
     def test_omvm_stop_and_pause_end_at_once(self):
         r = self.env.run("virt", "vm1", hz.BUNDLE, "--mode", "remote")
