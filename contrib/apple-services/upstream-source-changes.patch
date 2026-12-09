@@ -1,0 +1,208 @@
+Restore-path changes for aquarat/apple-macos-arm64-vm-guest
+base 2ec3cb8745e81c368276852b0a2a8688875e5325. Apply with git apply; this
+header is ignored. scripts/extract-aux.py comes from the overlay's scripts/.
+
+Hardware-model default: images/host/macos-restore.sh keeps upstream's
+version-1 descriptor as the Tahoe default, and the factory (version-2)
+descriptor is the explicit opt-in MACOSVM_FACTORY_HWMODEL=1. That is the
+least surprising choice: every later upstream step, its docs and the tools
+that drive step 00 unchanged expect a version-1 bundle, a version-2 bundle
+only boots with apple-vendor-cap=on (omvm's version-2 path, absent upstream),
+and some hosts cannot restore version 2 at all (VZErrorDomain -9 "Failed to
+get current host key"). Version 1 disables native strong identity, so the
+Apple Account work needs the opt-in; with it the script states the boot
+requirement, prints the -9 fallback hint when the restore fails, and never
+falls back on its own. A caller MACOSVM_HWMODEL_B64 is decode-checked
+(base64, binary plist, integer DataRepresentationVersion) before the restore
+and its value is never printed. Both scripts check for python3 and
+scripts/extract-aux.py before restoring. docs/IMAGES.md and docs/NOTES.md
+describe the options.
+
+diff --git a/docs/IMAGES.md b/docs/IMAGES.md
+index e7b474d..e80bb29 100644
+--- a/docs/IMAGES.md
++++ b/docs/IMAGES.md
+@@ -186,6 +186,14 @@ Pitfalls:
+   2, MinimumSupportedOS 13.0.0`), which restores 26.4 fine. It is the
+   `hardwareModel` field of any Ventura `vm.json`, so it can be checked with
+   `python3 -c 'import json,base64,plistlib,sys;print(plistlib.loads(base64.b64decode(json.load(open(sys.argv[1]))["hardwareModel"])))' vm.json`.
++  The version-1 descriptor disables the guest's native strong identity, so the
++  bundle cannot sign in to an Apple Account. `MACOSVM_FACTORY_HWMODEL=1`
++  keeps the factory (version-2) descriptor on hosts that can restore it; if VZ
++  then fails with `-9`, the script says how to fall back to version 1. The
++  steps after 00 here cannot boot that bundle: under QEMU a version-2 guest
++  needs Apple's vendor capability (`apple-vendor-cap=on`) on both disks or it
++  panics with "unencrypted data volume is not allowed". `MACOSVM_HWMODEL_B64`
++  passes your own descriptor instead; it must decode as a base64 binary plist.
+ - **Disk size is fixed at restore.** 160 GiB leaves ~134 GiB free in Tahoe.
+   Sizes other than 64 GiB need the BDIF disk-size fix (in `build-qemu.sh`'s
+   QEMU).
+diff --git a/docs/NOTES.md b/docs/NOTES.md
+index 6f404b1..1fd6457 100644
+--- a/docs/NOTES.md
++++ b/docs/NOTES.md
+@@ -183,6 +183,10 @@ Provisioning (on a macOS host with macosvm):
+   `patches/macosvm-hwmodel-override.patch` adds `MACOSVM_HWMODEL_B64`; forcing
+   Ventura's version-1 descriptor (`PlatformVersion 2, MinimumSupportedOS
+   13.0.0`) restores 26.4 successfully.
++  The version-1 descriptor disables native strong identity (no Apple Account
++  sign-in). `images/host/macos-restore.sh` keeps it as the Tahoe default;
++  `MACOSVM_FACTORY_HWMODEL=1` opts into the factory descriptor, whose bundle
++  needs `apple-vendor-cap=on` under QEMU.
+ - A fresh 26.4 guest's System and Data volumes are keystore-encrypted, so
+   offline pre-seeding (`scripts/macos-preseed-guest.sh`) cannot write the Data
+   volume; it still works for unencrypted guests.
+diff --git a/images/host/macos-restore.sh b/images/host/macos-restore.sh
+index 94928b7..aa67636 100755
+--- a/images/host/macos-restore.sh
++++ b/images/host/macos-restore.sh
+@@ -10,7 +10,8 @@
+ # 2. downloads the pinned UniversalMac IPSW from Apple's CDN (resumable) and
+ #    checks its SHA-1;
+ # 3. runs scripts/provision-on-macos.sh (macosvm --restore) into
+-#    WORKDIR/<bundle>/guest, forcing the version-1 hardware model for Tahoe;
++#    WORKDIR/<bundle>/guest, forcing the version-1 hardware model for Tahoe
++#    unless MACOSVM_FACTORY_HWMODEL=1 (see below);
+ # 4. copies this Mac's AVPBooter into WORKDIR/<bundle>/extras and records the
+ #    host macOS version and the macosvm commit there.
+ #
+@@ -31,7 +32,24 @@ MACOSVM_COMMIT="${MACOSVM_COMMIT:-c21fd7414bab38b0a2474b351b90378bdef98325}"
+ # MinimumSupportedOS [13,0,0]}. Generic (identical in every VZ macOS VM of
+ # this platform), not a machine identity. Tahoe's own default descriptor
+ # (DataRepresentationVersion 2) fails with
+-# "VZErrorDomain -9 … Failed to get current host key".
++# "VZErrorDomain -9 … Failed to get current host key" on hosts that cannot
++# restore it. The version-1 descriptor disables the guest's native strong
++# identity, so a bundle restored with it is not eligible for Apple Account
++# (iCloud) sign-in.
++#
++# Hardware-model options (environment):
++#   default                    Tahoe: version-1 descriptor; Ventura: the
++#                              restore image's own (already version 1).
++#   MACOSVM_FACTORY_HWMODEL=1  keep the restore image's factory descriptor
++#                              (Tahoe: DataRepresentationVersion 2). Opt-in:
++#                              the steps after 00 in this repository cannot
++#                              boot such a bundle. Under QEMU a version-2 guest
++#                              needs Apple's vendor capability on both disks
++#                              (apple-vendor-cap=on, e.g. omvm's version-2
++#                              path), otherwise it panics with "unencrypted
++#                              data volume is not allowed".
++#   MACOSVM_HWMODEL_B64=<b64>  caller-supplied binary-plist descriptor; it is
++#                              checked to decode before the restore.
+ HWMODEL_V1_B64="YnBsaXN0MDDTAQIDBAUGXxAZRGF0YVJlcHJlc2VudGF0aW9uVmVyc2lvbl8QD1BsYXRmb3JtVmVyc2lvbl8QEk1pbmltdW1TdXBwb3J0ZWRPUxABEAKjBwgIEA0QAAgPKz1SVFZaXAAAAAAAAAEBAAAAAAAAAAkAAAAAAAAAAAAAAAAAAABe"
+ 
+ case "$target" in
+@@ -41,7 +59,6 @@ tahoe)
+     IPSW_SHA1=177baf85518c6e9cebf83990e11e59259b5c97dd
+     BUNDLE=tahoe-26.4-25E246-restore
+     DISK_SIZE=160g CPUS=8 RAM=16g GUEST_MAC=52:54:00:76:61:71
+-    hwmodel="$HWMODEL_V1_B64"
+     ;;
+ ventura)
+     IPSW_NAME=UniversalMac_13.6_22G120_Restore.ipsw
+@@ -49,14 +66,51 @@ ventura)
+     IPSW_SHA1=a1675f2c8412122a5e796981571b0269a966708e
+     BUNDLE=ventura-13.6-22G120-restore
+     DISK_SIZE=64g CPUS=4 RAM=8g GUEST_MAC=52:54:00:76:61:70
+-    hwmodel=""          # Ventura's default descriptor is already version 1
+     ;;
+ *) echo "usage: $0 tahoe|ventura [WORKDIR]" >&2; exit 2 ;;
+ esac
+ 
+ die() { echo "error: $*" >&2; exit 1; }
++test -z "${MACOSVM_COMPAT_HWMODEL_V1:-}" ||
++    die "MACOSVM_COMPAT_HWMODEL_V1 is gone: version 1 is the Tahoe default; MACOSVM_FACTORY_HWMODEL=1 selects the factory model"
+ test "$(uname -s)" = Darwin || die "run this on native macOS"
+ test "$(uname -m)" = arm64 || die "needs Apple Silicon"
++command -v python3 >/dev/null 2>&1 || die "python3 is required (xcode-select --install)"
++test -f "$repo_root/scripts/extract-aux.py" || die "scripts/extract-aux.py is missing"
++
++# Which hardware model the restore gets. The variable is always set or
++# unset explicitly, so nothing inherited from the caller leaks through.
++restore_env=(env -u MACOSVM_HWMODEL_B64)
++hwmodel_label="version-1 descriptor"
++case "${MACOSVM_FACTORY_HWMODEL:-0}" in
++0) factory=0 ;;
++1) factory=1 ;;
++*) die "MACOSVM_FACTORY_HWMODEL must be 0 or 1" ;;
++esac
++if test -n "${MACOSVM_HWMODEL_B64:-}"; then
++    test "$factory" = 0 || die "set MACOSVM_FACTORY_HWMODEL=1 or MACOSVM_HWMODEL_B64, not both"
++    # Decode-check only; the value is never printed.
++    printf '%s' "$MACOSVM_HWMODEL_B64" | python3 -I -c '
++import base64, binascii, plistlib, sys
++try:
++    plist = plistlib.loads(base64.b64decode(sys.stdin.read(), validate=True))
++except (binascii.Error, ValueError, plistlib.InvalidFileException) as error:
++    sys.exit(f"not a base64 binary plist: {error}")
++version = plist.get("DataRepresentationVersion") if isinstance(plist, dict) else None
++if type(version) is not int:
++    sys.exit("plist has no integer DataRepresentationVersion")
++' || die "MACOSVM_HWMODEL_B64 is not a usable hardware-model descriptor"
++    restore_env+=("MACOSVM_HWMODEL_B64=$MACOSVM_HWMODEL_B64")
++    hwmodel_label="caller-supplied MACOSVM_HWMODEL_B64 descriptor"
++elif test "$factory" = 1 || test "$target" = ventura; then
++    hwmodel_label="restore-image factory descriptor"
++else
++    restore_env+=("MACOSVM_HWMODEL_B64=$HWMODEL_V1_B64")
++fi
++echo "hardware model: $hwmodel_label"
++if test "$factory" = 1 && test "$target" = tahoe; then
++    echo "note: a factory (version-2) bundle needs apple-vendor-cap=on under QEMU; the steps after 00 in this repository cannot boot it" >&2
++fi
+ mkdir -p "$work/src" "$work/ipsw"
+ 
+ # 1. macosvm with the hardware-model override.
+@@ -82,9 +136,16 @@ fi
+ # 3. Restore (provision-on-macos.sh asks for confirmation; answer it).
+ bundle="$work/$BUNDLE"
+ test ! -e "$bundle/guest/disk.img" || die "$bundle/guest/disk.img exists"
+-echo y | PATH="$(dirname "$mv_bin"):$PATH" MACOSVM_HWMODEL_B64="$hwmodel" \
++if ! echo y | "${restore_env[@]}" PATH="$(dirname "$mv_bin"):$PATH" \
+     GUEST_DIR="$bundle/guest" DISK_SIZE="$DISK_SIZE" CPUS="$CPUS" RAM="$RAM" GUEST_MAC="$GUEST_MAC" \
+-    "$repo_root/scripts/provision-on-macos.sh" "$ipsw"
++    "$repo_root/scripts/provision-on-macos.sh" "$ipsw"; then
++    if test "$hwmodel_label" != "version-1 descriptor"; then
++        echo "hint: if VZ reported \"VZErrorDomain -9 … Failed to get current host key\", this host cannot" >&2
++        echo "      restore the $hwmodel_label; rerun without MACOSVM_FACTORY_HWMODEL/MACOSVM_HWMODEL_B64" >&2
++        echo "      to use the version-1 descriptor (not Apple Account eligible)" >&2
++    fi
++    die "restore failed (no fallback was tried)"
++fi
+ 
+ # 4. Firmware and provenance next to the guest.
+ mkdir -p "$bundle/extras"
+@@ -94,7 +155,7 @@ cp "$booter" "$bundle/extras/AVPBooter.vmapple2.$ver.bin"
+ sw_vers > "$bundle/extras/host-sw_vers.txt"
+ git -C "$mv_src" rev-parse HEAD > "$bundle/extras/macosvm-commit.txt"
+ (cd "$bundle" && shasum -a 256 guest/* extras/* > MANIFEST.sha256)
+-echo "$(date -u +%F) restored $IPSW_NAME (SHA-1 $IPSW_SHA1) with macosvm ${MACOSVM_COMMIT:0:7}${hwmodel:+, hardware model v1 forced}, disk $DISK_SIZE" \
++echo "$(date -u +%F) restored $IPSW_NAME (SHA-1 $IPSW_SHA1) with macosvm ${MACOSVM_COMMIT:0:7}, hardware model: $hwmodel_label, disk $DISK_SIZE" \
+     > "$bundle/README.txt"
+ echo "pristine bundle: $bundle (AVPBooter $ver)"
+ cat "$bundle/MANIFEST.sha256"
+diff --git a/scripts/provision-on-macos.sh b/scripts/provision-on-macos.sh
+index a9d82a9..ffb07fe 100755
+--- a/scripts/provision-on-macos.sh
++++ b/scripts/provision-on-macos.sh
+@@ -16,6 +16,8 @@ die() { echo "error: $*" >&2; exit 1; }
+ 
+ test "$(uname -s)" = Darwin || die "run this script from native macOS"
+ command -v macosvm >/dev/null 2>&1 || die "macosvm is required (brew install macosvm)"
++command -v python3 >/dev/null 2>&1 || die "python3 is required (xcode-select --install)"
++test -f "$repo_root/scripts/extract-aux.py" || die "scripts/extract-aux.py is missing"
+ test -n "$ipsw" || die "usage: $0 /path/to/UniversalMac_Restore.ipsw"
+ test -f "$ipsw" || die "IPSW not found: $ipsw"
+ test ! -e "$guest_dir/disk.img" || die "refusing to overwrite $guest_dir/disk.img"
+@@ -51,8 +53,9 @@ macosvm \
+     "$guest_dir/vm.json"
+ 
+ test -f "$guest_dir/vm.json" || die "macosvm did not produce vm.json"
+-dd if="$guest_dir/aux.img" of="$guest_dir/aux.img.trimmed" \
+-    bs=$((0x4000)) skip=1 status=none
++# macosvm has exited: extract only flash, preserving the complete native file.
++python3 -I "$repo_root/scripts/extract-aux.py" \
++    "$guest_dir/aux.img" "$guest_dir/aux.img.trimmed"
+ 
+ echo "provisioned VMApple bundle: $guest_dir"
+ echo "copy this artifacts/guest directory back to the Asahi checkout"

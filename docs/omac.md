@@ -62,7 +62,10 @@ app. Installer packages (`.pkg`) are not supported.
 
 `up` checks first: the domain exists, fewer than two QEMU guests run, `macos27`
 is not running (the clone shares its identity), AC power or a battery at 20 % or
-more, and 20 GB of free RAM. It starts the VM with plain `virsh start`, not
+more, and free RAM for the VM's memory plus a quarter (20 GiB for a 16 GiB guest,
+5 GiB for the 4 GiB one an 8 GB Mac gets). The VM's memory comes from its
+libvirt definition; if that can't be read, from the size omvm would give a new
+VM on this host. It starts the VM with plain `virsh start`, not
 `omvm start`, so closing the guest does not bring it back a minute later. If SSH
 does not answer within 5 minutes it prints `info blockstats` twice, 30 s apart,
 and the domain state, and fails. `stop` is `omvm stop macapps`.
@@ -246,8 +249,14 @@ Limits of seamless mode:
   Store, or licence checks tied to Apple hardware or identity will not work.
 - **Graphics:** Metal works through the paravirtual GPU but without Metal 3; see
   [graphics.md](graphics.md#guest-metal-feature-set-why-there-is-no-metal-3).
-- **Two guests at most** (the QEMU limit omvm keeps), and each takes ~16 GB of RAM:
-  with `macos` running there is room for `macapps` only, and `macos27` must be off.
+- **Two guests at most** (the QEMU limit omvm keeps), and each takes half the
+  host's RAM by default (at most 16 GiB; see `CPUS`/`RAM_GIB` in the README), and
+  `macos27` must be off. Since `up` wants the app VM's memory plus a quarter
+  free, `macapps` starts beside a running `macos` only on a host with room for
+  both (64 GB with the default sizes; give one of them less RAM, e.g. with
+  `RAM_GIB`, on a smaller Mac). The other order has no such check: `omvm start
+  macos` while `macapps` runs doesn't look at free RAM, so on a small host stop
+  `macapps` first.
 - **One app VM for all apps.** Every app installs into the same guest, so apps
   share its state, and a broken app can affect the others.
 - **Shared identity.** The clone carries the same `vm.json` as `macos27`, exactly

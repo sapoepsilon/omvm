@@ -1,0 +1,399 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repository": "https://github.com/aquarat/apple-macos-arm64-vm-guest.git",
+    "base_commit": "2ec3cb8745e81c368276852b0a2a8688875e5325"
+  },
+  "source_commit": "10df598139348b3441e7748b78b13ae28cfaf4e7",
+  "scope": "Source overlay only; operational documents, original repository history and machine artifacts omitted.",
+  "added_files": [
+    {
+      "path": "patches/identity-20261110/README.md",
+      "git_mode": "100644",
+      "source_sha256": "d78f11ccd7d1fa10b32b0dd1488502aa3af3a84aab4eeaa7ff582c3f375814a7",
+      "published_sha256": "0473312a9f491b2fd9c62d971bdb6825ca68a0b8e78f79ecc800be0bb58c26d6",
+      "source_bytes_preserved": false,
+      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved; 2026-12-08 audit documentation updates. Round 4 runtime-switch and review-status updates. Round 6 (2026-12-09): GnuTLS 3.8.13 minimum for software keys, the s07/s14 fixes, and the items checked and left as they are."
+    },
+    {
+      "path": "patches/identity-20261110/apple-fairplay.c",
+      "git_mode": "100644",
+      "source_sha256": "3dcf3a37336a81cc0e8d46abe54ae6b0b8099ba54f90881db176a0061e596658",
+      "published_sha256": "3dcf3a37336a81cc0e8d46abe54ae6b0b8099ba54f90881db176a0061e596658",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/identity-20261110/apple-identity.c",
+      "git_mode": "100644",
+      "source_sha256": "5766d77bfb26078d728770200cf033ba984ae8dd4bfb50a26241d832a41c4376",
+      "published_sha256": "a400aa57bc8395ef6453aaacc8947da0f1f248878841b5329fc1ce06a0f141cf",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08 audit fixes: reply bodies copied from a buffer sized to the reply length (host stack over-read), memory scans bounded by the mapped region, fixed /tmp debug logs and switches removed, broken ID_NB0/ID_TRSHORT/ID_PAD/ID_BLEN64/ID_BO4 switches removed, identity keys written 0600 and never silently regenerated, leaks and dead code fixed. Round 4 (2026-12-09, s07): SysCfg entries zeroed with data after the 16-byte entry header and shMaxSize equal to the BAR; ID* diagnostics only in the OMVM_IDENTITY_TRACE file, IDCMD sanitised; second handshake and wrong protocol version refused; handshake/unknown replies self-consistent; guest 4/3 ECID checked against the configured ecid; stable archive BuildVersion (OMVM_IDENTITY_HOST_BUILD, default 26B123); chains that cannot fit the replies refused at realize; CA key set before its key id; no-op built-in property removed; device-tree poll bounded and validated. Round 5 (2026-12-09, s42): the IDCERT and IDREALIZE lines moved from the QEMU guest-error log to the opt-in idlog() trace, and IDCERT no longer prints the key path or a host pointer. Round 6 (2026-12-09, s07): the software-key derivation refuses (-11) instead of crashing on a GnuTLS older than 3.8.13, which dereferences the NULL x/y it is given (realize warns in external mode); a zero ecid is warned about in external mode too; the opt-in device-tree poll restarts on reset; the device is unmigratable; a PCI realize failure unrealizes the virtio child; the legacy UDID comes from apple_identity_legacy_udid()."
+    },
+    {
+      "path": "patches/identity-20261110/apple-identity.h",
+      "git_mode": "100644",
+      "source_sha256": "429d7b2cbe4127d9ba23f6356cf67cbb5c11f798c8b5a1df52ba2c448f38c895",
+      "published_sha256": "96899f5fc9d66ea832b9f176ceeca6a3f00fc02adfde6344539674e17d19e733",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08 audit fixes: GnuTLS handle types forward-declared so vmapple.c and dma-mailbox.c no longer pull in GnuTLS headers; comments corrected. Round 4 (2026-12-09): SysCfg entry and FDT cap comments corrected. Round 6 (2026-12-09, s14): apple_identity_legacy_udid(), the one legacy UDID derivation for apple-identity and the vmapple mailbox host key."
+    },
+    {
+      "path": "patches/identity-20261110/cfg-host-identity.patch",
+      "git_mode": "100644",
+      "source_sha256": "c82424119c608c6b85efed40f054706a6d718189ae16320ea5ce28f599af2a81",
+      "published_sha256": "a837642e4b8c2fcb8362857bbb34d5d478f5e02198f965e28192164c09e2831d",
+      "source_bytes_preserved": false,
+      "change": "2026-12-09 audit round 4 (s09): the host identity registers are filled only with identity=on and all four OMVM_IDENTITY_* provider variables non-empty; the host build is OMVM_IDENTITY_HOST_BUILD or the stable 26B123 label instead of uname().release; a non-empty mlb property overwritten by the digest is warned about."
+    },
+    {
+      "path": "patches/identity-20261110/dma-mailbox.c",
+      "git_mode": "100644",
+      "source_sha256": "c3084ef362d3d8dea3efe12e68a9ba37055ec5a4926f70320d1a56bce115d206",
+      "published_sha256": "0a2586765e7671c939ce7c65d77821eb29238ad9df351e5e46a5755bef7a07b5",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08 audit fixes (see apple-identity.c). Round 4 (2026-12-09, s09): 64-bit length, error 0xc with the needed length for short or zero buffers, lengths past 32 bits refused, RAM-only DMA, 8-byte accesses only, no constant fallback key, opt-in tracing only. Round 5 (2026-12-09, s42): the two guest-triggerable LOG_GUEST_ERROR lines (request outside RAM, failed request) moved to the opt-in OMVM_IDENTITY_TRACE file."
+    },
+    {
+      "path": "patches/identity-20261110/dma-mailbox.h",
+      "git_mode": "100644",
+      "source_sha256": "05505a9de2245a6856c90fa4874690cb58bac5e75d04ceee258c1eca82fd8688",
+      "published_sha256": "dd5ecb0ef8aef381f8031e169a99addd5d04ca42839be5d7edcbed28e0546f5a",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08 audit fixes: host key length tied to APPLE_IDENTITY_UDID_LEN. Round 4: host_key_len 0 documented as no key."
+    },
+    {
+      "path": "patches/identity-20261110/hostcfg-contract.md",
+      "git_mode": "100644",
+      "source_sha256": "7de82d26b7dce0223c6946b13d89279632a94ac7e633fecb3711f81ffc0b6e07",
+      "published_sha256": "eb7fb331b414d26db807f2c8cba19ce8ef1f48873e865450b60ff6646d862652",
+      "source_bytes_preserved": false,
+      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved. Round 4: gate, stable host build and test coverage described."
+    },
+    {
+      "path": "patches/identity-20261110/linux-sep-export/README.md",
+      "git_mode": "100644",
+      "source_sha256": "49489af98265a0223e1eaada700b5bdf2411dfe180cdbf24dc83d07c07f3fd40",
+      "published_sha256": "0c19791c6bb16f97b1fa583ef84c12282e3e3d59f65cfa6e9f4137d32491a784",
+      "source_bytes_preserved": false,
+      "change": "Documentation generalized to omit personal operational history; 2026-12-09: describes the regenerated export patch (J314c-only, EOPNOTSUPP elsewhere, zero input data) and the 392bb3fa ref-key behaviour (existing file loaded before the latch, EAGAIN until /var/lib is ready, O_TMPFILE+link publication, 13.5 attest-sign unlock). 2026-12-09 review notes: each audit point on the regenerated refkey.rs/sbio.rs (attest sign without catacomb_writer, capture nesting, self-deadlock, the Variant5 sign branch, the CAP_SYS_ADMIN create gate, EIO/EBUSY meanings, the tool's not-ready state, test coverage) checked against 392bb3fa and answered there with file:line evidence; the patch is unchanged."
+    },
+    {
+      "path": "patches/identity-20261110/linux-sep-export/baseline-sha256.json",
+      "git_mode": "100644",
+      "source_sha256": "b3e3aa3ade23411a9c2b00e4e3cc73ce2445c22e0dc7912bb6f120e42cb4d41a",
+      "published_sha256": "d435217544780c24d924cab4c59e7808aa077efffd7ecc2faf2811eea226b7cd",
+      "source_bytes_preserved": false,
+      "change": "2026-12-09: the export patch's five modified inputs are the base kernel's bytes after the regenerated prerequisite."
+    },
+    {
+      "path": "patches/identity-20261110/linux-sep-export/export-attestation.patch",
+      "git_mode": "100644",
+      "source_sha256": "2b333102f09e9c6cd1be611b9f7f88c0351ee4163d44df033d20b97e9c1d129a",
+      "published_sha256": "d8c78bb7a71193eabd6b0f1ebf7ef36304fcfea1129a07d7e13172a126b88f44",
+      "source_bytes_preserved": false,
+      "change": "2026-12-09: regenerated from linux-aurora source_commit (see prerequisites/provenance.json) with the prerequisite; the result is that commit's bytes."
+    },
+    {
+      "path": "patches/identity-20261110/qemu-aes-command-context.patch",
+      "git_mode": "100644",
+      "source_sha256": "d0bef60629bce9f390b2c8037c7466a1aad8b5e3bc65a75afafdd93d34893532",
+      "published_sha256": "b64fa032e053ffc48267bb5515f2d93faa1b8b167a19a378e2afb11bd66d5d24",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08 audit revision: payload words are bounds-checked (has_payload) before they are used; undefined builtin keys and oversized new keys are logged but handled as upstream does, so it adds no new FIFO stall, drop or FIFO reset. Round 3: the guest-visible corrections (CMD_IV and CMD_STORE_IV IV context at bits 26-27 through one shared decoder, the CMD_DATA IV context, 128/192-bit builtin key lengths) sit behind the apple-aes property x-command-context, default off, so cipher output stays identical to upstream aes.c unless it is turned on; CMD_IV and CMD_STORE_IV always decode the same context. Applied on the reconstructed public base plus the series, the identity prerequisite and cfg-host-identity.patch, and compiled (hw_vmapple_aes.c.o with -Werror, also with -Wall -Wextra). Only the 256-bit, IV-context-0 path has guest boot evidence, and that was for an earlier revision."
+    },
+    {
+      "path": "patches/identity-20261110/virtio-qmp-backend-features.patch",
+      "git_mode": "100644",
+      "source_sha256": "e965535429b1a607bf069c98f3596550d5af1a3f696da23a76af7a67d6501ec6",
+      "published_sha256": "0a930d37e94df0248180aaee5eb8ee8d7c3348851230a1ca665c3d6f63405d90",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08: header labels it a backport of upstream QEMU. Its hunk was compared with upstream commit b501f21312d88ce8bfce08d91e9b3206cefec0a7 fetched from gitlab.com/qemu-project/qemu: same blobs (5aaeebdd96 -> 8b7cd7a310) and identical hunk text."
+    },
+    {
+      "path": "patches/identity-20261110/vmapple.c",
+      "git_mode": "100644",
+      "source_sha256": "43e5e2607c5c3e664593af9abc4216311ea55b28203ca4a440b0014b2ec7b91c",
+      "published_sha256": "a13dbcd8006ed2b2a2cd5c7c015fb24da88f6c36cd581885ef770d16c2af89c1",
+      "source_bytes_preserved": false,
+      "change": "2026-12-08 audit fixes: OMVM_MAILBOX must be 1, host-key length statically tied to APPLE_IDENTITY_UDID_LEN, comments corrected; the mailbox host key stays ECID-derived and the divergence from an external provider's UDID is documented (needs a guest run to settle). Round 3: identity=on is refused with an error when the identity device was not built (no GnuTLS), and OMVM_MAILBOX=1 fails machine init with an error when the mailbox device was not built, instead of aborting in qdev_new(). Round 6 (2026-12-09, s14): with OMVM_MAILBOX=1 and no machine uuid the mailbox gets no host key (requests fail, init warns) instead of 20 zero bytes shared by every such VM; the key comes from apple_identity_legacy_udid() in apple-identity.h."
+    },
+    {
+      "path": "patches/standalone-fairplay/.gitattributes",
+      "git_mode": "100644",
+      "source_sha256": "a88a124917fd8013f6c5faccff73c685a77428cb7bd7a2710321c98e4514e671",
+      "published_sha256": "a88a124917fd8013f6c5faccff73c685a77428cb7bd7a2710321c98e4514e671",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/aes-snapshot/0001-dt-bindings-apple-t6000-aes.patch",
+      "git_mode": "100644",
+      "source_sha256": "937354c759f3a00f001f4007a00417ad82ebb05517cbc1cc1ab3d4a40cf4048c",
+      "published_sha256": "937354c759f3a00f001f4007a00417ad82ebb05517cbc1cc1ab3d4a40cf4048c",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/aes-snapshot/0002-soc-apple-add-powered-aes-snapshot.patch",
+      "git_mode": "100644",
+      "source_sha256": "30a17bda003a05487242babf16b7d0805af68e32e632c4cb0ae6688cec155f4a",
+      "published_sha256": "5f2a35f46586498338e3513d8aa8679ba4a86c37792d50eff44e4ff6cedc23b8",
+      "source_bytes_preserved": false,
+      "change": "Makefile integration context rebased to the clean pinned kernel; 2026-12-08: Kconfig dependency fixed to `depends on !APPLE_SIO_AES`."
+    },
+    {
+      "path": "patches/standalone-fairplay/aes-snapshot/0003-arm64-dts-apple-describe-disabled-t6000-aes.patch",
+      "git_mode": "100644",
+      "source_sha256": "0367b9d6a5da681a4af10c653be60caaf1a742244b5fe563e03b5906e2739010",
+      "published_sha256": "0367b9d6a5da681a4af10c653be60caaf1a742244b5fe563e03b5906e2739010",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/aes-snapshot/0004-OPTIONAL-enable-j314c-powered-snapshot.patch",
+      "git_mode": "100644",
+      "source_sha256": "55be3d6c12f6a415cbe8fa7674ace21daf8913e9ce58d1e8225e7d84cdcd3107",
+      "published_sha256": "55be3d6c12f6a415cbe8fa7674ace21daf8913e9ce58d1e8225e7d84cdcd3107",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/aes-snapshot/README.md",
+      "git_mode": "100644",
+      "source_sha256": "24c62fdc0276025b716da35253725bde81c70e90dad181cfd6ba5497202f49f9",
+      "published_sha256": "492fd529a940b70afc19e7e6af305a2f16a87c092cfc9c4d4a78ce16e1910516",
+      "source_bytes_preserved": false,
+      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved; 2026-12-08 audit documentation updates."
+    },
+    {
+      "path": "patches/standalone-fairplay/ipatool-linux-experiment.patch",
+      "git_mode": "100644",
+      "source_sha256": "1a43f786af3e78792bcbba7794cee5af1023e9e324a25854ae6ae05c1306ea0f",
+      "published_sha256": "a3ae4b8b9507dbaac35a7fb8f20edb72655928f7a8c39a39c8d38006798312d6",
+      "source_bytes_preserved": false,
+      "change": "Documentation generalized to omit personal operational history; 2026-12-08 audit fixes: queue-3 capacity checked before the native call (no durable-state lockout), device-AES failure classification, FIFO-safe identifier open, empty-state handling, dirty marker only around state mutation, more tests."
+    },
+    {
+      "path": "patches/standalone-fairplay/qemu-ofr2-completion.patch",
+      "git_mode": "100644",
+      "source_sha256": "6058e353b947d115d968a98b9b536588b4e622b0b40f97bf3d187393e9b3b416",
+      "published_sha256": "6058e353b947d115d968a98b9b536588b4e622b0b40f97bf3d187393e9b3b416",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch",
+      "git_mode": "100644",
+      "source_sha256": "9da1d00bbf6dc5ba43f81697b2bac72b22aa771a33676c2e77e4cbaba8109891",
+      "published_sha256": "9da1d00bbf6dc5ba43f81697b2bac72b22aa771a33676c2e77e4cbaba8109891",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/uid1-provider/Makefile",
+      "git_mode": "100644",
+      "source_sha256": "5a9b14001513548a4efc83aa847edef113fc786bd445bee1f34e7b70d6e853c3",
+      "published_sha256": "5a9b14001513548a4efc83aa847edef113fc786bd445bee1f34e7b70d6e853c3",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/uid1-provider/README.md",
+      "git_mode": "100644",
+      "source_sha256": "41d253ae7b222820155bb55ca48c40e14eb340050a828f9a69763d3ab0f10f77",
+      "published_sha256": "03cae5cfb2ae3b224caf810c86aa14d445a5d807789e9acf0b15f609948719e5",
+      "source_bytes_preserved": false,
+      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved."
+    },
+    {
+      "path": "patches/standalone-fairplay/uid1-provider/omvm-uid1-provider.c",
+      "git_mode": "100644",
+      "source_sha256": "af0eeb017c990056a84f6dfc6b6fd0fb9fde8e712c70ad029356b2cbe00e479a",
+      "published_sha256": "af0eeb017c990056a84f6dfc6b6fd0fb9fde8e712c70ad029356b2cbe00e479a",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "patches/standalone-fairplay/uid1-provider/omvm_uid1_uapi.h",
+      "git_mode": "100644",
+      "source_sha256": "d9a9e0e691f901fd828dda2431c91729d4acce38f67c8a0ab725ab5195bc4c5f",
+      "published_sha256": "d9a9e0e691f901fd828dda2431c91729d4acce38f67c8a0ab725ab5195bc4c5f",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "scripts/debug/fairplay-relay-socket.py",
+      "git_mode": "100644",
+      "source_sha256": "34312faaa033822e0e3d7faf8609c3ce135c073217befb2fd75e569fac6ffa7e",
+      "published_sha256": "34312faaa033822e0e3d7faf8609c3ce135c073217befb2fd75e569fac6ffa7e",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "scripts/debug/fairplay-relay.c",
+      "git_mode": "100644",
+      "source_sha256": "93fe627f65b4a7cc735fc1c7f49acc95fd4ea57130ad600e9e249412c05b8561",
+      "published_sha256": "93fe627f65b4a7cc735fc1c7f49acc95fd4ea57130ad600e9e249412c05b8561",
+      "source_bytes_preserved": true
+    },
+    {
+      "path": "scripts/extract-aux.py",
+      "git_mode": "100755",
+      "source_sha256": "ebd2702920e5b2a242f8b1b9588d6f41f3322f3dda4d0aaf5614ca1bb3b4dfa9",
+      "published_sha256": "ebd2702920e5b2a242f8b1b9588d6f41f3322f3dda4d0aaf5614ca1bb3b4dfa9",
+      "source_bytes_preserved": true
+    }
+  ],
+  "modified_source_patch": {
+    "path": "upstream-source-changes.patch",
+    "sha256": "65fd2e7599f87674fd8f3e1a07fb25ab64fb63fd29957793df6179df1348ee34",
+    "change": "2026-12-08 audit: the Tahoe default is upstream's version-1 hardware model again and the factory (version-2) model is the opt-in MACOSVM_FACTORY_HWMODEL=1 (the checkpoint made it the default and offered MACOSVM_COMPAT_HWMODEL_V1=1), because upstream's later steps and docs expect a version-1 bundle and a version-2 one needs apple-vendor-cap=on. Added: a VZErrorDomain -9 hint on a failed non-version-1 restore, a decode check of a caller MACOSVM_HWMODEL_B64, python3 and scripts/extract-aux.py preflights in both scripts, and the matching docs/IMAGES.md and docs/NOTES.md text. Reconstructed hashes recomputed by applying the patch at the upstream base.",
+    "files": [
+      {
+        "path": "docs/IMAGES.md",
+        "reconstructed_sha256": "c861e43016d5b9bacbe43c8a6cd8e2dfaea42c132120034d47aa64b7ec6a7e22"
+      },
+      {
+        "path": "docs/NOTES.md",
+        "reconstructed_sha256": "3b960ec9123c199762449f50b5a1d479ebf0316afe3291471e9558d7bd35d2f4"
+      },
+      {
+        "path": "images/host/macos-restore.sh",
+        "reconstructed_sha256": "e1ad97f9f904578febc54ff29471bcbe34d6a95f1e4037dcfa9fd01d7c1e88ad"
+      },
+      {
+        "path": "scripts/provision-on-macos.sh",
+        "reconstructed_sha256": "a78868de8b54e4c8c74af283fae2102306fd21e538086b982d867be217f73ada"
+      }
+    ]
+  },
+  "dependencies": [
+    {
+      "name": "QEMU Reims",
+      "repository": "https://github.com/steelbrain/qemu-reims-vgpu.git",
+      "fairplay_frontend_and_qmp_revision": "760d1d0d29b07341409825eb55e760a52fd7d58f",
+      "license": "GPL-2.0-or-later",
+      "limitation": "Recorded revision 760d1d0d is a local integration result that is not on the public repository; reconstruct it from the public base_commit and the patch series in prerequisites/provenance.json before applying identity changes.",
+      "base_commit": "1b41f5f5db4d1067d023973b9bd74c7b341e0d28"
+    },
+    {
+      "name": "ipatool",
+      "repository": "https://github.com/majd/ipatool.git",
+      "base_commit": "3e84853e2e5d60540a5022b64895d496910144eb",
+      "license": "MIT",
+      "notice": "licenses/ipatool-MIT.txt",
+      "adapter_revision": "v23",
+      "patch": "patches/standalone-fairplay/ipatool-linux-experiment.patch",
+      "adapter_revision_note": "\"v23\" is the private iteration label of the FairPlay Linux adapter at packaging time, not an ipatool tag; the patch file and its hash are the authoritative revision."
+    },
+    {
+      "name": "Linux SEP and AES integration",
+      "base_commit": "b798f2b0c767e3d780896cff2f57e19e412bf954",
+      "license": "GPL-2.0-only; export-attestation.patch files are GPL-2.0-only OR MIT; binding/UAPI SPDX exceptions retained",
+      "limitation": "SEP prerequisite delta is included; kernel platform/KVM patches remain a separate build dependency. AES snapshot Makefile context is rebased to the pinned base.",
+      "repository": "https://github.com/omacom/linux-aurora.git"
+    }
+  ],
+  "validation": [
+    {
+      "check": "upstream_overlay_reconstruction",
+      "passed": true,
+      "byte_identical_files": 13,
+      "documentation_only_variants": [
+        "patches/identity-20261110/README.md",
+        "patches/identity-20261110/hostcfg-contract.md",
+        "patches/identity-20261110/linux-sep-export/README.md",
+        "patches/standalone-fairplay/aes-snapshot/README.md",
+        "patches/standalone-fairplay/uid1-provider/README.md"
+      ],
+      "integration_context_variants": [],
+      "byte_identical_files_note": "Count of added_files entries with source_bytes_preserved true; every other entry is a recorded variant.",
+      "post_publication_fix_variants": [
+        "patches/identity-20261110/apple-identity.c",
+        "patches/identity-20261110/apple-identity.h",
+        "patches/identity-20261110/cfg-host-identity.patch",
+        "patches/identity-20261110/dma-mailbox.c",
+        "patches/identity-20261110/dma-mailbox.h",
+        "patches/identity-20261110/linux-sep-export/baseline-sha256.json",
+        "patches/identity-20261110/linux-sep-export/export-attestation.patch",
+        "patches/identity-20261110/qemu-aes-command-context.patch",
+        "patches/identity-20261110/virtio-qmp-backend-features.patch",
+        "patches/identity-20261110/vmapple.c",
+        "patches/standalone-fairplay/aes-snapshot/0002-soc-apple-add-powered-aes-snapshot.patch",
+        "patches/standalone-fairplay/ipatool-linux-experiment.patch"
+      ],
+      "variant_categories_note": "The three variant lists are disjoint and together name every added_files entry with source_bytes_preserved false. documentation_only_variants: only prose differs (publication generalization and later documentation updates). integration_context_variants: only patch context differs. post_publication_fix_variants: code, data or patch text changed by the audit rounds of 2026-12-08 (rounds 1-3) and 2026-12-09 (rounds 4-6; the export patch by the 2026-12-09 regeneration from the kernel); 0002 also carries its Makefile context rebase, and the ipatool patch also carries the generalized README paragraph."
+    },
+    {
+      "check": "restored_shell_syntax_and_python_ast",
+      "passed": true
+    },
+    {
+      "check": "ipatool_patch_application",
+      "passed": true,
+      "upstream_commit": "3e84853e2e5d60540a5022b64895d496910144eb",
+      "source_code_equivalence": false,
+      "source_code_equivalence_note": "At publication the patched tree differed from the source checkpoint's patch output only in tools/omvm-fairplay-linux/README.md. The 2026-12-08 audit fixes changed implementation and test files, so the patched tree no longer matches the source checkpoint's code. durable_state_files are the shipped patch's output, recomputed on 2026-12-08 by applying it at upstream_commit; multi-client-serialization.patch does not touch them.",
+      "durable_state_files": [
+        {
+          "path": "tools/omvm-fairplay-linux/state.go",
+          "sha256": "63dc8f973fa866bca3769a564d519b3209a3adba37c701a0d5b056977a0ce3c8"
+        },
+        {
+          "path": "tools/omvm-fairplay-linux/state_test.go",
+          "sha256": "9e3d09f219bcb83a9145f169dded0a05569a96944507071b367654ac6ed6840f"
+        }
+      ]
+    },
+    {
+      "check": "qemu_ofr2_patch_application_and_compiler_syntax",
+      "passed": true,
+      "qemu_revision": "760d1d0d29b07341409825eb55e760a52fd7d58f",
+      "applies_to": "patches/identity-20261110/apple-fairplay.c",
+      "result_sha256": "fe9e8de84c250d27042a344ac2cd58ea51f776cde4cba8fa474cfd5e53f6bb56",
+      "status_word": "The frontend accepts OFR2 only on queue 0 with stage 0, a nonzero input length and a reply length equal to it; it does not read OFR2's status word (header bytes 8-11). A nonzero core status reaches the guest only through the returned buffer; QEMU neither logs nor traces it."
+    }
+  ],
+  "limits": [
+    "No relay, guest, hardware provider, service, kernel install or host reboot was run for packaging.",
+    "End-to-end account/helper/host restart recovery is not established by source reconstruction.",
+    "Darwin relay compilation was not repeated.",
+    "2026-12-08: kernel patches (SEP prerequisites, AES snapshot 0001-0004, UID1 DT) re-applied to the pinned base and the changed drivers compiled for arm64 with LLVM=1; the QEMU identity files of that date compiled with -Werror against the reconstructed tree; the ipatool patches built and tested (amd64, arm64 under qemu-user). No guest boot, hardware run or sign-in was repeated. The SEP part of that compile covered the superseded prototype only: the SEP patches regenerated on 2026-12-09 were checked byte for byte against the kernel source commit and not compiled (prerequisites/provenance.json kernel_rust_compile).",
+    "2026-12-09: the Round 5 revisions of apple-identity.c and dma-mailbox.c were published without a compile (docs/log.md). The Round 6 revisions now published (apple-identity.c, apple-identity.h, vmapple.c, and dma-mailbox.c and dma-mailbox.h unchanged since Round 5) and cfg-host-identity.patch applied to the tree's cfg.c were compiled on 2026-12-09 with -Werror and with -Wall -Wextra against the reconstructed tree, with the published headers taking precedence over the tree's copies (-iquote). identity_swpka_derive_key was also built against GnuTLS 3.8.3 (refuses, no crash) and 3.8.13 (key equals an independent reimplementation of its scalar and public point). qemu-aes-command-context.patch and apple-fairplay.c were not recompiled. No guest was booted."
+  ],
+  "privacy_review": {
+    "scope": "All publication overlay files, including documentation embedded in patches.",
+    "checks": [
+      "Personal home-directory paths and known owner/project labels",
+      "Private network addresses and UUID literals",
+      "Private-key PEM markers",
+      "Emails and operational-history prose",
+      "Source-only file types; no binary payload files"
+    ],
+    "personal_findings": 0,
+    "retained_public_attribution": [
+      "Asahi Linux public maintainer mailing list",
+      "Existing project copyright and license notices"
+    ],
+    "note": "Source-only review excludes captured private values. Since 2026-12-08 the QEMU identity device no longer writes debug logs or certificates to fixed /tmp paths, and the SEP attestation probes and their debug logs are removed; published source still does not guarantee private runtime logs. linux-sep-prerequisites.patch keeps the base kernel's xart_guard default of 1 on every T6000/T6001 board except J314c: a new T6000_J314C profile, selected by the board compatible apple,j314c, defaults to 0, so the xART guard is off on J314c unless xart_guard=1 is passed. See prerequisites/README.md before deployment."
+  },
+  "prerequisites": {
+    "path": "prerequisites/provenance.json",
+    "description": "Additional source deltas needed beneath the incremental QEMU and Linux SEP patches."
+  },
+  "source_commit_note": "source_commit is in a private repository: readers cannot fetch it, so source_sha256 and source_bytes_preserved are the packager's record, not independently verifiable.",
+  "hash_coverage": {
+    "note": "This manifest hashes added_files, upstream-source-changes.patch and anchored_files (the ipatool license notice and the two sub-manifests). prerequisites/provenance.json hashes the two prerequisite patches and patches/standalone-fairplay/multi-client-provenance.json hashes multi-client-serialization.patch, so every patch hash is reachable from this file. Every other file in this directory is listed in not_hashed; an edit to an anchored sub-manifest must update its hash here.",
+    "not_hashed": [
+      ".gitattributes",
+      "README.md",
+      "prerequisites/README.md",
+      "provenance.json"
+    ],
+    "anchored_files": [
+      {
+        "path": "licenses/ipatool-MIT.txt",
+        "sha256": "3466fcf0483597283e184031a9f1f0d142d7f41004452cf7714182742a503a95"
+      },
+      {
+        "path": "patches/standalone-fairplay/multi-client-provenance.json",
+        "sha256": "a1175fabb90dcac25d44242046f0d50295e76bdbfbf10c174c1e3b31147339e8"
+      },
+      {
+        "path": "prerequisites/provenance.json",
+        "sha256": "dcb832ad4f8d99838553692bc2bb9964ad73bf7dd516b699c11640d148f52e8f"
+      }
+    ]
+  }
+}

@@ -31,10 +31,8 @@ optdepends=(
   'libnotify: desktop notifications'
   'usbutils: lsusb in omvm-gui'
   'sunshine: omvm remote (Moonlight streaming)'
-  'base-devel: omvm kernel build'
   'qemu-vmapple: the packaged vmapple QEMU (instead of omvm qemu build)'
   'mesa-honeykrisp-vmapple: the packaged patched Honeykrisp (instead of docs/graphics.md)'
-  'linux-aurora-vmapple: the packaged side kernel (instead of omvm kernel build)'
 )
 makedepends=('git')
 provides=('omvm')

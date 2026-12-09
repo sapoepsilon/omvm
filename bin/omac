@@ -47,7 +47,6 @@ OMVM="${OMVM_BIN:-$(dirname "$SELF")/omvm}"
 [ -x "$OMVM" ] || OMVM="$(command -v omvm || echo omvm)"
 SHARE="$(dirname "$SELF")/../share"
 VIRSH=(virsh -q -c qemu:///session)
-MIN_FREE_GIB=20
 MIN_BATTERY=20
 BOOT_WAIT=300
 
@@ -59,7 +58,9 @@ bad()  { printf '  %s✗%s %s\n' "$c_r" "$c_0" "$*"; }
 warn() { printf '  %s!%s %s\n' "$c_y" "$c_0" "$*"; }
 die()  { printf '%serror:%s %s\n' "$c_r" "$c_0" "$*" >&2; exit 1; }
 
-case "$VM" in ""|*/*|.*|macos) die "OMAC_VM='$VM' is not allowed (never the 'macos' VM)" ;; esac
+# Never the 'macos' VM; never 'local' or 'remote' either, which `omvm mode`
+# would read as a mode switch for the default VM, not as a name.
+case "$VM" in ""|*/*|.*|macos|local|remote) die "OMAC_VM='$VM' is not allowed (never the 'macos' VM, nor 'local' or 'remote')" ;; esac
 DIR="$OMVM_IMAGES/vms/$VM"
 
 # The guest account of the app VM (its guest_user file), for omvm and our own ssh.
@@ -94,6 +95,18 @@ running_guests() { # QEMU processes (libvirt domains and omvm run/gui guests ali
 }
 reachable() { timeout 10 env OMVM_GUEST_USER="$(guest_user)" "$OMVM" ssh "$VM" true </dev/null >/dev/null 2>&1; }
 free_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
+# Free RAM needed before a start: the VM's own memory (its libvirt definition,
+# sized for this host by omvm virt) plus a quarter of that for the host. A 16 GiB
+# guest needs 20 GiB, as before; a 4 GiB guest on an 8 GB Air needs 5. The
+# size comes from `virsh dominfo` read in the C locale (its labels are
+# translated otherwise); unknown, it is the size omvm virt would give a new VM
+# on this host (share/vm-size.py), not a fixed 16 GiB an 8 GB host never has.
+min_free_gib() {
+    local g; g="$({ LC_ALL=C "${VIRSH[@]}" dominfo "$VM" 2>/dev/null || true; } | awk '/^Max memory:/ { printf "%d", ($3 + 1048575) / 1048576 }')"
+    [[ $g =~ ^[0-9]+$ ]] && [ "$g" -gt 0 ] || g="$(python3 -I "$SHARE/vm-size.py" defaults 2>/dev/null | awk '{ print $2 }')"
+    [[ $g =~ ^[0-9]+$ ]] && [ "$g" -gt 0 ] || die "can't work out $VM's memory size (virsh dominfo $VM)"
+    echo $((g + (g + 3) / 4))
+}
 power_ok() { # AC online, or a battery at MIN_BATTERY % or more (no supplies at all: desktop, fine)
     local d seen=0 cap
     for d in /sys/class/power_supply/*; do
@@ -118,26 +131,14 @@ free_port() { # a free local port that no other VM has claimed
 # ---------------------------------------------------------------- init
 # The clone is built by hand with exactly the three files `omvm virt` itself copies
 # from an image (disk.img, aux.img.trimmed, vm.json), reflinked, then guest_major,
-# guest_user and ssh_port. `omvm virt` sees disk.img and only (re)defines the domain.
+# guest_user and ssh_port, and the source's apple_vendor_cap when it has one: that
+# flag describes the disk (a factory-model v2 guest installed with Apple's vendor
+# capability panics without it), and `omvm virt` only sets it for a VM whose disk
+# it clones itself. `omvm virt` sees disk.img and only (re)defines the domain.
 # Nothing else from the source (identity files, certificates, backups) is copied.
-local_mode() { # put the shut-off domain into local (window) mode, like omvm's define_mode
-    local wl="${WAYLAND_DISPLAY:-wayland-1}" xdg="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    local icd="${OMVM_LOCAL_ICD:-$HOME/opt/mesa-honeykrisp-sb-wl/share/vulkan/icd.d/asahi_icd.aarch64.json}"
-    local scr="3024x1964@254 120" j xml new
-    [ -S "$xdg/$wl" ] || { warn "no Wayland session: $VM stays in remote (VNC) mode; later: omvm mode local $VM"; return 0; }
-    [ -f "$icd" ] || { warn "no Mesa with Wayland WSI ($icd): $VM stays in remote (VNC) mode"; return 0; }
-    j="$(hyprctl monitors -j 2>/dev/null | jq -c '[.[] | select(.name | test("^eDP"))][0] // .[0]' 2>/dev/null || true)"
-    if [ -n "$j" ] && [ "$j" != null ]; then
-        scr="$(jq -r '"\(.width)x\(.height)@\((.width * 25.4 / .physicalWidth) | floor) \(.refreshRate | round)"' <<<"$j")"
-    fi
-    xml="$(mktemp)"; new="$(mktemp)"
-    "${VIRSH[@]}" dumpxml --inactive "$VM" > "$xml"
-    python3 "$SHARE/libvirt-mode.py" local "${OMVM_LOCAL_RESOLUTION:-${scr% *}}" "${OMVM_LOCAL_REFRESH:-${scr#* }}" \
-        "$wl" "$xdg" "$icd" "${OMVM_STATS:-0}" < "$xml" > "$new"
-    "${VIRSH[@]}" define "$new" >/dev/null
-    rm -f "$xml" "$new"
-    ok "$VM: local mode (one borderless window, ${scr% *})"
-}
+# The display mode is omvm virt's to pick: local on a Wayland desktop, remote
+# with --remote, OMVM_MODE in gui.env, or when no window can be opened.
+vm_mode() { "${VIRSH[@]}" dumpxml --inactive "$VM" 2>/dev/null | python3 "$SHARE/libvirt-mode.py" get 2>/dev/null; }
 
 cmd_init() {
     local from="$SOURCE" remote=0 src f major user port st
@@ -167,18 +168,21 @@ cmd_init() {
     for f in disk.img aux.img.trimmed vm.json; do
         cp --reflink=auto "$src/$f" "$DIR/$f"; chmod u+w "$DIR/$f"
     done
+    if [ -e "$src/apple_vendor_cap" ]; then touch "$DIR/apple_vendor_cap"; fi
     printf '%s\n' "$major" > "$DIR/guest_major"
     printf '%s\n' "$user" > "$DIR/guest_user"
     port="$(free_port)"; printf '%s\n' "$port" > "$DIR/ssh_port"
     ok "$VM: disk.img, aux.img.trimmed, vm.json; guest_major $major, user $user, SSH port $port"
     # IMAGE: omvm virt needs a valid one, but copies nothing from it while disk.img
     # exists; with none given it resolves the newest image itself.
-    if ! "$OMVM" virt "$VM"; then
+    local virt_args=()
+    [ "$remote" = 1 ] && virt_args=(--mode remote)
+    if ! "$OMVM" virt "$VM" "${virt_args[@]}"; then
         note init "omvm virt $VM" "failed"
         die "omvm virt $VM failed; the files are in $DIR (remove it to retry)"
     fi
     "${VIRSH[@]}" autostart --disable "$VM" >/dev/null 2>&1 || true
-    [ "$remote" = 1 ] || local_mode
+    ok "$VM: $(vm_mode || echo unknown) mode (switch: omvm mode local|remote $VM)"
     note init "clone $from for macOS apps" "ok port=$port major=$major"
     unlock
     ok "$VM ready: omac up, then omac run /path/App.app"
@@ -187,7 +191,7 @@ cmd_init() {
 # ---------------------------------------------------------------- up
 blockstats() { "${VIRSH[@]}" qemu-monitor-command "$VM" --hmp 'info blockstats' 2>&1 | tr -d '\r' || true; }
 cmd_up() {
-    local st n i
+    local st n i need
     defined "$VM" || die "no VM '$VM' (omac init)"
     st="$(domstate "$VM")"
     if [ "$st" = running ] && reachable; then ok "$VM is up"; return 0; fi
@@ -200,7 +204,8 @@ cmd_up() {
         [ "$(domstate "$SOURCE")" != running ] ||
             die "$SOURCE is running and shares $VM's identity (vm.json): stop it first (omvm stop $SOURCE)"
         power_ok || die "battery below $MIN_BATTERY % and not on AC: plug in first"
-        [ "$(free_gib)" -ge "$MIN_FREE_GIB" ] || die "only $(free_gib) GiB RAM available, need $MIN_FREE_GIB GiB"
+        need="$(min_free_gib)"
+        [ "$(free_gib)" -ge "$need" ] || die "only $(free_gib) GiB RAM available, need $need GiB"
         note up "start for macOS apps" "starting"
         # Plain virsh start: `omvm start` would enable the omvm-vm@ watchdog, which
         # restarts the VM a minute after the user shuts it down.

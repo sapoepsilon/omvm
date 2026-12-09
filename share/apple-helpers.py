@@ -31,12 +31,22 @@ NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z')
 HASH = re.compile(r'[0-9a-f]{64}\Z')
 DEVICE = Path('/dev/omvm-uid1-provider')
 BOARD = Path('/sys/bus/platform/devices/39b060000.crypto')
+DEVICE_TREE = Path('/proc/device-tree')
 MODULE = Path('/sys/module/omvm_uid1_provider')
+SNAPSHOT_MODULE = Path('/sys/module/apple_sio_aes_snapshot')
+KEXEC_LOADED = Path('/sys/kernel/kexec_loaded')
+KEXEC_DISABLE = Path('/proc/sys/kernel/kexec_load_disabled')
+SYS_IRQ = Path('/sys/kernel/irq')
 PID_RUN = Path('/run/user')
+KERNEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]*\Z')
 REVIEWED_DIAGNOSTIC_SHA256 = {
     '4c016ac4e28d2dd65f4405ca32859dd5daa2fe3757f736edab6beb30d38a0b11',
     'b6c0543eae149de5eb1c0e24c0cd0c39d9a33d0ab00c9a903eee1845179c5fcc',
+    # The multi-client build pinned in contrib/apple-services/patches/
+    # standalone-fairplay/multi-client-provenance.json (artifacts).
+    'fafb4669df93ba421233ec309ae7ca41bead4dc6e25212de00cfde48f0676528',
 }
+SEEDS_SHA256 = '1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d'
 
 
 class Failure(Exception):
@@ -48,18 +58,23 @@ def require(value, message):
         raise Failure(message)
 
 
+# The owners secure_file trusts: root only. A module constant so the unprivileged
+# test suite can run the real checks in a directory it owns; nothing else changes it.
+TRUSTED_UIDS = frozenset({0})
+
+
 def secure_file(path, limit=None):
     """Reject symlinks and user-writable ancestors before privileged reads/exec."""
     path = Path(path)
     require(path.is_absolute() and '..' not in path.parts, 'path must be absolute')
     for parent in reversed(path.parents):
         st = parent.lstat()
-        require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in TRUSTED_UIDS and not st.st_mode & 0o022,
                 'artifact ancestor is not root-owned and immutable')
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         st = os.fstat(fd)
-        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+        require(stat.S_ISREG(st.st_mode) and st.st_uid in TRUSTED_UIDS and not st.st_mode & 0o022,
                 'artifact is not a root-owned regular file')
         require(limit is None or st.st_size <= limit, 'artifact exceeds size limit')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
@@ -68,12 +83,99 @@ def secure_file(path, limit=None):
         os.close(fd)
 
 
+def sha256_file(path):
+    """Return the SHA-256 hex digest of a root-owned, non-symlink file."""
+    return hashlib.sha256(secure_file(path)).hexdigest()
+
+
 def artifact(record, limit=None):
     require(isinstance(record, dict) and set(record) == {'path', 'sha256'}, 'invalid artifact record')
+    require(isinstance(record['path'], str) and bool(record['path']), 'invalid artifact path')
     require(isinstance(record['sha256'], str) and HASH.fullmatch(record['sha256']), 'invalid SHA256')
     data = secure_file(record['path'], limit)
     require(hashlib.sha256(data).hexdigest() == record['sha256'], 'artifact digest mismatch')
     return data
+
+
+def dt_status_okay(path):
+    """Return True iff a DT status property file decodes to 'okay' or 'ok'."""
+    try:
+        raw = path.read_bytes().split(b'\0', 1)[0].decode('ascii', errors='strict').strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return raw in ('okay', 'ok')
+
+
+def dt_crypto_nodes():
+    """Find candidate crypto@39b060000 nodes under DEVICE_TREE."""
+    if not DEVICE_TREE.is_dir():
+        return []
+    candidates = []
+    seen = set()
+    for node in [
+        DEVICE_TREE / 'crypto@39b060000',
+        DEVICE_TREE / 'soc' / 'crypto@39b060000',
+        *DEVICE_TREE.glob('*/crypto@39b060000'),
+        *DEVICE_TREE.glob('*/*/crypto@39b060000'),
+    ]:
+        if node not in seen and node.is_dir():
+            seen.add(node)
+            candidates.append(node)
+    return candidates
+
+
+def native_aes_dt_present():
+    """Verify live device tree exposes 39b060000.crypto / crypto@39b060000 with status okay."""
+    if BOARD.is_dir():
+        for status_path in (BOARD / 'of_node' / 'status', BOARD / 'status'):
+            if status_path.exists():
+                return dt_status_okay(status_path)
+        nodes = dt_crypto_nodes()
+        status_paths = [node / 'status' for node in nodes if (node / 'status').exists()]
+        if status_paths:
+            return any(dt_status_okay(status_path) for status_path in status_paths)
+        return True
+    for node in dt_crypto_nodes():
+        status_path = node / 'status'
+        if status_path.exists() and dt_status_okay(status_path):
+            return True
+    return False
+
+
+def resolve_kernel(kernel):
+    """Resolve manifest kernel contract ('auto' -> running kernel release)."""
+    release = os.uname().release
+    return release if kernel == 'auto' else kernel
+
+
+def validate_provider(p):
+    """Validate provider block: manifest-pinned module, reviewed diagnostic/seeds, legacy boot or native DT."""
+    required = {'kernel', 'module', 'diagnostic', 'seeds'}
+    allowed = required | {'boot', 'update_m1n1'}
+    require(isinstance(p, dict) and required <= set(p) <= allowed, 'invalid provider fields')
+    kernel = p['kernel']
+    require(isinstance(kernel, str) and bool(KERNEL.fullmatch(kernel)), 'invalid provider kernel')
+    artifact(p['module'])
+    artifact(p['diagnostic'])
+    require(p['diagnostic']['sha256'] in REVIEWED_DIAGNOSTIC_SHA256, 'unreviewed UID1 diagnostic')
+    artifact(p['seeds'])
+    require(p['seeds']['sha256'] == SEEDS_SHA256, 'wrong seed bundle')
+    require(len(artifact(p['seeds'], 32)) == 32, 'wrong seed bundle size')
+
+    boot = p.get('boot')
+    update_m1n1 = p.get('update_m1n1')
+    if boot is None or boot == {'mode': 'native-dt'}:
+        require(native_aes_dt_present(),
+                'missing provider boot artifact and live device tree does not expose AES (status == "okay")')
+        if update_m1n1 is not None:
+            artifact(update_m1n1)
+    else:
+        artifact(boot)
+        if update_m1n1 is not None:
+            artifact(update_m1n1)
+        else:
+            require(native_aes_dt_present(),
+                    'missing update_m1n1 artifact and live device tree does not expose AES (status == "okay")')
 
 
 def max_active_vms(cfg):
@@ -117,15 +219,8 @@ def validate(cfg):
     require(isinstance(cfg, dict) and set(cfg) in (fields, fields | {'max_active_vms'}), 'invalid manifest fields')
     maximum = max_active_vms(cfg)
     require(cfg['version'] == 1 and type(cfg['allow_uid']) is int and cfg['allow_uid'] > 0, 'invalid manifest version/uid')
+    validate_provider(cfg['provider'])
     p = cfg['provider']
-    require(set(p) == {'kernel', 'module', 'diagnostic', 'seeds', 'boot', 'update_m1n1'}, 'invalid provider fields')
-    require(p['kernel'] == '7.2.11-15vmapple-1-ARCH', 'unreviewed provider kernel')
-    for key in ('module', 'diagnostic', 'seeds', 'boot', 'update_m1n1'):
-        artifact(p[key])
-    require(p['module']['sha256'] == 'ee1f7ab9f1a05d2c043bd13694a095e71bb3d4d372cdd0463ba65c741841d4da', 'unreviewed UID1 module')
-    require(p['diagnostic']['sha256'] in REVIEWED_DIAGNOSTIC_SHA256, 'unreviewed UID1 diagnostic')
-    require(p['seeds']['sha256'] == '1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d', 'wrong seed bundle')
-    require(len(artifact(p['seeds'], 32)) == 32, 'wrong seed bundle size')
     artifact(cfg['backend'])
     cache = cfg['cache']
     require(set(cache) == {'path', 'files'} and cache['files'], 'invalid cache manifest')
@@ -206,26 +301,52 @@ def require_ready(status):
     require(status['flags'] & 6 == 6, 'READY provider has not retained its resources')
 
 
+# The UID1 AES provider, SEP identity and FairPlay helpers are only verified on
+# J314c (14-inch MacBook Pro, M1 Max). Its AES block, IRQ (0x1045d) and SEP
+# resources are board-specific, so every other board is refused: no override.
+SUPPORTED_BOARD = b'apple,j314c'
+
+
+def require_supported_board():
+    """Fail closed unless the live device tree names the one verified board."""
+    try:
+        compatible = [c for c in (DEVICE_TREE / 'compatible').read_bytes().split(b'\0') if c]
+    except OSError:
+        compatible = []
+    if SUPPORTED_BOARD in compatible:
+        return
+    board = compatible[0].decode('ascii', 'replace') if compatible else 'unknown, no device tree'
+    raise Failure('unsupported board (' + board + '): Apple services (SEP/UID1/FairPlay) are only '
+                  'verified on J314c (14-inch MacBook Pro, M1 Max); use the basic tier (OMVM_TIER=basic)')
+
+
 def ensure_provider(cfg):
+    require_supported_board()
     validate(cfg)
-    require(os.uname().release == cfg['provider']['kernel'], 'boot the reviewed provider kernel')
-    require(b'apple,j314c\0' in Path('/proc/device-tree/compatible').read_bytes(), 'unsupported board')
+    release = os.uname().release
+    expected_kernel = resolve_kernel(cfg['provider']['kernel'])
+    require(release == expected_kernel, 'running kernel does not match provider kernel')
+    module = cfg['provider']['module']
+    module_path = module['path']
     with locked(RUN / 'provider.lock'):
-        require(not Path('/sys/module/apple_sio_aes_snapshot').exists(), 'another AES provider is loaded')
-        require(Path('/sys/kernel/kexec_loaded').read_text().strip() == '0', 'kexec image is loaded')
+        require(not SNAPSHOT_MODULE.exists(), 'another AES provider is loaded')
+        require(KEXEC_LOADED.read_text().strip() == '0', 'kexec image is loaded')
+        require(sha256_file(module_path) == module['sha256'], 'UID1 module digest mismatch')
+        vermagic = command(['/usr/bin/modinfo', '-F', 'vermagic', module_path]).decode('utf-8', 'replace').strip()
+        require(vermagic.startswith(f'{release} '), 'UID1 module vermagic does not match running kernel')
         if MODULE.exists():
             require((BOARD/'driver').resolve().name == 'omvm-uid1-provider', 'unexpected AES owner')
         else:
-            require(BOARD.is_dir() and not (BOARD/'driver').exists(), 'AES device is owned or missing')
-            for irq in Path('/sys/kernel/irq').glob('*/hwirq'):
+            require(BOARD.is_dir() and not os.path.lexists(BOARD/'driver'), 'AES device is owned or missing')
+            for irq in SYS_IRQ.glob('*/hwirq'):
                 require(int(irq.read_text()) != 0x1045d, 'AES IRQ already mapped; normal reboot required')
-            Path('/proc/sys/kernel/kexec_load_disabled').write_text('1\n')
-            command(['/usr/bin/insmod',cfg['provider']['module']['path'],'j314c_irq_diagnostic=1'])
+            KEXEC_DISABLE.write_text('1\n')
+            command(['/usr/bin/insmod', module_path, 'j314c_irq_diagnostic=1'])
             require((BOARD/'driver').resolve().name == 'omvm-uid1-provider', 'UID1 bind failed')
         expected_note=command(['/usr/bin/objcopy','--dump-section','.note.gnu.build-id=/dev/stdout',
-                               cfg['provider']['module']['path'],'/dev/null'])
+                               module_path,'/dev/null'])
         require(expected_note and (MODULE/'notes/.note.gnu.build-id').read_bytes()==expected_note,
-                'loaded UID1 provider does not match the reviewed module')
+                'loaded UID1 provider does not match the manifest-pinned module')
         initialize_provider(cfg)
         print('UID1 READY')
 
@@ -342,7 +463,19 @@ def verify_running_backends(cfg, expected, starting=None):
     return admitted
 
 
-def ready(cfg, name, acl=False, wait=30):
+# The FairPlay backend's first start can spend up to a minute initialising its
+# durable state; 75 s covers that and stays inside the unit's TimeoutStartSec=120.
+READY_WAIT = 75
+# A gate holds guest.lock across the clock wait, `systemctl start` (at most
+# SERVICE_START_TIMEOUT) and the readiness wait, so a second VM's gate waits for
+# the lock longer than all of them together: a slow first start must not make
+# the second VM's start fail on the lock.
+SERVICE_START_TIMEOUT = 120
+CLOCK_WAIT = 30
+GUEST_LOCK_WAIT = CLOCK_WAIT + SERVICE_START_TIMEOUT + READY_WAIT + 60
+
+
+def ready(cfg, name, acl=False, wait=READY_WAIT):
     vm_config(cfg,name)
     maximum = max_active_vms(cfg)
     if maximum == 2:
@@ -740,7 +873,7 @@ def gate_two(cfg, name, operation, root, managed):
     verify_running_backends(cfg, expected)
     wait_for_clock()
     if managed:
-        command(['/usr/bin/systemctl', 'start', unit(name)], timeout=120)
+        command(['/usr/bin/systemctl', 'start', unit(name)], timeout=SERVICE_START_TIMEOUT)
         ready(cfg, name, acl=True)
     # Another reserved launch can become a QEMU while this hook waits. Count
     # again, still under guest.lock, before admitting this pending prepare.
@@ -815,7 +948,7 @@ def check_domain(name,root):
     require([v for k,v in properties if k=='relay-socket']==[str(sock)],'domain has the wrong FairPlay socket')
 
 
-def wait_for_clock(timeout=30):
+def wait_for_clock(timeout=CLOCK_WAIT):
     """Do not seed a guest RTC from an unsynchronized Asahi host clock."""
     deadline=time.monotonic()+timeout
     while True:
@@ -853,7 +986,7 @@ def gate(cfg,name,operation,phase,xml):
     if not vmapple:return
     if not managed:
         require(b'/run/omvm-fairplay-' not in xml,'Linux helper VM is absent from root manifest')
-    with locked(RUN/'guest.lock'):
+    with locked(RUN/'guest.lock', timeout=GUEST_LOCK_WAIT):
         if max_active_vms(cfg) == 2:
             return gate_two(cfg, name, operation, root, managed)
         require(not (RUN/'reservations').exists() or not any((RUN/'reservations').iterdir()),
@@ -881,7 +1014,7 @@ def gate(cfg,name,operation,phase,xml):
         if reservation.exists():
             reservation.unlink()
         if managed:
-            command(['/usr/bin/systemctl','start',unit(name)],timeout=120)
+            command(['/usr/bin/systemctl','start',unit(name)],timeout=SERVICE_START_TIMEOUT)
             ready(cfg,name,acl=True)
         record={'vm':name,'daemon_pid':os.getppid()}
         # sudo's parent may be the hook shell, which is short-lived. Record the

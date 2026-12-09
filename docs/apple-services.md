@@ -19,13 +19,39 @@ guests and two-VM host-reboot recovery remain untested.
 
 ## Turning it on for a VM
 
-The guest-side pieces (QEMU's identity device, `identity=on`, the AVP config
-mailbox `OMVM_MAILBOX=1`, the `ID_*` payload switches and an
-`identity-provider.json` SEP provider) are off for every VM by default. Opt a VM
-in, and redefine it, with:
+By default `omvm` runs in the **basic tier** (`OMVM_TIER=basic`): KVM `vmapple`,
+`host-passthrough` CPU, `reims-vgpu`/`metal2vulkan`/Honeykrisp GPU, NAT
+networking, USB input, and PipeWire audio, using `qemu-vmapple` with zero SEP
+signer, Apple certificate, `omvm-uid1-provider`, FairPlay helper, or
+`OMVM_APPLE_QEMU` requirements.
 
-    omvm virt NAME --experimental-apple-services      # writes $OMVM_IMAGES/vms/NAME/apple_services
-    omvm virt NAME --no-experimental-apple-services   # back to a plain macOS guest
+The Apple-services alpha tier — QEMU's identity device (`identity=on`,
+`serial=`, and `mlb=` when you put one in `VMDIR/mlb` yourself; omvm never
+writes it), the AVP config mailbox (`OMVM_MAILBOX=1`), the `ID_*` payload
+switches, `apple-fairplay-pci` and an `identity-provider.json` SEP provider — is
+opt-in per VM. A VM's tier is its flag file `VMDIR/apple_services`:
+
+    omvm virt NAME --experimental-apple-services      # or --tier apple-services; writes VMDIR/apple_services
+    omvm virt NAME --no-experimental-apple-services   # or --tier basic; removes it
+    omvm tier NAME apple-services|basic               # the same for a defined VM: stops it, redefines, starts it again
+
+`OMVM_TIER` (environment or `gui.env`) only picks the tier of a VM `omvm virt`
+defines for the first time, and of the throwaway guests of `omvm setup`, `run`
+and `start NAME IMAGE`, which have no VM directory. It never changes an existing
+VM's tier, and an invalid value stops every command instead of falling back.
+`omvm gui` always runs the basic tier and says so.
+
+**J314c only.** The SEP signer, the UID1 AES provider and the FairPlay helpers
+use board-specific AES/SEP resources and IRQs, and have only been verified on
+the 14-inch MacBook Pro with M1 Max (J314c, device tree `apple,j314c`). On any
+other board `omvm virt --tier apple-services`, `omvm setup --tier
+apple-services`, `omvm tier NAME apple-services`, `omvm start NAME` of a VM
+whose definition has `identity=on` (also one defined before the gate existed),
+the root helpers (`omvm-apple-helpers provider`, the installer) and the GUI's
+SEP card refuse with "only verified on J314c" and point back to the basic tier.
+There is no override. The helpers' other actions (`serve`, `ready`, `gate`,
+`enroll`) don't check the board themselves; they exist only where the installer,
+which does, put them.
 
 An opted-in VM runs the identity-enabled QEMU at
 `/usr/lib/omvm-apple-services/qemu-system-aarch64` (`OMVM_APPLE_QEMU`;
@@ -44,8 +70,52 @@ Mac: `omarchy-macos-vm apple-services import old-root|SRC`, then
 `omarchy-macos-vm apple-services enable` per VM (omarchy-mac-pkgs
 `omarchy-macos-vm/README.md`). They cannot ship in a package.
 
+A **factory-model restore** (the restore image's own `VZMacHardwareModel`,
+DataRepresentationVersion 2, with its native serial) is supported in **both
+tiers** and is not, by itself, enough for Apple Account sign-in. Make one with
+`omarchy-macos-vm-restore run --hardware-model factory` (omarchy-mac-installer),
+which writes the serial to the bundle's `guest/serial`.
+
+Under QEMU a v2 guest has no Virtualization.framework keystore, so its data
+volume stays unencrypted and its kernel panics with "unencrypted data volume is
+not allowed", with or without the identity device. Booting it needs Apple's
+vendor capability on both disks (`apple-vendor-cap=on`, transport encryption
+off, implemented in basic-tier `qemu-vmapple` by
+`patches/graphics/qemu/0004`):
+
+- **Basic tier (`OMVM_TIER=basic`, default):** `omvm virt` writes
+  `VMDIR/apple_vendor_cap` for a new v2 VM (and `omac init` copies it to a
+  clone), and `omvm setup` / `run` / `start` wrap their basic-tier QEMU
+  (`QEMU_BIN` if set, else an upstream qemu-fleet build, else `qemu-vmapple`)
+  with [`share/qemu-v2.sh`](../share/qemu-v2.sh) (`OMVM_V2_IDENTITY=0`) to add
+  only `apple-vendor-cap=on`; `omvm gui` does the same on its default stack and
+  refuses a v2 guest on the out-of-process stack (`OMVM_GFX_STACK`), whose QEMU
+  lacks the capability. No `OMVM_APPLE_QEMU`, `identity=on`, `serial=`,
+  `OMVM_MAILBOX`, SEP signer, or UID1 helper is required or emitted.
+- **Apple-services tier (`OMVM_TIER=apple-services` / `--experimental-apple-services`):**
+  in addition to `apple-vendor-cap=on`, `omvm virt` records `VMDIR/serial` (from
+  `guest/serial` or derived from the ECID via [`share/vz-serial.py`](../share/vz-serial.py)),
+  selects `OMVM_APPLE_QEMU`, and emits `identity=on,serial=...`, `OMVM_MAILBOX=1`,
+  `ID_*`, and the optional SEP/FairPlay configuration; `omvm setup --tier apple-services`
+  runs [`share/qemu-v2.sh`](../share/qemu-v2.sh) with `OMVM_V2_IDENTITY=1`.
+
+Never add `apple-vendor-cap=on` to a legacy (v1) guest that already booted
+without it (its data-protected files become unreadable). omvm decides v1 or v2
+from the bundle's `guest/vm.json` whenever there is one (a stray `guest/serial`
+doesn't make a v1 bundle v2), and stops on a `vm.json` it can't read rather
+than guess.
+
+Tested 2026-11-21 on Omarchy Dev: a fresh 26.4 (25E246) factory restore,
+`VirtualMac2,1` with its native serial, its own enrolled FairPlay helper
+(READY), provisions anisette (non-empty `adi.pb`) and passes `VMHostBAASigning`,
+but a fake `@example.com` sign-in still gets HTTP 403 at fetchAuthMode
+(`AKAuthenticationError -7029`), the same as the forced v1 guest. The hardware
+model and the serial are therefore not the cause of the 403.
+
 A VM whose libvirt definition already has `identity=on` (defined before this
-was opt-in) keeps it: its next `omvm virt NAME` writes the flag file for it. The
+was opt-in) keeps it: on J314c its next `omvm virt NAME` writes the flag file
+for it; on any other board that redefine (and `omvm start NAME`) stops with the
+J314c error, and `omvm virt NAME --tier basic` turns it into a basic VM. The
 root admission gate of the [Linux helpers](apple-helpers.md) runs only once those
 helpers are installed; it sees every vmapple guest, so the guest limit also
 covers VMs outside `$OMVM_IMAGES`.
@@ -115,8 +185,14 @@ identity signing and FairPlay service execution on Linux.
   contention and latency remain untested, as does full two-VM reboot recovery.
   Install only through the [all-guests-off migration](apple-services-concurrency.md#upgrade-and-rollback)
   with preserved identities and matching checkpoints; do not reenroll guests.
-- **Kernel policy and diagnostics:** review the preserved xART guard change,
-  raw SEP probes and QEMU identity dump logging before general deployment.
+- **Kernel policy and diagnostics:** review the J314c xART guard default (off
+  unless `xart_guard=1`; every other board keeps the base kernel's 1) and QEMU
+  identity dump logging before general deployment. The machine ref-key is
+  loaded from its file when one exists; a new one is created only once
+  `/var/lib` is writable (`EAGAIN` before), is published atomically, and a
+  rejected one latches creation off until reboot (`EKEYREJECTED`). Its
+  creation round trip and the 13.5 `SEP_BIO_ATTEST` sign path have not run on
+  hardware.
   Published source contains no captured values, but prototype runtime logs may
   contain private material. See the [prerequisite caveats](../contrib/apple-services/prerequisites/README.md).
 - **Host integration:** the provider retains hardware ownership until a normal

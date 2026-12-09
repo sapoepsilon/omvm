@@ -109,8 +109,25 @@ with verified paths/hashes; it contains no credentials or raw state):
 ```
 
 The current provider implementation is deliberately restricted to the reviewed
-J314c board, exact kernel and module/diagnostic/seed hashes. A new kernel/provider
-needs a new review; do not update a manifest merely to silence a mismatch.
+J314c board. The UID1 diagnostic and the seed bundle are pinned in
+`share/apple-helpers.py` itself; the module is pinned by the root-owned
+manifest: its file must match the manifest's `sha256`, its vermagic must match
+the running kernel, and a loaded module's build ID must match that file.
+`kernel` is either an exact release or `auto` (the running kernel, which the
+vermagic check then binds the module to). The manifest is therefore the trust
+anchor for the module: a new kernel or provider build still needs a new review
+before its hash goes into the manifest; do not update a manifest merely to
+silence a mismatch.
+
+`share/apple-helpers.py` no longer carries a hardcoded kernel release or
+module SHA-256 (they were one machine's values). Trust for this root helper,
+which loads a kernel module, now rests on the root-owned manifest (it and every
+parent directory owned by root and not group- or world-writable, checked on
+every read) plus the module's
+vermagic and build-ID checks. With `kernel: "auto"` the release comparison is
+always true by construction, so the module's vermagic is the only kernel
+binding; pin an exact release instead when a manifest must refuse every other
+kernel.
 
 Run from the reviewed repository checkout:
 

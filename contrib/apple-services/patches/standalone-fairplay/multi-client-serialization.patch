@@ -1,0 +1,2296 @@
+diff --git c/internal/sap/deviceaes/client.go i/internal/sap/deviceaes/client.go
+index 733295b5ba1e73620bbb70575c6ae59b4564ff69..3d9d74cb56236aef73b799e15f1e9a37645dbc7d 100644
+--- c/internal/sap/deviceaes/client.go
++++ i/internal/sap/deviceaes/client.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/majd/ipatool/v2/internal/sap/machine"
+ )
+@@ -58,6 +59,11 @@ type Status struct {
+ }
+ 
+ type device interface {
++	// lock takes the cross-client transaction lock. A non-zero deadline is the
++	// caller's whole-request deadline; the wait is shortened so contention is
++	// reported before it (see lockWaitFor).
++	lock(deadline time.Time) error
++	unlock() error
+ 	ioctl(uintptr, []byte) error
+ 	close() error
+ }
+@@ -67,12 +73,83 @@ type session struct {
+ 	device device
+ 	closed bool
+ 	failed bool
++	// deadline is the current request's deadline (zero: none). It only
++	// shortens the lock wait; it never interrupts a running ioctl.
++	deadline time.Time
++}
++
++// ErrTransactionBusy reports that another client held the device for the whole
++// bounded lock wait. No ioctl was submitted, so the session remains usable and
++// the caller may retry the whole transaction. Match it only with errors.Is: it
++// deliberately does not wrap ETIMEDOUT, because the kernel's own request
++// timeout also returns ETIMEDOUT and poisons the provider.
++var ErrTransactionBusy = errors.New("device-AES transaction lock wait expired")
++
++// transaction holds both the local session mutex and the advisory lock on this
++// independently opened device file description. No deadline releases ownership
++// while a synchronous ioctl is still running. Kernel state remains authoritative:
++// acquiring a lock after another process exits does not establish hardware safety.
++//
++// On error a DeviceAESResult is wiped and zeroed. Any other result (the
++// controller's Status) is returned as observed alongside the error, as before
++// transactions existed; it is zero only when no STATUS was read.
++func transaction[T any](s *session, operation func() (T, error)) (result T, err error) {
++	return lockedTransaction(s, false, operation)
++}
++
++// lockedTransaction with allowFailed lets a read-only STATUS run on a session
++// that an earlier explicit action failed, as Controller.Status always could.
++func lockedTransaction[T any](s *session, allowFailed bool, operation func() (T, error)) (result T, err error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || (s.failed && !allowFailed) {
++		return result, errors.New("device-AES session cannot accept work")
++	}
++	if err = s.device.lock(s.deadline); err != nil {
++		// Contention alone is not a device or session fault: nothing ran.
++		// Any other locking failure (for example unsupported flock) fails
++		// closed for this session.
++		if !errors.Is(err, ErrTransactionBusy) {
++			s.failed = true
++		}
++		return result, fmt.Errorf("device-AES transaction lock failed: %w", err)
++	}
++	defer func() {
++		if unlockErr := s.device.unlock(); unlockErr != nil {
++			s.failed = true
++			err = errors.Join(err, fmt.Errorf("device-AES transaction unlock failed: %w", unlockErr))
++		}
++		if err != nil {
++			// A completed ioctl is insufficient when the transaction's final
++			// validation or unlock failed. Wipe any copied payload before return.
++			if payload, ok := any(result).(machine.DeviceAESResult); ok {
++				clear(payload.Output)
++				clear(payload.IV)
++				var zero T
++				result = zero
++			}
++		}
++	}()
++	return operation()
+ }
+ 
+ // Provider implements the existing synchronous machine provider API. It is
+ // opened only by an explicit device path and never runs SELFTEST or INIT.
+ type Provider struct{ session *session }
+ 
++// SetRequestDeadline records the deadline of the request about to be served
++// (zero clears it). Each later transaction waits for the cross-client lock at
++// most until transactionBudget before that deadline, so a busy device yields
++// ErrTransactionBusy before a caller's watchdog for the same deadline fires.
++func (p *Provider) SetRequestDeadline(deadline time.Time) {
++	if p == nil || p.session == nil {
++		return
++	}
++	p.session.mu.Lock()
++	p.session.deadline = deadline
++	p.session.mu.Unlock()
++}
++
+ // Controller exposes explicit administrative operations separately from the
+ // adapter's Provider API. No work is performed merely by opening a controller.
+ type Controller struct {
+@@ -91,10 +168,13 @@ func Open(path string) (*Provider, error) {
+ 
+ func newProvider(dev device) (*Provider, error) {
+ 	s := &session{device: dev}
+-	status, err := s.statusLocked()
+-	if err == nil {
+-		err = requireReady(status)
+-	}
++	_, err := transaction(s, func() (Status, error) {
++		status, err := s.statusLocked()
++		if err == nil {
++			err = requireReady(status)
++		}
++		return status, err
++	})
+ 	if err != nil {
+ 		_ = s.close()
+ 		return nil, fmt.Errorf("device-AES provider is not ready: %w", err)
+@@ -175,55 +255,52 @@ func (p *Provider) TransformDeviceAES(request machine.DeviceAESRequest) (machine
+ 		return machine.DeviceAESResult{}, err
+ 	}
+ 	s := p.session
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed || s.failed {
+-		return machine.DeviceAESResult{}, errors.New("device-AES session cannot accept work")
+-	}
+-	fail := func(err error) (machine.DeviceAESResult, error) {
+-		s.failed = true
+-		return machine.DeviceAESResult{}, err
+-	}
+-	before, err := s.statusLocked()
+-	if err != nil {
+-		return fail(err)
+-	}
+-	if err := requireReady(before); err != nil {
+-		return fail(err)
+-	}
+-	var frame [transformSize]byte
+-	defer clear(frame[:])
+-	binary.LittleEndian.PutUint32(frame[0:4], ABIVersion)
+-	binary.LittleEndian.PutUint32(frame[4:8], request.Purpose)
+-	binary.LittleEndian.PutUint32(frame[8:12], request.Operation)
+-	if request.IVPresent {
+-		binary.LittleEndian.PutUint32(frame[12:16], 1)
+-	}
+-	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(request.Input)))
+-	copy(frame[24:40], request.IV)
+-	copy(frame[transformDataOffset:], request.Input)
+-	var immutable [transformHeaderSize]byte
+-	copy(immutable[:], frame[:transformHeaderSize])
+-	if err := s.device.ioctl(ioctlTransform, frame[:]); err != nil {
+-		return fail(fmt.Errorf("device-AES TRANSFORM failed: %w", err))
+-	}
+-	if !bytes.Equal(frame[:transformHeaderSize], immutable[:]) || !allZero(frame[transformDataOffset+len(request.Input):]) || (!request.IVPresent && !allZero(frame[24:40])) {
+-		return fail(errors.New("device-AES TRANSFORM changed immutable fields, tail, or absent IV"))
+-	}
+-	after, err := s.statusLocked()
+-	if err != nil {
+-		return fail(err)
+-	}
+-	if err := requireReady(after); err != nil {
+-		return fail(err)
+-	}
+-	// The frozen ioctl copies output only after completed synchronous success.
+-	// The counter and last_errno are metadata, not completion proof.
+-	return machine.DeviceAESResult{
+-		Completed: true,
+-		Output:    bytes.Clone(frame[transformDataOffset : transformDataOffset+len(request.Input)]),
+-		IV:        bytes.Clone(frame[24:40]),
+-	}, nil
++	return transaction(s, func() (machine.DeviceAESResult, error) {
++		fail := func(err error) (machine.DeviceAESResult, error) {
++			s.failed = true
++			return machine.DeviceAESResult{}, err
++		}
++		before, err := s.statusLocked()
++		if err != nil {
++			return fail(err)
++		}
++		if err := requireReady(before); err != nil {
++			return fail(err)
++		}
++		var frame [transformSize]byte
++		defer clear(frame[:])
++		binary.LittleEndian.PutUint32(frame[0:4], ABIVersion)
++		binary.LittleEndian.PutUint32(frame[4:8], request.Purpose)
++		binary.LittleEndian.PutUint32(frame[8:12], request.Operation)
++		if request.IVPresent {
++			binary.LittleEndian.PutUint32(frame[12:16], 1)
++		}
++		binary.LittleEndian.PutUint32(frame[16:20], uint32(len(request.Input)))
++		copy(frame[24:40], request.IV)
++		copy(frame[transformDataOffset:], request.Input)
++		var immutable [transformHeaderSize]byte
++		copy(immutable[:], frame[:transformHeaderSize])
++		if err := s.device.ioctl(ioctlTransform, frame[:]); err != nil {
++			return fail(fmt.Errorf("device-AES TRANSFORM failed: %w", err))
++		}
++		if !bytes.Equal(frame[:transformHeaderSize], immutable[:]) || !allZero(frame[transformDataOffset+len(request.Input):]) || (!request.IVPresent && !allZero(frame[24:40])) {
++			return fail(errors.New("device-AES TRANSFORM changed immutable fields, tail, or absent IV"))
++		}
++		after, err := s.statusLocked()
++		if err != nil {
++			return fail(err)
++		}
++		if err := requireReady(after); err != nil {
++			return fail(err)
++		}
++		// The frozen ioctl copies output only after completed synchronous success.
++		// The counter and last_errno are metadata, not completion proof.
++		return machine.DeviceAESResult{
++			Completed: true,
++			Output:    bytes.Clone(frame[transformDataOffset : transformDataOffset+len(request.Input)]),
++			IV:        bytes.Clone(frame[24:40]),
++		}, nil
++	})
+ }
+ 
+ func (s *session) close() error {
+@@ -255,9 +332,7 @@ func (c *Controller) Status() (Status, error) {
+ 	if c == nil || c.session == nil {
+ 		return Status{}, errors.New("device-AES controller is unavailable")
+ 	}
+-	c.session.mu.Lock()
+-	defer c.session.mu.Unlock()
+-	return c.session.statusLocked()
++	return lockedTransaction(c.session, true, c.session.statusLocked)
+ }
+ 
+ func (c *Controller) SelfTest() (Status, error) {
+@@ -265,23 +340,20 @@ func (c *Controller) SelfTest() (Status, error) {
+ 		return Status{}, errors.New("device-AES controller is unavailable")
+ 	}
+ 	s := c.session
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed || s.failed {
+-		return Status{}, errors.New("device-AES session cannot accept work")
+-	}
+-	if err := s.device.ioctl(ioctlSelfTest, nil); err != nil {
+-		s.failed = true
+-		return Status{}, fmt.Errorf("explicit device-AES SELFTEST failed: %w", err)
+-	}
+-	status, err := s.statusLocked()
+-	if err == nil && (status.State != SelfTestPassed || status.Flags&FlagBusy != 0) {
+-		err = errors.New("SELFTEST did not enter idle SELFTEST_PASSED")
+-	}
+-	if err != nil {
+-		s.failed = true
+-	}
+-	return status, err
++	return transaction(s, func() (Status, error) {
++		if err := s.device.ioctl(ioctlSelfTest, nil); err != nil {
++			s.failed = true
++			return Status{}, fmt.Errorf("explicit device-AES SELFTEST failed: %w", err)
++		}
++		status, err := s.statusLocked()
++		if err == nil && (status.State != SelfTestPassed || status.Flags&FlagBusy != 0) {
++			err = errors.New("SELFTEST did not enter idle SELFTEST_PASSED")
++		}
++		if err != nil {
++			s.failed = true
++		}
++		return status, err
++	})
+ }
+ 
+ // InitializeFromFile reads only the explicit root-owned, private, pinned seed
+@@ -291,33 +363,30 @@ func (c *Controller) InitializeFromFile(path string) (Status, error) {
+ 		return Status{}, errors.New("device-AES controller is unavailable")
+ 	}
+ 	s := c.session
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed || s.failed {
+-		return Status{}, errors.New("device-AES session cannot accept work")
+-	}
+-	seeds, err := c.readSeedFile(path)
+-	if err != nil {
+-		return Status{}, err
+-	}
+-	defer clear(seeds)
+-	if len(seeds) != SeedBundleSize {
+-		return Status{}, errors.New("invalid private seed-bundle size")
+-	}
+-	var frame [initSize]byte
+-	defer clear(frame[:])
+-	binary.LittleEndian.PutUint32(frame[:4], ABIVersion)
+-	copy(frame[8:], seeds)
+-	if err := s.device.ioctl(ioctlInit, frame[:]); err != nil {
+-		s.failed = true
+-		return Status{}, fmt.Errorf("explicit device-AES INIT failed: %w", err)
+-	}
+-	status, err := s.statusLocked()
+-	if err == nil {
+-		err = requireReady(status)
+-	}
+-	if err != nil {
+-		s.failed = true
+-	}
+-	return status, err
++	return transaction(s, func() (Status, error) {
++		seeds, err := c.readSeedFile(path)
++		if err != nil {
++			return Status{}, err
++		}
++		defer clear(seeds)
++		if len(seeds) != SeedBundleSize {
++			return Status{}, errors.New("invalid private seed-bundle size")
++		}
++		var frame [initSize]byte
++		defer clear(frame[:])
++		binary.LittleEndian.PutUint32(frame[:4], ABIVersion)
++		copy(frame[8:], seeds)
++		if err := s.device.ioctl(ioctlInit, frame[:]); err != nil {
++			s.failed = true
++			return Status{}, fmt.Errorf("explicit device-AES INIT failed: %w", err)
++		}
++		status, err := s.statusLocked()
++		if err == nil {
++			err = requireReady(status)
++		}
++		if err != nil {
++			s.failed = true
++		}
++		return status, err
++	})
+ }
+diff --git c/internal/sap/deviceaes/client_test.go i/internal/sap/deviceaes/client_test.go
+index 008ecb3871391374cfb4d128cb6cc1c35cd0afb6..bdd595e1b2f99946546832f7c5286058dd1b19d0 100644
+--- c/internal/sap/deviceaes/client_test.go
++++ i/internal/sap/deviceaes/client_test.go
+@@ -15,8 +15,25 @@ import (
+ )
+ 
+ type fakeDevice struct {
+-	call    func(uintptr, []byte) error
+-	closing func() error
++	call      func(uintptr, []byte) error
++	closing   func() error
++	locking   func() error
++	unlocking func() error
++	deadlines []time.Time
++}
++
++func (f *fakeDevice) lock(deadline time.Time) error {
++	f.deadlines = append(f.deadlines, deadline)
++	if f.locking != nil {
++		return f.locking()
++	}
++	return nil
++}
++func (f *fakeDevice) unlock() error {
++	if f.unlocking != nil {
++		return f.unlocking()
++	}
++	return nil
+ }
+ 
+ func (f *fakeDevice) ioctl(command uintptr, data []byte) error { return f.call(command, data) }
+@@ -246,7 +263,7 @@ func TestProviderRequiresReadyBeforeAccept(t *testing.T) {
+ 
+ func TestProviderCloseWaitsForSynchronousCall(t *testing.T) {
+ 	entered, release, finished, closed := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+-	var closeCalls atomic.Int32
++	var closeCalls, unlockCalls atomic.Int32
+ 	provider, err := newProvider(&fakeDevice{call: func(command uintptr, frame []byte) error {
+ 		if command == ioctlStatus {
+ 			putStatus(frame, Ready)
+@@ -255,7 +272,7 @@ func TestProviderCloseWaitsForSynchronousCall(t *testing.T) {
+ 		close(entered)
+ 		<-release
+ 		return nil
+-	}, closing: func() error { closeCalls.Add(1); close(closed); return syscall.EINTR }})
++	}, unlocking: func() error { unlockCalls.Add(1); return nil }, closing: func() error { closeCalls.Add(1); close(closed); return syscall.EINTR }})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -274,8 +291,14 @@ func TestProviderCloseWaitsForSynchronousCall(t *testing.T) {
+ 		t.Fatal("close raced outstanding ioctl")
+ 	case <-time.After(20 * time.Millisecond):
+ 	}
++	if unlockCalls.Load() != 1 {
++		t.Fatal("device lock released while synchronous ioctl was active")
++	}
+ 	close(release)
+ 	<-finished
++	if unlockCalls.Load() != 2 {
++		t.Fatal("completed transaction did not release device lock")
++	}
+ 	if err := <-closeDone; !errors.Is(err, syscall.EINTR) {
+ 		t.Fatal("close error lost")
+ 	}
+diff --git c/internal/sap/deviceaes/device_linux.go i/internal/sap/deviceaes/device_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e58e66542ae43401d6b31506676db3100b975e12
+--- /dev/null
++++ i/internal/sap/deviceaes/device_linux.go
+@@ -0,0 +1,230 @@
++//go:build linux
++
++package deviceaes
++
++// The transaction lock and the descriptor wrapper are plain Linux code. Only
++// opening the fixed provider node (device_linux_arm64.go) is restricted to
++// Linux ARM64, so on other Linux targets this is reachable only from tests and
++// openDevice still fails closed (device_unsupported.go).
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"runtime"
++	"sync"
++	"time"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++)
++
++// transactionLockWait bounds one wait for another client's complete
++// transaction when the caller has no request deadline (the diagnostic tool).
++// A busy client blocks in the kernel instead of polling.
++const transactionLockWait = 10 * time.Second
++
++// transactionBudget is what one transaction may still need after its lock is
++// granted: at most three synchronous ioctls of up to about one second each in
++// the provider. While more time than that remains, a lock wait stops this far
++// before the request deadline (see lockWaitFor).
++const transactionBudget = 3 * time.Second
++
++// minLockWait is the shortest blocking wait offered once less than
++// transactionBudget remains. Another client's transaction normally holds the
++// lock for milliseconds and one of its ioctls for at most the kernel's
++// one-second request timeout, so ordinary contention is waited out instead of
++// failing the request: the backend treats ErrTransactionBusy during a native
++// call as fatal, so a zero wait would turn two VMs touching the device at the
++// same instant into a dead helper.
++const minLockWait = time.Second
++
++// lockMargin is how close to the request deadline a lock wait may end. Inside
++// it the request is effectively over, and the lock is one non-blocking attempt.
++const lockMargin = 250 * time.Millisecond
++
++// lockWaitFor returns how long one lock may wait. Without a deadline it is
++// transactionLockWait. With one it is the time left minus transactionBudget
++// (at most 9 seconds with the default 12-second -timeout), but never less than
++// minLockWait, and never past lockMargin before the deadline. It is 0 (a single
++// non-blocking attempt) only when lockMargin or less remains. A lock granted
++// late in that window may leave the ioctls less than transactionBudget; if
++// they overrun, the backend watchdog stops the helper, which is the same
++// outcome a busy error would have had, after a much better chance to succeed.
++func lockWaitFor(deadline time.Time, now func() time.Time) time.Duration {
++	wait := transactionLockWait
++	if !deadline.IsZero() {
++		left := deadline.Sub(now())
++		wait = min(wait, max(left-transactionBudget, minLockWait), left-lockMargin)
++	}
++	return max(wait, 0)
++}
++
++const sysfsDevicePath = "/sys/class/misc/omvm-uid1-provider/dev"
++
++type linuxCalls struct {
++	geteuid   func() int
++	lstat     func(string, *unix.Stat_t) error
++	open      func(string, int, uint32) (int, error)
++	fstat     func(int, *unix.Stat_t) error
++	close     func(int) error
++	ioctl     func(int, uintptr, []byte) error
++	flock     func(int, int) error
++	after     func(time.Duration) <-chan time.Time
++	now       func() time.Time
++	readSysfs func() ([]byte, error)
++}
++
++func realLinuxCalls() linuxCalls {
++	return linuxCalls{
++		flock: unix.Flock, after: time.After, now: time.Now,
++		geteuid: os.Geteuid, lstat: unix.Lstat, open: unix.Open, fstat: unix.Fstat, close: unix.Close,
++		ioctl: func(fd int, command uintptr, frame []byte) error {
++			var pointer unsafe.Pointer
++			if len(frame) != 0 {
++				pointer = unsafe.Pointer(&frame[0])
++			}
++			result, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), command, uintptr(pointer))
++			runtime.KeepAlive(frame)
++			if errno != 0 {
++				return errno
++			}
++			if result != 0 {
++				return errors.New("device-AES ioctl returned an unexpected nonzero result")
++			}
++			return nil
++		},
++		readSysfs: func() ([]byte, error) {
++			f, err := os.Open(sysfsDevicePath)
++			if err != nil {
++				return nil, err
++			}
++			defer f.Close()
++			return io.ReadAll(io.LimitReader(f, 65))
++		},
++	}
++}
++
++type linuxDevice struct {
++	fd    int
++	calls linuxCalls
++	// mu guards the outstanding blocking flock. At most one exists per
++	// descriptor, so a late grant can never be confused with a later wait.
++	mu        sync.Mutex
++	waiter    *lockWaiter
++	lockFault error
++}
++
++type lockWaiter struct {
++	done      chan struct{}
++	err       error
++	abandoned bool // no lock call is waiting; release a late grant
++	closeFD   bool // the session closed while flock was blocked
++}
++
++// Wait only for advisory lock contention, never for/retry a work ioctl. The
++// blocking flock is woken by the kernel when the holder unlocks or exits, so a
++// waiter is not starved by polling; wakeup order is the kernel's, not FIFO.
++// An expired wait returns ErrTransactionBusy without poisoning the session; the
++// next lock resumes the same outstanding flock. With no time left to wait
++// (lockWaitFor returns 0) the lock is one non-blocking attempt instead. An
++// unsupported flock or any other locking error fails closed without a fallback.
++func (d *linuxDevice) lock(deadline time.Time) error {
++	wait := lockWaitFor(deadline, d.calls.now)
++	d.mu.Lock()
++	if err := d.lockFault; err != nil {
++		d.mu.Unlock()
++		return err
++	}
++	w := d.waiter
++	if wait == 0 {
++		defer d.mu.Unlock()
++		if w != nil {
++			// An earlier abandoned flock is still blocked in the kernel (a
++			// finished one clears d.waiter under d.mu), so the device is busy.
++			return ErrTransactionBusy
++		}
++		var err error
++		for {
++			if err = d.calls.flock(d.fd, unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EINTR) {
++				break
++			}
++		}
++		if errors.Is(err, unix.EWOULDBLOCK) {
++			return ErrTransactionBusy
++		}
++		return err
++	}
++	if w == nil {
++		w = &lockWaiter{done: make(chan struct{})}
++		d.waiter = w
++		go d.awaitLock(w)
++	}
++	w.abandoned = false
++	d.mu.Unlock()
++	select {
++	case <-w.done:
++		return w.err
++	case <-d.calls.after(wait):
++	}
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	select {
++	case <-w.done:
++		// Granted while the wait expired; this caller owns it.
++		return w.err
++	default:
++	}
++	w.abandoned = true
++	return ErrTransactionBusy
++}
++
++func (d *linuxDevice) awaitLock(w *lockWaiter) {
++	var err error
++	for {
++		if err = d.calls.flock(d.fd, unix.LOCK_EX); !errors.Is(err, unix.EINTR) {
++			break
++		}
++	}
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.waiter = nil
++	if w.abandoned && err == nil {
++		// Nobody owns a late grant: an idle session must not hold the device.
++		if unlockErr := d.calls.flock(d.fd, unix.LOCK_UN); unlockErr != nil && !w.closeFD {
++			d.lockFault = fmt.Errorf("release abandoned device-AES lock: %w", unlockErr)
++		}
++	}
++	if w.closeFD {
++		// Closing only after flock returned keeps the descriptor number from
++		// being reused while the kernel still waits on it.
++		_ = d.calls.close(d.fd)
++	}
++	w.err = err
++	close(w.done)
++}
++
++func (d *linuxDevice) unlock() error { return d.calls.flock(d.fd, unix.LOCK_UN) }
++
++func (d *linuxDevice) ioctl(command uintptr, frame []byte) error {
++	return d.calls.ioctl(d.fd, command, frame)
++}
++
++// errCloseDeferred reports that close found an abandoned flock still blocked
++// in the kernel. The descriptor is closed by that waiter once flock returns
++// (when the other holder unlocks or exits); until then the descriptor and the
++// waiter's OS thread stay in use, at worst until process exit. The result of
++// that later close is not reported.
++var errCloseDeferred = errors.New("device-AES descriptor close deferred until an abandoned lock wait returns")
++
++func (d *linuxDevice) close() error {
++	d.mu.Lock()
++	if w := d.waiter; w != nil {
++		w.abandoned, w.closeFD = true, true
++		d.mu.Unlock()
++		return errCloseDeferred
++	}
++	d.mu.Unlock()
++	return d.calls.close(d.fd)
++}
+diff --git c/internal/sap/deviceaes/device_linux_arm64.go i/internal/sap/deviceaes/device_linux_arm64.go
+index 06f58ded11e4bb87f3b45d879002170a797a2828..a32a573fcc5e009e77b95c4038748d618d01669e 100644
+--- c/internal/sap/deviceaes/device_linux_arm64.go
++++ i/internal/sap/deviceaes/device_linux_arm64.go
+@@ -9,65 +9,16 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"os"
+-	"runtime"
+ 	"strconv"
+ 	"strings"
+-	"unsafe"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+ 
+-const sysfsDevicePath = "/sys/class/misc/omvm-uid1-provider/dev"
+-const pinnedSeedSHA256 = "1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d"
+-
+-type linuxCalls struct {
+-	geteuid   func() int
+-	lstat     func(string, *unix.Stat_t) error
+-	open      func(string, int, uint32) (int, error)
+-	fstat     func(int, *unix.Stat_t) error
+-	close     func(int) error
+-	ioctl     func(int, uintptr, []byte) error
+-	readSysfs func() ([]byte, error)
+-}
+-
+-func realLinuxCalls() linuxCalls {
+-	return linuxCalls{
+-		geteuid: os.Geteuid, lstat: unix.Lstat, open: unix.Open, fstat: unix.Fstat, close: unix.Close,
+-		ioctl: func(fd int, command uintptr, frame []byte) error {
+-			var pointer unsafe.Pointer
+-			if len(frame) != 0 {
+-				pointer = unsafe.Pointer(&frame[0])
+-			}
+-			result, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), command, uintptr(pointer))
+-			runtime.KeepAlive(frame)
+-			if errno != 0 {
+-				return errno
+-			}
+-			if result != 0 {
+-				return errors.New("device-AES ioctl returned an unexpected nonzero result")
+-			}
+-			return nil
+-		},
+-		readSysfs: func() ([]byte, error) {
+-			f, err := os.Open(sysfsDevicePath)
+-			if err != nil {
+-				return nil, err
+-			}
+-			defer f.Close()
+-			return io.ReadAll(io.LimitReader(f, 65))
+-		},
+-	}
+-}
+-
+-type linuxDevice struct {
+-	fd    int
+-	calls linuxCalls
+-}
++// ArbitrationCapability identifies the compiled provider's coordination protocol.
++func ArbitrationCapability() string { return "transaction-flock-v1" }
+ 
+-func (d *linuxDevice) ioctl(command uintptr, frame []byte) error {
+-	return d.calls.ioctl(d.fd, command, frame)
+-}
+-func (d *linuxDevice) close() error { return d.calls.close(d.fd) }
++const pinnedSeedSHA256 = "1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d"
+ 
+ func validDeviceStat(st *unix.Stat_t) bool {
+ 	return st.Uid == 0 && st.Mode&unix.S_IFMT == unix.S_IFCHR && st.Mode&07777 == 0600 && unix.Major(uint64(st.Rdev)) == 10
+diff --git c/internal/sap/deviceaes/device_unsupported.go i/internal/sap/deviceaes/device_unsupported.go
+index 0a84e18b0d481fc24900678f002b048ba4561faf..8db36348364bec86559727f642ac3bea77780fd9 100644
+--- c/internal/sap/deviceaes/device_unsupported.go
++++ i/internal/sap/deviceaes/device_unsupported.go
+@@ -4,6 +4,8 @@ package deviceaes
+ 
+ import "errors"
+ 
++func ArbitrationCapability() string { return "unavailable" }
++
+ func openDevice(string) (device, error) {
+ 	return nil, errors.New("explicit device-AES provider requires Linux ARM64")
+ }
+diff --git c/internal/sap/deviceaes/dsb.go i/internal/sap/deviceaes/dsb.go
+index feb52d252b7cd08b1299f612747fdb1b0fb6a049..827a7677f788a945662a122235e25170b52850d9 100644
+--- c/internal/sap/deviceaes/dsb.go
++++ i/internal/sap/deviceaes/dsb.go
+@@ -31,21 +31,18 @@ func (c *Controller) Capability() (Capability, error) {
+ 		return Capability{}, errors.New("device-AES controller is unavailable")
+ 	}
+ 	s := c.session
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed || s.failed {
+-		return Capability{}, errors.New("device-AES session cannot accept work")
+-	}
+-	fail := func(err error) (Capability, error) { s.failed = true; return Capability{}, err }
+-	var frame [capabilitySize]byte
+-	if err := s.device.ioctl(ioctlCapability, frame[:]); err != nil {
+-		return fail(fmt.Errorf("explicit device-AES CAPABILITY failed: %w", err))
+-	}
+-	abi, available := binary.LittleEndian.Uint32(frame[:4]), binary.LittleEndian.Uint32(frame[4:8])
+-	if abi != ABIVersion || available > 1 || !allZero(frame[12:]) {
+-		return fail(errors.New("device-AES CAPABILITY violated the frozen ABI"))
+-	}
+-	return Capability{ABIVersion: abi, DSBAvailable: available == 1, Readiness: binary.LittleEndian.Uint32(frame[8:12])}, nil
++	return transaction(s, func() (Capability, error) {
++		fail := func(err error) (Capability, error) { s.failed = true; return Capability{}, err }
++		var frame [capabilitySize]byte
++		if err := s.device.ioctl(ioctlCapability, frame[:]); err != nil {
++			return fail(fmt.Errorf("explicit device-AES CAPABILITY failed: %w", err))
++		}
++		abi, available := binary.LittleEndian.Uint32(frame[:4]), binary.LittleEndian.Uint32(frame[4:8])
++		if abi != ABIVersion || available > 1 || !allZero(frame[12:]) {
++			return fail(errors.New("device-AES CAPABILITY violated the frozen ABI"))
++		}
++		return Capability{ABIVersion: abi, DSBAvailable: available == 1, Readiness: binary.LittleEndian.Uint32(frame[8:12])}, nil
++	})
+ }
+ 
+ // TransformDeviceAESDSB is an explicit, distinct operation. It does not run
+@@ -62,46 +59,43 @@ func (p *Provider) TransformDeviceAESDSB(request machine.DeviceAESDSBRequest) (m
+ 		return machine.DeviceAESResult{}, errors.New("device-AES provider is unavailable")
+ 	}
+ 	s := p.session
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	if s.closed || s.failed {
+-		return machine.DeviceAESResult{}, errors.New("device-AES session cannot accept work")
+-	}
+-	fail := func(err error) (machine.DeviceAESResult, error) {
+-		s.failed = true
+-		return machine.DeviceAESResult{}, err
+-	}
+-	before, err := s.statusLocked()
+-	if err != nil {
+-		return fail(err)
+-	}
+-	if err := requireReady(before); err != nil {
+-		return fail(err)
+-	}
+-	var frame [dsbDecryptSize]byte
+-	defer clear(frame[:])
+-	binary.LittleEndian.PutUint32(frame[:4], ABIVersion)
+-	copy(frame[8:40], request.DSBContext[:])
+-	copy(frame[40:56], request.KeyField[:])
+-	copy(frame[56:72], request.IV[:])
+-	copy(frame[72:88], request.Input[:])
+-	var immutable [dsbOutputOffset]byte
+-	defer clear(immutable[:])
+-	copy(immutable[:], frame[:dsbOutputOffset])
+-	if err := s.device.ioctl(ioctlDSBDecrypt, frame[:]); err != nil {
+-		// Even EFAULT may follow a completed result's partial copy_to_user.
+-		// Discard the whole private frame and never retry any errno.
+-		return fail(fmt.Errorf("device-AES DSB_DECRYPT failed: %w", err))
+-	}
+-	if !bytes.Equal(frame[:dsbOutputOffset], immutable[:]) {
+-		return fail(errors.New("device-AES DSB_DECRYPT changed immutable fields"))
+-	}
+-	after, err := s.statusLocked()
+-	if err != nil {
+-		return fail(err)
+-	}
+-	if err := requireReady(after); err != nil {
+-		return fail(err)
+-	}
+-	return machine.DeviceAESResult{Completed: true, Output: bytes.Clone(frame[72:88]), IV: bytes.Clone(frame[56:72])}, nil
++	return transaction(s, func() (machine.DeviceAESResult, error) {
++		fail := func(err error) (machine.DeviceAESResult, error) {
++			s.failed = true
++			return machine.DeviceAESResult{}, err
++		}
++		before, err := s.statusLocked()
++		if err != nil {
++			return fail(err)
++		}
++		if err := requireReady(before); err != nil {
++			return fail(err)
++		}
++		var frame [dsbDecryptSize]byte
++		defer clear(frame[:])
++		binary.LittleEndian.PutUint32(frame[:4], ABIVersion)
++		copy(frame[8:40], request.DSBContext[:])
++		copy(frame[40:56], request.KeyField[:])
++		copy(frame[56:72], request.IV[:])
++		copy(frame[72:88], request.Input[:])
++		var immutable [dsbOutputOffset]byte
++		defer clear(immutable[:])
++		copy(immutable[:], frame[:dsbOutputOffset])
++		if err := s.device.ioctl(ioctlDSBDecrypt, frame[:]); err != nil {
++			// Even EFAULT may follow a completed result's partial copy_to_user.
++			// Discard the whole private frame and never retry any errno.
++			return fail(fmt.Errorf("device-AES DSB_DECRYPT failed: %w", err))
++		}
++		if !bytes.Equal(frame[:dsbOutputOffset], immutable[:]) {
++			return fail(errors.New("device-AES DSB_DECRYPT changed immutable fields"))
++		}
++		after, err := s.statusLocked()
++		if err != nil {
++			return fail(err)
++		}
++		if err := requireReady(after); err != nil {
++			return fail(err)
++		}
++		return machine.DeviceAESResult{Completed: true, Output: bytes.Clone(frame[72:88]), IV: bytes.Clone(frame[56:72])}, nil
++	})
+ }
+diff --git c/internal/sap/deviceaes/transaction_linux_test.go i/internal/sap/deviceaes/transaction_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd38ebb3c4bdaf5e44e96364ed8626390c4a3517
+--- /dev/null
++++ i/internal/sap/deviceaes/transaction_linux_test.go
+@@ -0,0 +1,753 @@
++//go:build linux
++
++package deviceaes
++
++import (
++	"bufio"
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++func expiredAfter(time.Duration) <-chan time.Time {
++	c := make(chan time.Time, 1)
++	c <- time.Time{}
++	return c
++}
++
++func TestFlockWaitIsBoundedBeforeAnyIoctl(t *testing.T) {
++	// Contention: the blocking flock never returns before the wait expires.
++	release := make(chan struct{})
++	closed := make(chan int, 1)
++	var operations []int
++	calls := realLinuxCalls()
++	calls.after = expiredAfter
++	calls.flock = func(fd, operation int) error {
++		if fd != 42 {
++			t.Error("unexpected flock descriptor")
++		}
++		operations = append(operations, operation)
++		if operation == unix.LOCK_EX {
++			<-release
++		}
++		return nil
++	}
++	calls.ioctl = func(int, uintptr, []byte) error { t.Error("lock wait issued an ioctl"); return nil }
++	calls.close = func(fd int) error { closed <- fd; return nil }
++	p, err := newProvider(&linuxDevice{fd: 42, calls: calls})
++	if p != nil || !errors.Is(err, ErrTransactionBusy) || errors.Is(err, unix.ETIMEDOUT) {
++		t.Fatal("contended open was accepted or misreported")
++	}
++	select {
++	case <-closed:
++		t.Fatal("descriptor closed while flock still used it")
++	case <-time.After(20 * time.Millisecond):
++	}
++	close(release)
++	select {
++	case fd := <-closed:
++		if fd != 42 || !reflect.DeepEqual(operations, []int{unix.LOCK_EX, unix.LOCK_UN}) {
++			t.Fatalf("late grant not released before close: %v", operations)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("abandoned descriptor never closed")
++	}
++
++	// Unsupported locking fails closed at once; EINTR alone is retried.
++	for _, lockErr := range []error{unix.EOPNOTSUPP, unix.ENOLCK} {
++		attempts, closes := 0, 0
++		calls := realLinuxCalls()
++		calls.after = func(time.Duration) <-chan time.Time { return nil }
++		calls.flock = func(int, int) error { attempts++; return lockErr }
++		calls.ioctl = func(int, uintptr, []byte) error { t.Fatal("lock failure issued an ioctl"); return nil }
++		calls.close = func(int) error { closes++; return nil }
++		p, err := newProvider(&linuxDevice{fd: 42, calls: calls})
++		if p != nil || !errors.Is(err, lockErr) || errors.Is(err, ErrTransactionBusy) || attempts != 1 || closes != 1 {
++			t.Fatal("non-contention flock error retried, accepted or lost")
++		}
++	}
++	interrupts := 0
++	calls = realLinuxCalls()
++	calls.after = func(time.Duration) <-chan time.Time { return nil }
++	calls.flock = func(_, operation int) error {
++		if operation == unix.LOCK_EX && interrupts < 3 {
++			interrupts++
++			return unix.EINTR
++		}
++		return nil
++	}
++	calls.ioctl = func(_ int, command uintptr, frame []byte) error { putStatus(frame, Ready); return nil }
++	calls.close = func(int) error { return nil }
++	p, err = newProvider(&linuxDevice{fd: 42, calls: calls})
++	if err != nil || interrupts != 3 {
++		t.Fatal("interrupted flock was not resumed")
++	}
++	_ = p.Close()
++}
++
++// syntheticPair opens two file descriptions of one synthetic inode, which
++// contend for flock like two independent clients of one device node.
++func syntheticPair(t *testing.T) (holder, client *os.File) {
++	t.Helper()
++	inode := filepath.Join(t.TempDir(), "device-inode")
++	if err := os.WriteFile(inode, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	var err error
++	if holder, err = os.OpenFile(inode, os.O_RDWR, 0); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = holder.Close() })
++	if client, err = os.OpenFile(inode, os.O_RDWR, 0); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = client.Close() })
++	return holder, client
++}
++
++// syntheticCalls uses real flock on the client descriptor and synthetic
++// ioctls: STATUS reports READY and every other command counts as work.
++func syntheticCalls(work *atomic.Int32) linuxCalls {
++	calls := realLinuxCalls()
++	calls.close = func(int) error { return nil } // the test owns the descriptor.
++	calls.ioctl = func(_ int, command uintptr, frame []byte) error {
++		if command == ioctlStatus {
++			putStatus(frame, Ready)
++		} else {
++			work.Add(1)
++		}
++		return nil
++	}
++	return calls
++}
++
++// currentWaiter returns the device's outstanding blocking flock, if any.
++func currentWaiter(d *linuxDevice) *lockWaiter {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	return d.waiter
++}
++
++// Two open file descriptions of one synthetic inode contend like two clients.
++func TestContendedTimeoutLeavesSessionUsable(t *testing.T) {
++	holder, client := syntheticPair(t)
++	var expire atomic.Bool
++	var work atomic.Int32
++	blocking := make(chan struct{}, 1)
++	calls := syntheticCalls(&work)
++	calls.after = func(d time.Duration) <-chan time.Time {
++		if expire.Load() {
++			return expiredAfter(d)
++		}
++		return nil
++	}
++	calls.flock = func(fd, operation int) error {
++		if operation == unix.LOCK_EX {
++			select {
++			case blocking <- struct{}{}:
++			default:
++			}
++		}
++		return unix.Flock(fd, operation)
++	}
++	d := &linuxDevice{fd: int(client.Fd()), calls: calls}
++	p, err := newProvider(d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.Close()
++	<-blocking // drain the uncontended open's flock
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
++		t.Fatal(err)
++	}
++	expire.Store(true)
++	result, err := p.TransformDeviceAES(testRequest(true))
++	requireNoResult(t, result, err)
++	if !errors.Is(err, ErrTransactionBusy) || work.Load() != 0 {
++		t.Fatal("contended transform ran or was not reported busy")
++	}
++	// The abandoned waiter must have reached flock before the holder releases,
++	// or a later grant would prove nothing about releasing it.
++	select {
++	case <-blocking:
++	case <-time.After(5 * time.Second):
++		t.Fatal("abandoned waiter never called flock")
++	}
++	w := currentWaiter(d)
++	if w == nil {
++		t.Fatal("contended wait left no outstanding flock")
++	}
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
++		t.Fatal(err)
++	}
++	// The waiter receives the grant and, being abandoned, releases it before
++	// it reports done.
++	select {
++	case <-w.done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("abandoned waiter never received the grant")
++	}
++	if w.err != nil || currentWaiter(d) != nil {
++		t.Fatalf("abandoned waiter finished badly: %v", w.err)
++	}
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
++		t.Fatal("abandoned wait kept the device locked")
++	}
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
++		t.Fatal(err)
++	}
++	expire.Store(false)
++	if _, err := p.TransformDeviceAES(testRequest(true)); err != nil || work.Load() != 1 {
++		t.Fatalf("session unusable after a contended timeout: %v", err)
++	}
++	// The released device is immediately available to the other client.
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
++		t.Fatal("completed transaction left the device locked")
++	}
++}
++
++// Synthetic files supply a common inode for real flock tests. The ioctl is
++// always replaced; production openDevice still accepts only the validated
++// fixed misc character device. These tests never open a hardware device.
++func TestFlockProcessHelper(t *testing.T) {
++	mode := os.Getenv("OMVM_FLOCK_TEST_MODE")
++	if mode == "" {
++		return
++	}
++	f, err := os.OpenFile(os.Getenv("OMVM_FLOCK_TEST_INODE"), os.O_RDWR, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	if mode == "hold" {
++		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
++			t.Fatal(err)
++		}
++		fmt.Println("held")
++		var b [1]byte
++		_, _ = os.Stdin.Read(b[:])
++		return
++	}
++	log, err := os.OpenFile(os.Getenv("OMVM_FLOCK_TEST_LOG"), os.O_WRONLY|os.O_APPEND, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer log.Close()
++	id := os.Getenv("OMVM_FLOCK_TEST_ID")
++	// record also runs on the lock-waiter goroutine, where t.Fatal must not
++	// be used: report and let the test fail at its end.
++	record := func(event string) {
++		if _, err := fmt.Fprintln(log, id+" "+event); err != nil {
++			t.Error(err)
++			return
++		}
++	}
++	calls := realLinuxCalls()
++	calls.close = func(int) error { return nil } // f owns the synthetic descriptor.
++	// The parent holds the lock until both children are ready; however slow
++	// startup is (for example under -race), the children must wait for it.
++	calls.after = func(time.Duration) <-chan time.Time { return nil }
++	calls.flock = func(fd, operation int) error {
++		if operation == unix.LOCK_UN {
++			record("unlock")
++		}
++		err := unix.Flock(fd, operation)
++		if err == nil && operation != unix.LOCK_UN {
++			record("lock")
++		}
++		return err
++	}
++	calls.ioctl = func(_ int, command uintptr, frame []byte) error {
++		if command == ioctlStatus {
++			record("status")
++			putStatus(frame, Ready)
++		} else if command == ioctlTransform || command == ioctlDSBDecrypt {
++			record("work")
++			// Give the competing process an opportunity to seek ownership.
++			time.Sleep(time.Millisecond)
++		} else {
++			t.Fatal("unexpected synthetic ioctl")
++		}
++		return nil
++	}
++	fmt.Println("ready")
++	p, err := newProvider(&linuxDevice{fd: int(f.Fd()), calls: calls})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.Close()
++	for i := 0; i < 5; i++ {
++		if _, err := p.TransformDeviceAES(testRequest(true)); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := p.TransformDeviceAESDSB(dsbFixture()); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestIndependentProcessesSerializeWholeTransactions(t *testing.T) {
++	dir := t.TempDir()
++	inode, logPath := filepath.Join(dir, "device-inode"), filepath.Join(dir, "events")
++	if err := os.WriteFile(inode, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(logPath, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	owner, err := os.OpenFile(inode, os.O_RDWR, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	if err := unix.Flock(int(owner.Fd()), unix.LOCK_EX); err != nil {
++		t.Fatal(err)
++	}
++	var children []*exec.Cmd
++	for _, id := range []string{"one", "two"} {
++		cmd := exec.Command(os.Args[0], "-test.run=^TestFlockProcessHelper$")
++		cmd.Env = append(os.Environ(), "OMVM_FLOCK_TEST_MODE=work", "OMVM_FLOCK_TEST_INODE="+inode,
++			"OMVM_FLOCK_TEST_LOG="+logPath, "OMVM_FLOCK_TEST_ID="+id)
++		stdout, err := cmd.StdoutPipe()
++		if err != nil {
++			t.Fatal(err)
++		}
++		cmd.Stderr = os.Stderr
++		if err := cmd.Start(); err != nil {
++			t.Fatal(err)
++		}
++		children = append(children, cmd)
++		t.Cleanup(func() { _ = cmd.Process.Kill() })
++		scanner := bufio.NewScanner(stdout)
++		if !scanner.Scan() || scanner.Text() != "ready" {
++			t.Fatal("child failed before arbitration")
++		}
++	}
++	if data, err := os.ReadFile(logPath); err != nil || len(data) != 0 {
++		t.Fatal("child operated before cross-process lock release")
++	}
++	if err := unix.Flock(int(owner.Fd()), unix.LOCK_UN); err != nil {
++		t.Fatal(err)
++	}
++	for _, cmd := range children {
++		if err := cmd.Wait(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	data, err := os.ReadFile(logPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	active := ""
++	var sequence []string
++	counts := map[string]int{}
++	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
++		fields := strings.Fields(line)
++		if len(fields) != 2 {
++			t.Fatal("malformed synthetic event")
++		}
++		id, event := fields[0], fields[1]
++		if event == "lock" {
++			if active != "" {
++				t.Fatal("independent process transactions overlapped")
++			}
++			active, sequence = id, nil
++		} else {
++			if active != id {
++				t.Fatal("ioctl escaped the owning process transaction")
++			}
++			if event == "unlock" {
++				joined := strings.Join(sequence, ",")
++				if joined != "status" && joined != "status,work,status" {
++					t.Fatalf("partial transaction: %s", joined)
++				}
++				counts[id]++
++				active = ""
++			} else {
++				sequence = append(sequence, event)
++			}
++		}
++	}
++	if active != "" || counts["one"] != 11 || counts["two"] != 11 {
++		t.Fatal("missing completed transactions")
++	}
++}
++
++func TestProcessDeathReleasesLockButDoesNotEstablishReady(t *testing.T) {
++	inode := filepath.Join(t.TempDir(), "device-inode")
++	if err := os.WriteFile(inode, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	cmd := exec.Command(os.Args[0], "-test.run=^TestFlockProcessHelper$")
++	cmd.Env = append(os.Environ(), "OMVM_FLOCK_TEST_MODE=hold", "OMVM_FLOCK_TEST_INODE="+inode)
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stdin.Close()
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = cmd.Process.Kill() })
++	scanner := bufio.NewScanner(stdout)
++	if !scanner.Scan() || scanner.Text() != "held" {
++		t.Fatal("child did not acquire lock")
++	}
++	if err := cmd.Process.Kill(); err != nil {
++		t.Fatal(err)
++	}
++	_ = cmd.Wait()
++	f, err := os.OpenFile(inode, os.O_RDWR, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	calls, statuses := realLinuxCalls(), 0
++	calls.close = func(int) error { return nil }
++	calls.ioctl = func(_ int, command uintptr, frame []byte) error {
++		if command != ioctlStatus {
++			t.Fatal("dead owner's lock authorized hardware work")
++		}
++		statuses++
++		putStatus(frame, Poisoned)
++		return nil
++	}
++	p, err := newProvider(&linuxDevice{fd: int(f.Fd()), calls: calls})
++	if p != nil || err == nil || statuses != 1 {
++		t.Fatal("lock release was mistaken for hardware recovery")
++	}
++}
++
++func TestLockWaitFollowsRequestDeadline(t *testing.T) {
++	now := time.Unix(1000, 0)
++	clock := func() time.Time { return now }
++	for _, c := range []struct {
++		left time.Duration
++		want time.Duration
++	}{
++		{20 * time.Second, transactionLockWait},
++		{12 * time.Second, 9 * time.Second},
++		{4500 * time.Millisecond, 1500 * time.Millisecond},
++		// Less than transactionBudget left: still a short blocking wait.
++		{4 * time.Second, time.Second},
++		{3 * time.Second, time.Second},
++		{time.Second, 750 * time.Millisecond},
++		{500 * time.Millisecond, 250 * time.Millisecond},
++		// Inside lockMargin: one non-blocking attempt.
++		{lockMargin, 0},
++		{100 * time.Millisecond, 0},
++		{-time.Second, 0},
++	} {
++		if got := lockWaitFor(now.Add(c.left), clock); got != c.want {
++			t.Errorf("%v before the deadline: wait %v, want %v", c.left, got, c.want)
++		}
++	}
++	if got := lockWaitFor(time.Time{}, clock); got != transactionLockWait {
++		t.Errorf("no deadline: wait %v, want %v", got, transactionLockWait)
++	}
++}
++
++// A -timeout of 1 second (the shortest the backend accepts) still waits out
++// ordinary contention instead of failing the request (and with it the VM's
++// helper). The clock is fake, so nothing depends on scheduling: every wait is
++// checked by the duration the lock asked for.
++func TestShortRequestDeadlineWaitsOutContention(t *testing.T) {
++	holder, client := syntheticPair(t)
++	base := time.Unix(1000, 0)
++	var work, blocking atomic.Int32
++	var waits []time.Duration
++	var expire atomic.Bool
++	contended := make(chan struct{}, 1)
++	calls := syntheticCalls(&work)
++	calls.now = func() time.Time { return base }
++	calls.after = func(d time.Duration) <-chan time.Time {
++		waits = append(waits, d)
++		if expire.Load() {
++			return expiredAfter(d)
++		}
++		select {
++		case contended <- struct{}{}:
++		default:
++		}
++		return nil
++	}
++	calls.flock = func(fd, operation int) error {
++		if operation == unix.LOCK_EX {
++			blocking.Add(1)
++		}
++		return unix.Flock(fd, operation)
++	}
++	d := &linuxDevice{fd: int(client.Fd()), calls: calls}
++	p, err := newProvider(d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer p.Close()
++	select {
++	case <-contended: // the uncontended open's wait
++	default:
++	}
++	transform := func(left time.Duration) error {
++		t.Helper()
++		p.SetRequestDeadline(base.Add(left))
++		result, err := p.TransformDeviceAES(testRequest(true))
++		if err != nil {
++			requireNoResult(t, result, err)
++		}
++		return err
++	}
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
++		t.Fatal(err)
++	}
++	// Contended with 1 s left: a 750 ms blocking wait, granted once the
++	// other client's transaction ends.
++	waits = nil
++	holderFD := int(holder.Fd())
++	released := make(chan error, 1)
++	go func() {
++		<-contended
++		released <- unix.Flock(holderFD, unix.LOCK_UN)
++	}()
++	if err := transform(time.Second); err != nil || work.Load() != 1 {
++		t.Fatalf("contended short-deadline transform failed: %v", err)
++	}
++	if err := <-released; err != nil {
++		t.Fatal(err)
++	}
++	if !reflect.DeepEqual(waits, []time.Duration{750 * time.Millisecond}) {
++		t.Fatalf("short-deadline lock waits %v, want [750ms]", waits)
++	}
++
++	// Contention that outlasts the wait is reported busy; nothing ran and the
++	// blocking flock stays outstanding.
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
++		t.Fatal(err)
++	}
++	expire.Store(true)
++	prior := blocking.Load()
++	if err := transform(time.Second); !errors.Is(err, ErrTransactionBusy) || work.Load() != 1 {
++		t.Fatalf("contended transform not busy: %v", err)
++	}
++	w := currentWaiter(d)
++	if w == nil {
++		t.Fatal("expired wait left no outstanding flock")
++	}
++	// Let the abandoned waiter reach its one blocking flock before counting.
++	for give := time.Now().Add(5 * time.Second); blocking.Load() == prior; time.Sleep(time.Millisecond) {
++		if time.Now().After(give) {
++			t.Fatal("abandoned waiter never called flock")
++		}
++	}
++
++	// Inside lockMargin with that flock still outstanding: busy at once,
++	// without asking for a wait or starting a second blocking flock.
++	waits, before := nil, blocking.Load()
++	if err := transform(lockMargin); !errors.Is(err, ErrTransactionBusy) || work.Load() != 1 {
++		t.Fatalf("zero wait with an outstanding flock not busy: %v", err)
++	}
++	if len(waits) != 0 || blocking.Load() != before || currentWaiter(d) != w {
++		t.Fatalf("zero wait started another wait: waits %v", waits)
++	}
++
++	// Once the holder releases, the abandoned grant is released, and a
++	// zero-wait lock is one successful non-blocking attempt.
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-w.done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("abandoned waiter never received the grant")
++	}
++	if err := transform(lockMargin); err != nil || work.Load() != 2 {
++		t.Fatalf("uncontended zero-wait transform failed: %v", err)
++	}
++	if len(waits) != 0 || blocking.Load() != before {
++		t.Fatal("zero wait used a blocking flock")
++	}
++
++	// Contended inside lockMargin with no outstanding flock: EWOULDBLOCK is
++	// reported busy and no blocking flock is left behind.
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
++		t.Fatal(err)
++	}
++	if err := transform(lockMargin); !errors.Is(err, ErrTransactionBusy) || work.Load() != 2 {
++		t.Fatalf("contended zero-wait transform not busy: %v", err)
++	}
++	if len(waits) != 0 || blocking.Load() != before || currentWaiter(d) != nil {
++		t.Fatal("no-wait lock left a blocking flock behind")
++	}
++	if err := unix.Flock(int(holder.Fd()), unix.LOCK_UN); err != nil {
++		t.Fatal(err)
++	}
++	expire.Store(false)
++	p.SetRequestDeadline(time.Time{})
++	if _, err := p.TransformDeviceAES(testRequest(true)); err != nil || work.Load() != 3 {
++		t.Fatalf("session unusable after short-deadline contention: %v", err)
++	}
++}
++
++// After an expired wait, the next lock resumes the same outstanding flock
++// instead of starting a second one, and owns it once the holder releases.
++func TestNextLockResumesOutstandingFlock(t *testing.T) {
++	release := make(chan struct{})
++	var exclusive atomic.Int32
++	var expire atomic.Bool
++	expire.Store(true)
++	calls := realLinuxCalls()
++	calls.flock = func(_, operation int) error {
++		if operation == unix.LOCK_EX {
++			exclusive.Add(1)
++			<-release
++		}
++		return nil
++	}
++	calls.after = func(d time.Duration) <-chan time.Time {
++		if expire.Load() {
++			return expiredAfter(d)
++		}
++		return nil
++	}
++	calls.close = func(int) error { return nil }
++	d := &linuxDevice{fd: 42, calls: calls}
++	if err := d.lock(time.Time{}); !errors.Is(err, ErrTransactionBusy) {
++		t.Fatalf("contended lock: %v", err)
++	}
++	if err := d.close(); !errors.Is(err, errCloseDeferred) {
++		t.Fatalf("close with an outstanding flock: %v", err)
++	}
++	d.mu.Lock()
++	first := d.waiter
++	first.closeFD = false // keep the descriptor for the rest of this test
++	d.mu.Unlock()
++	expire.Store(false)
++	go func() {
++		time.Sleep(10 * time.Millisecond)
++		close(release)
++	}()
++	if err := d.lock(time.Time{}); err != nil {
++		t.Fatalf("resumed lock: %v", err)
++	}
++	if exclusive.Load() != 1 {
++		t.Fatalf("%d blocking flocks, want the one resumed", exclusive.Load())
++	}
++	select {
++	case <-first.done:
++	default:
++		t.Fatal("lock returned before the resumed flock finished")
++	}
++	if first.abandoned {
++		t.Fatal("resumed grant was treated as abandoned")
++	}
++}
++
++// A grant that is ready when the wait also expires belongs to the caller: it
++// is neither reported busy nor released by the waiter. Both select branches
++// (ordinary grant and the post-expiry re-check) must give that result; over
++// the iterations the random select takes the re-check branch.
++func TestGrantAtExpiryIsOwned(t *testing.T) {
++	for i := 0; i < 64; i++ {
++		release := make(chan struct{})
++		var unlocks atomic.Int32
++		calls := realLinuxCalls()
++		calls.close = func(int) error { return nil }
++		calls.flock = func(_, operation int) error {
++			switch operation {
++			case unix.LOCK_EX:
++				<-release
++			case unix.LOCK_UN:
++				unlocks.Add(1)
++			}
++			return nil
++		}
++		d := &linuxDevice{fd: 42, calls: calls}
++		calls.after = func(time.Duration) <-chan time.Time {
++			d.mu.Lock()
++			w := d.waiter
++			d.mu.Unlock()
++			close(release)
++			<-w.done
++			return expiredAfter(0)
++		}
++		d.calls = calls
++		if err := d.lock(time.Time{}); err != nil {
++			t.Fatalf("iteration %d: grant at expiry reported %v", i, err)
++		}
++		if unlocks.Load() != 0 {
++			t.Fatalf("iteration %d: owned grant was released by the waiter", i)
++		}
++	}
++}
++
++// If releasing an abandoned late grant fails, the device fails closed: the next
++// transaction reports that fault (not busy) and the session accepts no work.
++func TestAbandonedUnlockFailureFailsClosed(t *testing.T) {
++	var contended atomic.Bool
++	release := make(chan struct{})
++	calls := realLinuxCalls()
++	calls.close = func(int) error { return nil }
++	calls.after = func(d time.Duration) <-chan time.Time {
++		if contended.Load() {
++			return expiredAfter(d)
++		}
++		return nil
++	}
++	calls.flock = func(_, operation int) error {
++		switch {
++		case operation == unix.LOCK_EX && contended.Load():
++			<-release
++		case operation == unix.LOCK_UN && contended.Load():
++			return unix.EIO
++		}
++		return nil
++	}
++	var work atomic.Int32
++	calls.ioctl = func(_ int, command uintptr, frame []byte) error {
++		if command == ioctlStatus {
++			putStatus(frame, Ready)
++		} else {
++			work.Add(1)
++		}
++		return nil
++	}
++	d := &linuxDevice{fd: 42, calls: calls}
++	p, err := newProvider(d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	contended.Store(true)
++	result, err := p.TransformDeviceAES(testRequest(true))
++	requireNoResult(t, result, err)
++	if !errors.Is(err, ErrTransactionBusy) {
++		t.Fatalf("contended transform: %v", err)
++	}
++	d.mu.Lock()
++	w := d.waiter
++	d.mu.Unlock()
++	close(release)
++	<-w.done
++	result, err = p.TransformDeviceAES(testRequest(true))
++	requireNoResult(t, result, err)
++	if !errors.Is(err, unix.EIO) || errors.Is(err, ErrTransactionBusy) || work.Load() != 0 {
++		t.Fatalf("failed abandoned unlock not reported: %v", err)
++	}
++	contended.Store(false)
++	result, err = p.TransformDeviceAES(testRequest(true))
++	requireNoResult(t, result, err)
++	if work.Load() != 0 {
++		t.Fatal("session accepted work after a lock fault")
++	}
++}
+diff --git c/internal/sap/deviceaes/transaction_test.go i/internal/sap/deviceaes/transaction_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3c406e1e5c2945d9b484b70718fc30555ee58e3
+--- /dev/null
++++ i/internal/sap/deviceaes/transaction_test.go
+@@ -0,0 +1,300 @@
++package deviceaes
++
++import (
++	"bytes"
++	"errors"
++	"reflect"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/majd/ipatool/v2/internal/sap/machine"
++)
++
++func TestEveryProviderOperationOwnsTransaction(t *testing.T) {
++	var events []string
++	held := false
++	state := Ready
++	dev := &fakeDevice{
++		locking: func() error {
++			if held {
++				t.Fatal("nested device lock")
++			}
++			held = true
++			events = append(events, "lock")
++			return nil
++		},
++		unlocking: func() error {
++			if !held {
++				t.Fatal("unlock without ownership")
++			}
++			held = false
++			events = append(events, "unlock")
++			return nil
++		},
++		call: func(command uintptr, frame []byte) error {
++			if !held {
++				t.Fatal("ioctl outside transaction")
++			}
++			switch command {
++			case ioctlStatus:
++				events = append(events, "status")
++				putStatus(frame, state)
++			case ioctlTransform, ioctlDSBDecrypt:
++				events = append(events, "work")
++			case ioctlSelfTest:
++				events = append(events, "selftest")
++				state = SelfTestPassed
++			case ioctlInit:
++				events = append(events, "init")
++				state = Ready
++			case ioctlCapability:
++				events = append(events, "capability")
++				frame[0] = byte(ABIVersion)
++			default:
++				t.Fatal("unexpected ioctl")
++			}
++			return nil
++		},
++	}
++	check := func(want ...string) {
++		t.Helper()
++		if held || !reflect.DeepEqual(events, want) {
++			t.Fatalf("transaction events: %v, want %v", events, want)
++		}
++		events = nil
++	}
++	p, err := newProvider(dev)
++	if err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "status", "unlock")
++	if _, err := p.TransformDeviceAES(testRequest(true)); err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "status", "work", "status", "unlock")
++	if _, err := p.TransformDeviceAESDSB(dsbFixture()); err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "status", "work", "status", "unlock")
++	c := &Controller{session: p.session, readSeedFile: func(string) ([]byte, error) {
++		if !held {
++			t.Fatal("private seed read outside transaction")
++		}
++		return bytes.Repeat([]byte{1}, SeedBundleSize), nil
++	}}
++	if _, err := c.Status(); err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "status", "unlock")
++	if _, err := c.SelfTest(); err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "selftest", "status", "unlock")
++	if _, err := c.InitializeFromFile("synthetic"); err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "init", "status", "unlock")
++	if _, err := c.Capability(); err != nil {
++		t.Fatal(err)
++	}
++	check("lock", "capability", "unlock")
++}
++
++func TestTransactionUnlockFailureDiscardsAndWipesOutput(t *testing.T) {
++	output, iv := bytes.Repeat([]byte{3}, 16), bytes.Repeat([]byte{4}, 16)
++	locks, unlocks, calls := 0, 0, 0
++	s := &session{device: &fakeDevice{
++		locking:   func() error { locks++; return nil },
++		unlocking: func() error { unlocks++; return syscall.EIO },
++	}}
++	work := func() (machine.DeviceAESResult, error) {
++		calls++
++		return machine.DeviceAESResult{Completed: true, Output: output, IV: iv}, nil
++	}
++	result, err := transaction(s, work)
++	requireNoResult(t, result, err)
++	if !errors.Is(err, syscall.EIO) || !allZero(output) || !allZero(iv) {
++		t.Fatal("unlock failure retained completed bytes")
++	}
++	result, err = transaction(s, work)
++	requireNoResult(t, result, err)
++	if locks != 1 || unlocks != 1 || calls != 1 {
++		t.Fatal("failed transaction was retried")
++	}
++}
++
++func TestAdvisoryLockFailureDoesNotIssueAnIoctl(t *testing.T) {
++	for _, lockErr := range []error{ErrTransactionBusy, syscall.ETIMEDOUT, syscall.EOPNOTSUPP, syscall.EINTR} {
++		closes, locks := 0, 0
++		dev := &fakeDevice{
++			locking:   func() error { locks++; return lockErr },
++			unlocking: func() error { t.Fatal("unowned lock released"); return nil },
++			call:      func(uintptr, []byte) error { t.Fatal("lock failure submitted an ioctl"); return nil },
++			closing:   func() error { closes++; return nil },
++		}
++		p, err := newProvider(dev)
++		if p != nil || !errors.Is(err, lockErr) || locks != 1 || closes != 1 {
++			t.Fatal("failed open retained or retried session")
++		}
++	}
++}
++
++func TestWorkBusyNeverRetriesAndPoisonedResultIsEmpty(t *testing.T) {
++	for _, dsb := range []bool{false, true} {
++		for _, busy := range []bool{false, true} {
++			workCalls, unlocks := 0, 0
++			dev := &fakeDevice{
++				unlocking: func() error { unlocks++; return nil },
++				call: func(command uintptr, frame []byte) error {
++					if command == ioctlStatus {
++						state := Ready
++						if workCalls > 0 {
++							state = Poisoned
++						}
++						putStatus(frame, state)
++						return nil
++					}
++					workCalls++
++					if busy {
++						return syscall.EBUSY
++					}
++					return nil
++				},
++			}
++			p, err := newProvider(dev)
++			if err != nil {
++				t.Fatal(err)
++			}
++			invoke := func() (machine.DeviceAESResult, error) {
++				if dsb {
++					return p.TransformDeviceAESDSB(dsbFixture())
++				}
++				return p.TransformDeviceAES(testRequest(true))
++			}
++			result, err := invoke()
++			requireNoResult(t, result, err)
++			if busy && !errors.Is(err, syscall.EBUSY) {
++				t.Fatal("work errno lost")
++			}
++			result, err = invoke()
++			requireNoResult(t, result, err)
++			if workCalls != 1 || unlocks != 2 {
++				t.Fatal("work retried or transaction not released")
++			}
++		}
++	}
++}
++
++func TestBusyLockLeavesSessionUsableAndOtherLockFailuresPoison(t *testing.T) {
++	var lockErr error
++	locks, unlocks, work := 0, 0, 0
++	dev := &fakeDevice{
++		locking:   func() error { locks++; return lockErr },
++		unlocking: func() error { unlocks++; return nil },
++		call: func(command uintptr, frame []byte) error {
++			if command == ioctlStatus {
++				putStatus(frame, Ready)
++			} else {
++				work++
++			}
++			return nil
++		},
++	}
++	p, err := newProvider(dev)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lockErr = ErrTransactionBusy
++	for i := 0; i < 2; i++ {
++		result, err := p.TransformDeviceAES(testRequest(true))
++		requireNoResult(t, result, err)
++		if !errors.Is(err, ErrTransactionBusy) {
++			t.Fatal("contended transaction was not reported as retryable busy")
++		}
++		// ETIMEDOUT is also the kernel's request timeout, which poisons the
++		// provider; busy must never look like it.
++		if errors.Is(err, syscall.ETIMEDOUT) {
++			t.Fatal("busy lock wait matched the kernel request timeout")
++		}
++	}
++	if work != 0 || unlocks != 1 {
++		t.Fatal("contended transaction issued work or released an unowned lock")
++	}
++	lockErr = nil
++	if _, err := p.TransformDeviceAES(testRequest(true)); err != nil || work != 1 {
++		t.Fatal("busy lock wait poisoned the session")
++	}
++	lockErr = syscall.EOPNOTSUPP
++	if _, err := p.TransformDeviceAES(testRequest(true)); !errors.Is(err, syscall.EOPNOTSUPP) {
++		t.Fatal("unsupported locking error lost")
++	}
++	lockErr = nil
++	before := locks
++	if _, err := p.TransformDeviceAES(testRequest(true)); err == nil || locks != before || work != 1 {
++		t.Fatal("non-contention lock failure did not stop the session")
++	}
++}
++
++func TestRequestDeadlineReachesEveryLock(t *testing.T) {
++	dev := &fakeDevice{call: func(command uintptr, frame []byte) error {
++		if command == ioctlStatus {
++			putStatus(frame, Ready)
++		}
++		return nil
++	}}
++	p, err := newProvider(dev)
++	if err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(time.Second)
++	p.SetRequestDeadline(deadline)
++	for i := 0; i < 2; i++ {
++		if _, err := p.TransformDeviceAES(testRequest(true)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	p.SetRequestDeadline(time.Time{})
++	if _, err := p.TransformDeviceAES(testRequest(true)); err != nil {
++		t.Fatal(err)
++	}
++	want := []time.Time{{}, deadline, deadline, {}}
++	if !reflect.DeepEqual(dev.deadlines, want) {
++		t.Fatalf("lock deadlines %v, want %v", dev.deadlines, want)
++	}
++	var nilProvider *Provider
++	nilProvider.SetRequestDeadline(deadline) // must not panic
++}
++
++// Controller actions return the STATUS they observed alongside an error, and a
++// read-only Status still runs after an explicit action failed the session.
++func TestControllerKeepsObservedStatusOnError(t *testing.T) {
++	var unlockErr error
++	dev := &fakeDevice{
++		call: func(command uintptr, frame []byte) error {
++			if command == ioctlStatus {
++				putStatus(frame, Untested)
++			}
++			return nil
++		},
++		unlocking: func() error { return unlockErr },
++	}
++	c := &Controller{session: &session{device: dev}, readSeedFile: func(string) ([]byte, error) {
++		t.Error("failed session read seeds")
++		return nil, errors.New("unexpected")
++	}}
++	status, err := c.SelfTest()
++	if err == nil || status.ABIVersion != ABIVersion || status.State != Untested {
++		t.Fatalf("SelfTest lost the observed status: %+v %v", status, err)
++	}
++	if status, err := c.Status(); err != nil || status.State != Untested {
++		t.Fatalf("Status refused on a failed controller session: %+v %v", status, err)
++	}
++	if _, err := c.InitializeFromFile("explicit-test-file"); err == nil {
++		t.Fatal("failed session accepted INIT")
++	}
++	unlockErr = syscall.EIO
++	if status, err := c.Status(); !errors.Is(err, syscall.EIO) || status.State != Untested {
++		t.Fatalf("unlock failure lost the error or the observed status: %+v %v", status, err)
++	}
++}
+diff --git c/tools/omvm-fairplay-linux/README.md i/tools/omvm-fairplay-linux/README.md
+index 42ca15c5a0f82c072cf8922df40e00e4c778bee4..5a3f321be609022e57136c54bfbcf9151c146875 100644
+--- c/tools/omvm-fairplay-linux/README.md
++++ i/tools/omvm-fairplay-linux/README.md
+@@ -197,6 +197,47 @@ before backend initialization and before/after each transform. It never performs
+ SELFTEST, loads seeds, initializes a device, discovers another node, or falls
+ back to another provider.
+ 
++Linux ARM64 clients serialize each complete provider transaction with `flock`
++on their independently opened, validated device descriptor. The local session
++mutex covers the same interval. Open/readiness, controller operations, and
++`STATUS`/transform/`STATUS` sequences all use this boundary. A contended client
++blocks in the kernel's `flock` (woken when the holder unlocks or exits; wakeup
++order is the kernel's, not strict FIFO) before any ioctl is submitted. The
++backend passes each request's deadline (`-timeout`, 1–12 seconds) to the
++provider and clears it when the request ends. A wait normally ends 3 seconds
++(the budget for one transaction's ioctls) before that deadline, at most
++9 seconds with the default 12-second timeout. With less time left it is still a
++blocking wait of up to 1 second, ending no later than 250 ms before the
++deadline (750 ms with `-timeout 1s`), so ordinary contention between VMs is
++waited out rather than failing the request; only inside those last 250 ms is the
++lock a single non-blocking attempt. Without a request deadline (the diagnostic
++tool, shutdown) a wait lasts at most ten seconds. An
++expired wait returns a retryable busy error without failing the session; a lock
++granted after the wait expired is released at once unless the next transaction
++claims it. Unsupported locking fails without a fallback and stops that session.
++Closing a session while an abandoned wait is still blocked returns an error
++and leaves the descriptor open until that wait ends (when the holder unlocks
++or exits), at worst until process exit. Controller actions return the status
++they observed together with any error, and `-action status` still works after
++another action failed. The
++backend still treats a busy error during a native call as an emulator failure
++and exits, without retrying the call: the emulator may have changed its state
++before the provider was reached. The bounded wait above keeps that to contention
++that outlasts the request. The busy error does not match `ETIMEDOUT`, which the
++kernel returns for its own request timeout. Work ioctls are never retried, including on
++`EBUSY`, which can also describe poisoned hardware. Unlock failure discards and
++clears any result and prevents further work on that client. The lock is never
++released by a userspace timeout while a synchronous ioctl is active. Process
++death releases its advisory lock, but the next client must still validate kernel
++READY/poison state. All participating clients must use this protocol; an older
++client does not become coordinated merely because another process holds a lock.
++
++`backend -print-capabilities` prints the compiled capability JSON and exits
++before accessing a device, cache, identifier or checkpoint. Linux ARM64 builds
++report `{"schema_version":1,"device_aes_arbitration":"transaction-flock-v1"}`.
++This establishes the compiled coordination protocol, not hardware/account
++acceptance. Each VM still needs its own helper process, identity and checkpoint.
++
+ The frozen ABI accepts purposes 0x899/0x89c, operations 0/1, AES-128, and one
+ 16–4096-byte block-aligned payload. Larger operations fail; they are not split
+ into guessed chunks. The client copies inline input and the 16-byte IV, preserves
+@@ -229,7 +270,8 @@ explicit `-action status`, `-action capability`, `-action selftest`, or
+ `-device /dev/omvm-uid1-provider`. Initialization additionally requires
+ `-seed-file PATH`: an explicit root-owned nonsymlink regular mode-0600 file,
+ exactly 32 bytes, matching the frozen pinned-bundle hash. The file supplies no
+-arbitrary key. The diagnostic prints cached status metadata and fixed errors,
++arbitrary key. `-print-capabilities` uses the same pure capability query as the
++backend and exits before opening the device or reading seeds. The diagnostic prints cached status metadata and fixed errors,
+ never seed, key, IV, or payload bytes. It does not perform a transform or chain
+ selftest/init automatically. Do not run hardware operations before the separate
+ kernel review and activation procedure is complete.
+diff --git c/tools/omvm-fairplay-linux/capabilities_test.go i/tools/omvm-fairplay-linux/capabilities_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..38c1343ae70c57adb5908669184c8c908143a069
+--- /dev/null
++++ i/tools/omvm-fairplay-linux/capabilities_test.go
+@@ -0,0 +1,51 @@
++package main
++
++import (
++	"encoding/json"
++	"flag"
++	"io"
++	"os"
++	"testing"
++
++	"github.com/majd/ipatool/v2/internal/sap/deviceaes"
++)
++
++func TestPrintCapabilitiesPrecedesAllRuntimeInputAccess(t *testing.T) {
++	oldFlags, oldArgs, oldStdout := flag.CommandLine, os.Args, os.Stdout
++	defer func() { flag.CommandLine, os.Args, os.Stdout = oldFlags, oldArgs, oldStdout }()
++	flag.CommandLine = flag.NewFlagSet("capabilities", flag.ContinueOnError)
++	// Every runtime path is unusable and the options are otherwise conflicting.
++	// The capability query must still exit before validation or state enrollment.
++	os.Args = []string{"backend", "-print-capabilities", "-initialize-state",
++		"-identifier-file", "/missing/identifier", "-state-file", "/missing/state",
++		"-device-aes", "/missing/device", "-device-aes-dsb", "-socket", "/missing/socket"}
++	t.Setenv("XDG_CACHE_HOME", "/missing/cache")
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++	defer w.Close()
++	os.Stdout = w
++	if err := run(); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	var got struct {
++		SchemaVersion int    `json:"schema_version"`
++		Arbitration   string `json:"device_aes_arbitration"`
++	}
++	decoder := json.NewDecoder(r)
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&got); err != nil {
++		t.Fatal(err)
++	}
++	if got.SchemaVersion != 1 || got.Arbitration != deviceaes.ArbitrationCapability() {
++		t.Fatal("capability differs from compiled client")
++	}
++	if err := decoder.Decode(&got); err != io.EOF {
++		t.Fatal("capability query emitted extra output")
++	}
++}
+diff --git c/tools/omvm-fairplay-linux/main.go i/tools/omvm-fairplay-linux/main.go
+index ce96b99fdc23d7f890c6f47841e7508a90c6fb28..c7407ca44391ac762e45a95ffb2ff5fd6845162b 100644
+--- c/tools/omvm-fairplay-linux/main.go
++++ i/tools/omvm-fairplay-linux/main.go
+@@ -97,6 +97,12 @@ func privateListener(path string) (*net.UnixListener, func(), error) {
+ 	return listener, cleanup, nil
+ }
+ 
++// beginRequest receives each request's deadline before the backend runs, and
++// the zero time once the request ends. With -device-aes it is the provider's
++// SetRequestDeadline, so a device-AES lock wait is bounded by the request and
++// work outside any request (shutdown, closing the ADI) is not.
++var beginRequest = func(time.Time) {}
++
+ // No concurrent ModernADI calls are allowed: requests are served synchronously.
+ // On a backend overrun, the process must stop rather than reuse uncertain state.
+ func serveConnection(conn net.Conn, b backend, timeout time.Duration, fatal func(string)) {
+@@ -113,6 +119,8 @@ func serveConnection(conn net.Conn, b backend, timeout time.Duration, fatal func
+ 	if remaining <= 0 {
+ 		return
+ 	}
++	beginRequest(deadline)
++	defer beginRequest(time.Time{})
+ 	watchdog := time.AfterFunc(remaining, func() { fatal("backend_deadline") })
+ 	resp := exchange(b, req)
+ 	if !watchdog.Stop() {
+@@ -152,6 +160,7 @@ func serve(ctx context.Context, listener *net.UnixListener, b backend, timeout t
+ }
+ 
+ func run() error {
++	printCapabilities := flag.Bool("print-capabilities", false, "print compiled capabilities and exit without accessing runtime inputs")
+ 	socket := flag.String("socket", "", "private absolute Unix socket path")
+ 	synthetic := flag.Bool("diagnostic-synthetic", false, "explicit isolated test identity; never submit an account")
+ 	identifierFile := flag.String("identifier-file", "", "owned private 16-byte VM identifier file; experimental, not sign-in validated")
+@@ -161,6 +170,12 @@ func run() error {
+ 	deviceAESDSB := flag.Bool("device-aes-dsb", false, "explicit fixed one-block extended-descriptor decrypt; requires device-aes and v3 provider")
+ 	timeout := flag.Duration("timeout", 12*time.Second, "whole-request deadline, 1–12 seconds")
+ 	flag.Parse()
++	if *printCapabilities {
++		return json.NewEncoder(os.Stdout).Encode(struct {
++			SchemaVersion        int    `json:"schema_version"`
++			DeviceAESArbitration string `json:"device_aes_arbitration"`
++		}{1, deviceaes.ArbitrationCapability()})
++	}
+ 	if *initializeState {
+ 		if *identifierFile == "" || *stateFile == "" || *socket != "" || *synthetic || *deviceAESPath != "" || *deviceAESDSB || flag.NArg() != 0 {
+ 			return errors.New("state initialization requires only identifier-file and state-file")
+@@ -215,6 +230,7 @@ func run() error {
+ 			return err
+ 		}
+ 		defer provider.Close()
++		beginRequest = provider.SetRequestDeadline
+ 		options.DeviceAESProvider = provider
+ 		if *deviceAESDSB {
+ 			options.DeviceAESDSBProvider = provider
+diff --git c/tools/omvm-fairplay-linux/request_deadline_test.go i/tools/omvm-fairplay-linux/request_deadline_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9d5b3b73e5a44a8a32c9b5493efd64d1a3cf7a5
+--- /dev/null
++++ i/tools/omvm-fairplay-linux/request_deadline_test.go
+@@ -0,0 +1,127 @@
++package main
++
++import (
++	"encoding/binary"
++	"fmt"
++	"io"
++	"net"
++	"path/filepath"
++	"reflect"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/majd/ipatool/v2/internal/sap/deviceaes"
++)
++
++// serveOne sends one OFP2 queue-3 request through serveConnection and returns
++// the raw reply.
++func serveOne(t *testing.T, b backend, timeout time.Duration, fatal func(string)) []byte {
++	t.Helper()
++	listener, cleanup, err := privateListener(filepath.Join(shortDirectory(t), "s"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cleanup()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		conn, err := listener.Accept()
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		serveConnection(conn, b, timeout, fatal)
++	}()
++	conn, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := conn.Write(frame("OFP2", 3, 4, []byte{1, 2, 3, 4})); err != nil {
++		t.Fatal(err)
++	}
++	_ = conn.CloseWrite()
++	out, _ := io.ReadAll(conn)
++	_ = conn.Close()
++	<-done
++	return out
++}
++
++// The request deadline reaches the device-AES provider before the backend
++// runs, also with the shortest accepted -timeout, and is cleared once the
++// request ends so later provider work (shutdown, closing the ADI) does not
++// inherit an expired deadline.
++func TestRequestDeadlineReachesProviderBeforeBackend(t *testing.T) {
++	old := beginRequest
++	defer func() { beginRequest = old }()
++	var mu sync.Mutex
++	var begun []time.Time
++	beginRequest = func(deadline time.Time) {
++		mu.Lock()
++		begun = append(begun, deadline)
++		mu.Unlock()
++	}
++	timeout := time.Second
++	var seen []time.Time
++	b := testBackend{xpc: func([]byte) ([]byte, error) {
++		mu.Lock()
++		seen = append([]time.Time(nil), begun...)
++		mu.Unlock()
++		return adiReply(0, 4, []byte{4, 3, 2, 1}), nil
++	}}
++	start := time.Now()
++	serveOne(t, b, timeout, func(reason string) { t.Error(reason) })
++	end := time.Now()
++	if len(seen) != 1 || seen[0].Before(start.Add(timeout)) || seen[0].After(end.Add(timeout)) {
++		t.Fatalf("backend ran with request deadlines %v (start %v, timeout %v)", seen, start, timeout)
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if !reflect.DeepEqual(begun, []time.Time{seen[0], {}}) {
++		t.Fatalf("request deadline not cleared after the request: %v", begun)
++	}
++}
++
++// A busy device that outlasts the provider's bounded lock wait reaches the
++// backend as a native-call failure. The backend does not retry the ADI call
++// (the emulator may already have changed its state before the provider call):
++// it replies with an internal error and stops through the fatal handler rather
++// than reuse uncertain state. The provider's minimum lock wait keeps ordinary
++// contention from getting here.
++func TestProviderBusyStopsHelperWithoutRetry(t *testing.T) {
++	old := beginRequest
++	defer func() { beginRequest = old }()
++	var mu sync.Mutex
++	var begun []time.Time
++	beginRequest = func(deadline time.Time) {
++		mu.Lock()
++		begun = append(begun, deadline)
++		mu.Unlock()
++	}
++	calls := 0
++	b := testBackend{xpc: func([]byte) ([]byte, error) {
++		calls++
++		return nil, fmt.Errorf("device-key IOAES provider failed: %w", deviceaes.ErrTransactionBusy)
++	}}
++	var reasons []string
++	out := serveOne(t, b, time.Second, func(reason string) {
++		mu.Lock()
++		reasons = append(reasons, reason)
++		mu.Unlock()
++	})
++	if calls != 1 {
++		t.Fatalf("busy native call attempted %d times, want 1", calls)
++	}
++	if len(out) != 16 || string(out[:4]) != "OFR1" || binary.LittleEndian.Uint32(out[4:]) != stageInternal ||
++		binary.LittleEndian.Uint32(out[8:]) != statusIO || binary.LittleEndian.Uint32(out[12:]) != 0 {
++		t.Fatalf("busy native call reply %x, want an empty internal I/O error", out)
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if !reflect.DeepEqual(reasons, []string{"backend_error"}) {
++		t.Fatalf("busy native call fatal reasons %v, want backend_error", reasons)
++	}
++	if len(begun) != 2 || begun[0].IsZero() || !begun[1].IsZero() {
++		t.Fatalf("request deadline not set and cleared around a failed request: %v", begun)
++	}
++}
+diff --git c/tools/omvm-uid1-diagnostic/main.go i/tools/omvm-uid1-diagnostic/main.go
+index 89b716210972ad725c51e119ae87a784aad1c886..714f2e92c1cc20de26f49d840aec55a8c684ef3d 100644
+--- c/tools/omvm-uid1-diagnostic/main.go
++++ i/tools/omvm-uid1-diagnostic/main.go
+@@ -12,10 +12,17 @@ import (
+ )
+ 
+ func run() error {
++	printCapabilities := flag.Bool("print-capabilities", false, "print compiled capabilities and exit without accessing device or seeds")
+ 	device := flag.String("device", "", "explicit /dev/omvm-uid1-provider path")
+ 	action := flag.String("action", "", "one explicit action: status, capability, selftest, or init")
+ 	seedFile := flag.String("seed-file", "", "private pinned 32-byte seed file; required only for init")
+ 	flag.Parse()
++	if *printCapabilities {
++		return json.NewEncoder(os.Stdout).Encode(struct {
++			SchemaVersion        int    `json:"schema_version"`
++			DeviceAESArbitration string `json:"device_aes_arbitration"`
++		}{1, deviceaes.ArbitrationCapability()})
++	}
+ 	if *device == "" || flag.NArg() != 0 || (*action != "status" && *action != "capability" && *action != "selftest" && *action != "init") || ((*action == "init") != (*seedFile != "")) {
+ 		return errors.New("require an explicit device/action and a seed file only for init")
+ 	}
+diff --git c/tools/omvm-uid1-diagnostic/main_test.go i/tools/omvm-uid1-diagnostic/main_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cff9d418b2c1a19e617af709afbfe4505acfd339
+--- /dev/null
++++ i/tools/omvm-uid1-diagnostic/main_test.go
+@@ -0,0 +1,48 @@
++package main
++
++import (
++	"encoding/json"
++	"flag"
++	"io"
++	"os"
++	"testing"
++
++	"github.com/majd/ipatool/v2/internal/sap/deviceaes"
++)
++
++func TestPrintCapabilitiesPrecedesDeviceAndSeedAccess(t *testing.T) {
++	oldFlags, oldArgs, oldStdout := flag.CommandLine, os.Args, os.Stdout
++	defer func() { flag.CommandLine, os.Args, os.Stdout = oldFlags, oldArgs, oldStdout }()
++	flag.CommandLine = flag.NewFlagSet("capabilities", flag.ContinueOnError)
++	// An invalid device and an init action must not open a node or read seeds.
++	os.Args = []string{"diagnostic", "-print-capabilities", "-device", "/missing/device",
++		"-action", "init", "-seed-file", "/missing/seeds"}
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++	defer w.Close()
++	os.Stdout = w
++	if err := run(); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	var got struct {
++		SchemaVersion int    `json:"schema_version"`
++		Arbitration   string `json:"device_aes_arbitration"`
++	}
++	decoder := json.NewDecoder(r)
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&got); err != nil {
++		t.Fatal(err)
++	}
++	if got.SchemaVersion != 1 || got.Arbitration != deviceaes.ArbitrationCapability() {
++		t.Fatal("capability differs from compiled client")
++	}
++	if err := decoder.Decode(&got); err != io.EOF {
++		t.Fatal("capability query emitted extra output")
++	}
++}

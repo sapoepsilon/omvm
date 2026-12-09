@@ -343,6 +343,13 @@ EOF
 # To really stop it: systemctl --user disable --now omvm-vm@NAME.timer
 cmd_keepalive() { # VM
   local vm=${1:?usage: $0 keepalive VM}
+  # libvirt autostart boots the domain when the session daemon starts, with no
+  # board check: an apple-services VM off J314c never gets it (it is turned off
+  # if an older version turned it on) and no watchdog either.
+  if ! apple_services_start_ok "$vm"; then
+    virsh -q -c qemu:///session autostart --disable "$vm" >/dev/null 2>&1 || true
+    die "$vm: keepalive refused; libvirt autostart is off for it"
+  fi
   mkdir -p "$UDIR"
   cat >"$UDIR/omvm-vm@.service" <<EOF
 [Unit]
@@ -394,6 +401,18 @@ cmd_ensure_vm() { # VM
   pgrep -u "$(id -u)" -x virtqemud >/dev/null ||
     systemd-run --user --scope --quiet --collect --unit="omvm-virtqemud-$$" \
       virsh -q -c qemu:///session list >/dev/null
+  # The board gate comes first, also for a domain that already runs: libvirt
+  # autostart (turned on by an older keepalive) starts a domain with no gate,
+  # so it is turned off here for an apple-services VM off J314c. A guest that
+  # runs anyway was started outside omvm (virsh, virt-manager, that autostart):
+  # it is left running, and said so, never treated as started by the watchdog.
+  if ! apple_services_start_ok "$vm"; then
+    virsh -q -c qemu:///session autostart --disable "$vm" >/dev/null 2>&1 || true
+    if [[ $(virsh -q -c qemu:///session domstate "$vm" 2>/dev/null) == running ]]; then
+      echo "stream-host: $vm is running although this board may not run it (started outside omvm): shut it down (omvm stop $vm), or omvm tier $vm basic" >&2
+    fi
+    return 1
+  fi
   [[ $(virsh -q -c qemu:///session domstate "$vm" 2>/dev/null) == running ]] && return 0
   if [[ $(vm_mode "$vm") == local ]]; then
     read -r wl xdg < <(virsh -q -c qemu:///session dumpxml --inactive "$vm" | python3 -c '
@@ -404,6 +423,59 @@ print(env.get("WAYLAND_DISPLAY", "wayland-1"), env.get("XDG_RUNTIME_DIR", "/run/
     if [[ ! -S $xdg/$wl ]]; then echo "$vm: local mode, no Wayland session at $xdg/$wl yet: not starting"; return 0; fi
   fi
   virsh -q -c qemu:///session start "$vm"
+}
+
+# As omvm's need_start_board: an apple-services VM (identity=on in its
+# definition, or its VMDIR/apple_services flag file) starts only on the one
+# verified board, J314c (device tree entry "apple,j314c"); everywhere else the
+# watchdog refuses, fail closed, no override. This is a copy of bin/omvm's
+# matcher (the watchdog runs without omvm's library); tests/test_j314c_gate.py
+# checks that every copy of the board constant still names the same board.
+APPLE_SERVICES_BOARD=apple,j314c
+dt_compatible_file() { # the running device tree's compatible property, if readable
+  local f
+  for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible; do
+    [[ -r $f ]] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+on_apple_services_board() { # an exact NUL-separated entry, as omvm's has_compatible and apple-helpers.py
+  local f e; f=$(dt_compatible_file) || return 1
+  { while IFS= read -r -d '' e || [[ -n $e ]]; do [[ $e == "$APPLE_SERVICES_BOARD" ]] && return 0; done <"$f"; } 2>/dev/null
+  return 1
+}
+board_name() { # the first compatible entry, for messages
+  local f e=""; f=$(dt_compatible_file) || return 1
+  { IFS= read -r -d '' e <"$f" || true; } 2>/dev/null
+  [[ -n $e ]] && printf '%s' "$e"
+}
+apple_services_domain() { # VM: identity=on in its definition, or its flag file
+  # The flag file as omvm writes it: in the VM directory the definition names
+  # (<vmdir> in omvm's metadata), or in omvm's default one (OMVM_IMAGES, else
+  # OMVM_DATA/images, else ~/.local/share/omvm/images); either one counts.
+  local xml d
+  xml=$(virsh -q -c qemu:///session dumpxml --inactive "$1" 2>/dev/null || true)
+  grep -q 'identity=on' <<<"$xml" && return 0
+  d=$(python3 -c '
+import sys, xml.etree.ElementTree as ET
+try:
+    root = ET.fromstring(sys.stdin.read())
+except ET.ParseError:
+    sys.exit(0)
+for e in root.iter():
+    if isinstance(e.tag, str) and e.tag.rsplit("}", 1)[-1] == "vmdir" and (e.text or "").strip():
+        print(e.text.strip())
+        break' <<<"$xml" 2>/dev/null || true)
+  [[ -n $d && -e $d/apple_services ]] && return 0
+  [[ -e ${OMVM_IMAGES:-${OMVM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/omvm}/images}/vms/$1/apple_services ]]
+}
+apple_services_start_ok() { # VM: false (and why, on stderr) for an apple-services VM off J314c
+  local board
+  apple_services_domain "$1" || return 0
+  on_apple_services_board && return 0
+  board=$(board_name 2>/dev/null || true)
+  echo "stream-host: $1: the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c, not on this board (${board:-unknown, no device tree}): not starting it (omvm tier $1 basic)" >&2
+  return 1
 }
 
 cmd_setup() {

@@ -6,3 +6,13 @@ artifacts/
 *.img
 vm.json
 __pycache__/
+.DS_Store
+# kbuild output of the out-of-tree UID1 provider (built in place with M=$PWD)
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/*.ko
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/*.o
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/*.mod
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/*.mod.c
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/.*.cmd
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/modules.order
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/Module.symvers
+/contrib/apple-services/patches/standalone-fairplay/uid1-provider/.tmp_versions/

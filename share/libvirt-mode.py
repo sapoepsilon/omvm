@@ -10,14 +10,18 @@
 
 remote: QEMU's VNC server (libvirt <graphics type='vnc'>, 127.0.0.1, autoport)
         with reims-vgpu headless (REIMS_VGPU_WINDOW=0); Sunshine/Moonlight and
-        VNC viewers show it. This is what `omvm virt` defines.
+        VNC viewers show it. This is the base XML `libvirt-domain.py` emits.
+        `omvm virt` keeps it when asked (`--mode remote`, `omvm mode remote`,
+        OMVM_MODE=remote for a new VM) and falls back to it for a new VM when
+        there is no Wayland session, screen or Wayland ICD to open a window with.
 local:  no <graphics> (libvirt passes -display none), and reims-vgpu opens its
         own SDL3/Vulkan window on the host's Wayland screen (REIMS_VGPU_WINDOW=1):
         zero-copy, at the screen's refresh rate (REIMS_VGPU_WINDOW_REFRESH, and
         REIMS_VGPU_MAX_REFRESH_HZ raised from remote's 60). RES is apple-gfx's resolution
         property (WxH@PPI, or host). ICD is a Vulkan driver with Wayland WSI
         (the remote one, built with -Dplatforms=, has none); the remote ICD is
-        kept in OMVM_REMOTE_VK_DRIVER_FILES and put back by remote.
+        kept in OMVM_REMOTE_VK_DRIVER_FILES and put back by remote. This is the
+        default mode `omvm virt` defines on a Wayland desktop.
 
 Both modes (and `sound`) also upgrade the sound card of a domain defined before
 2026-11-08 (virtio-snd on a discarding 'none' backend, output only) to the

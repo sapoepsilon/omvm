@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # omvm-gui: an optional GTK4/libadwaita window for the omvm CLI.
 #
-# Every action shells out to `omvm`, `virsh -c qemu:///session`, `systemctl --user`,
+# Every action shells out to `omvm`, `virsh -c qemu:///session`, `systemctl`,
 # `hyprctl`, `vncviewer` or `lsusb`; the CLI stays the source of truth and works
 # without GTK installed. Needs: sudo pacman -S --needed python-gobject gtk4 libadwaita
-# It follows the current Omarchy theme (colors.toml, monospace font) and floats
-# centered like other Omarchy tools. Esc closes, Ctrl+R refreshes.
+# It follows the current Omarchy theme (colors.toml, monospace font, Hyprland
+# corner rounding) and floats centered like other Omarchy tools. Esc closes, Ctrl+R refreshes.
 #
 #   omvm-gui                 open the window (VM: $OMVM_VM, saved default, the one running
 #                            domain, then "macos"); the header menu switches between domains
@@ -23,8 +23,12 @@ import signal
 import subprocess
 import sys
 import threading
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 fallback
+    tomllib = None
 
 SELF = Path(os.path.realpath(__file__))
 HOME = Path.home()
@@ -59,12 +63,12 @@ APP_RE = APP_ID.replace(".", "\\\\.")  # Lua string for the regex ^dev\.omvm\.Gu
 HYPR_RULE = (f'o.window("^{APP_RE}$", {{ tag = "+floating-window" }})'
              "  -- omvm-gui: float + center like other Omarchy tools")
 THEME_DIRS = [HOME / ".local/state/omarchy/current", XDG_CONFIG / "omarchy/current"]
-# libvirt domstate -> (label, css class)
+# libvirt domstate -> (label, badge kind)
 STATES = {
     "running": ("Running", "success"),
     "paused": ("Paused", "warning"),
     "in shutdown": ("Shutting down", "warning"),
-    "shut off": ("Off", "dim-label"),
+    "shut off": ("Off", "muted"),
     "crashed": ("Crashed", "error"),
     "pmsuspended": ("Suspended", "warning"),
     "blocked": ("Blocked", "warning"),
@@ -81,6 +85,18 @@ POWER = {
     "resume": ("Resuming…", "Resumed", 30, None),
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+DEFAULT_PALETTE = {
+    "mode": "dark",
+    "background": "#1a1b26",
+    "foreground": "#a9b1d6",
+    "accent": "#7aa2f7",
+    "red": "#f7768e",
+    "green": "#9ece6a",
+    "yellow": "#e0af68",
+    "blue": "#7aa2f7",
+    "muted": "#414868",
+    "selection": "#292e42",
+}
 
 
 def omvm_bin():
@@ -117,10 +133,6 @@ def load_env():
 
 ENV = load_env()
 VM = pick_vm()
-HOSTS = [  # (Moonlight host, Sunshine config dir, base port, user unit)
-    ("omarchy", XDG_CONFIG / "sunshine", 47989, "omvm-sunshine"),
-    (VM, XDG_CONFIG / f"sunshine-{VM}", 48989, f"omvm-sunshine-{VM}"),
-]
 WATCHDOG = f"omvm-vm@{VM}.timer"
 
 
@@ -141,9 +153,9 @@ def install():
     DESKTOP.parent.mkdir(parents=True, exist_ok=True)
     DESKTOP.write_text(
         "[Desktop Entry]\nType=Application\nName=macOS VM\n"
-        "Comment=Start, stop, pause and stream the omvm macOS VM\n"
+        "Comment=Start, stop, pause and manage the omvm macOS VM\n"
         f"Exec={SELF}\nIcon=computer\nTerminal=false\nCategories=System;Emulator;\n"
-        "Keywords=omvm;macOS;VM;Moonlight;Sunshine;power;\n"
+        "Keywords=omvm;macOS;VM;Apple;SEP;power;\n"
         f"StartupWMClass={APP_ID}\nStartupNotify=true\n")
     LINK.parent.mkdir(parents=True, exist_ok=True)
     if LINK.is_symlink() or not LINK.exists():
@@ -238,6 +250,13 @@ def parse_features(out):
     return feats
 
 
+def parse_watchdog(rc, out, err=""):
+    """`systemctl --user is-active <watchdog>` -> (ok, detail)."""
+    if rc == 4:
+        return True, "not installed (local mode)"
+    return rc in (0, 3), (out or last_line(err) or "?")
+
+
 def parse_lsusb(rc, out):
     """-> (devices [(bus, dev, vidpid, desc)], note or None)."""
     lines = [l for l in out.splitlines() if l.strip()] if rc == 0 else []
@@ -255,30 +274,307 @@ def parse_lsusb(rc, out):
     return [], "lsusb failed: see log" if rc not in (0, 1) else "no USB devices listed"
 
 
-def paired_clients(conf_dir):
-    """Names only, from Sunshine's state file (never the certificates or login)."""
+def terminal_argv(shell_cmd, env=None):
+    """Build argv to launch an interactive terminal for sudo-backed setup commands."""
+    path = (env or ENV).get("PATH", "")
+    if shutil.which("omarchy-launch-floating-terminal-with-presentation", path=path):
+        return ["omarchy-launch-floating-terminal-with-presentation", shell_cmd]
+    pause_cmd = f"{shell_cmd}; printf '\\nPress Enter to close...'; read -r _"
+    for term in ("xdg-terminal-exec", "ghostty", "alacritty"):
+        if shutil.which(term, path=path):
+            return [term, "-e", "bash", "-lc", pause_cmd]
+    if shutil.which("foot", path=path):
+        return ["foot", "bash", "-lc", pause_cmd]
+    return None
+
+
+# ---------------------------------------------------------------- Apple Services (SEP) status
+# The readiness logic lives in the CLI (`omvm apple-services status NAME`, share/
+# apple-services-status.py); the card only shows its JSON and runs the one action it names.
+SEP_ACTIONS = ("enable", "disable", "enroll", "import")   # the ones the card's button can run
+SEP_TOOL = "omarchy-macos-vm"   # runs enroll/import; ships with omarchy-mac-pkgs, not omvm
+# docs/apple-services.md: `omarchy-macos-vm apple-services import old-root|SRC`. The source is
+# asked for in the terminal (never assumed) and passed as one quoted argument.
+SEP_IMPORT_CMD = (f'printf "Import Apple services from (old-root or a path): "; read -r src && '
+                  f'[ -n "$src" ] && {SEP_TOOL} apple-services import "$src"')
+
+
+def sep_unavailable(vm, why):
+    return {"vm": vm, "tier": None, "action": "error", "actionable": False,
+            "button_label": "Unavailable", "badge_text": "Unknown", "badge_kind": "warning",
+            "subtitle": f"Apple Services status unavailable: {why}", "details": ""}
+
+
+def parse_sep_status(vm, rc, out, err=""):
+    """`omvm apple-services status NAME` -> its JSON dict, or an "error" one on any failure."""
+    if rc != 0:
+        return sep_unavailable(vm, last_line(err, out) or f"exit {rc}")
     try:
-        j = json.loads((conf_dir / "sunshine_state.json").read_text())
-        devs = (j.get("root") or {}).get("named_devices") or []
-        return [(d.get("name") or "?") + ("" if d.get("enabled", True) else " (disabled)")
-                for d in devs if isinstance(d, dict)]
-    except (OSError, ValueError, AttributeError):
+        info = json.loads(out)
+    except ValueError:
+        info = None
+    keys = ("tier", "action", "button_label", "badge_text", "badge_kind", "subtitle", "details")
+    if not isinstance(info, dict) or not all(isinstance(info.get(k), str) for k in keys):
+        return sep_unavailable(vm, "unexpected output from omvm apple-services status")
+    info["actionable"] = info.get("actionable") is True and info["action"] in SEP_ACTIONS
+    return info
+
+
+def probe_sep(vm, run_fn=None):
+    """Read-only Apple Services status of VM from the CLI (never prompts for sudo)."""
+    rc, out, err = (run_fn or run_sync)([omvm_bin(), "apple-services", "status", vm], 30)
+    return parse_sep_status(vm, rc, out, err)
+
+
+def sep_tool_missing(env=None):
+    return shutil.which(SEP_TOOL, path=(env or ENV).get("PATH", "")) is None
+
+
+# ---------------------------------------------------------------- Omarchy theme & contrast
+HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+
+def parse_colors_toml(text):
+    """Parse Omarchy colors.toml using stdlib tomllib or a flat key=value fallback."""
+    if tomllib is not None:
+        return tomllib.loads(text)
+    out = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip().strip("\"'")
+        val = val.strip()
+        if val and val[0] in ("'", '"'):
+            q = val[0]
+            end = val.find(q, 1)
+            val = val[1:end] if end != -1 else val[1:]
+        else:
+            val = val.split("#", 1)[0].strip()
+        if key:
+            out[key] = val
+    return out
+
+
+def normalize_hex(val):
+    if not isinstance(val, str):
         return None
+    s = val.strip()
+    m = HEX_RE.fullmatch(s)
+    if not m:
+        return None
+    body = m.group(1).lower()
+    if len(body) == 3:
+        return "#" + "".join(ch * 2 for ch in body)
+    return "#" + body[:6]
+
+
+def hex_to_rgb(hex_color):
+    h = normalize_hex(hex_color)
+    if not h:
+        raise ValueError(f"invalid hex color: {hex_color!r}")
+    return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+
+
+def mix_hex(hex_a, hex_b, pct):
+    """Mix hex_a toward hex_b by pct (0..100), matching omarchy-theme-color."""
+    r1, g1, b1 = hex_to_rgb(hex_a)
+    r2, g2, b2 = hex_to_rgb(hex_b)
+    amt = max(0.0, min(1.0, float(pct) / 100.0))
+    r = int(r1 * (1.0 - amt) + r2 * amt + 0.5)
+    g = int(g1 * (1.0 - amt) + g2 * amt + 0.5)
+    b = int(b1 * (1.0 - amt) + b2 * amt + 0.5)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def rgba_css(hex_color, alpha):
+    r, g, b = hex_to_rgb(hex_color)
+    return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+
+
+def relative_luminance(hex_color):
+    def channel(c):
+        v = c / 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    r, g, b = hex_to_rgb(hex_color)
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def contrast_ratio(hex_a, hex_b):
+    l1 = relative_luminance(hex_a)
+    l2 = relative_luminance(hex_b)
+    if l1 < l2:
+        l1, l2 = l2, l1
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def contrast_fg(surface_hex, bg_hex=None, fg_hex=None, min_ratio=4.5):
+    """Pick a foreground color on surface_hex with >= min_ratio WCAG contrast."""
+    theme_cands = [c for c in (bg_hex, fg_hex) if normalize_hex(c)]
+    for cand in sorted(theme_cands, key=lambda c: contrast_ratio(surface_hex, c), reverse=True):
+        if contrast_ratio(surface_hex, cand) >= min_ratio:
+            return normalize_hex(cand)
+    return max(("#000000", "#ffffff"), key=lambda c: contrast_ratio(surface_hex, c))
+
+
+def ensure_contrast(pref_hex, surface_hex, fallback_hex, min_ratio=4.5):
+    """Nudge pref_hex toward fallback_hex only if needed to meet min_ratio against surface_hex."""
+    if contrast_ratio(pref_hex, surface_hex) >= min_ratio:
+        return pref_hex
+    for pct in range(5, 101, 5):
+        cand = mix_hex(pref_hex, fallback_hex, pct)
+        if contrast_ratio(cand, surface_hex) >= min_ratio:
+            return cand
+    return fallback_hex
+
+
+def resolve_palette(raw_colors, theme_dir=None):
+    """Resolve Omarchy colors.toml (modern or legacy keys) into UI surface/contrast tokens."""
+    c = {}
+    for k, v in (raw_colors or {}).items():
+        nh = normalize_hex(v)
+        if nh:
+            c[k] = nh
+
+    # Legacy short-name aliases (canonical wins if both exist)
+    for canon, short in (
+        ("background", "bg"),
+        ("dark_background", "dark_bg"),
+        ("darker_background", "darker_bg"),
+        ("lighter_background", "lighter_bg"),
+        ("foreground", "fg"),
+        ("dark_foreground", "dark_fg"),
+        ("light_foreground", "light_fg"),
+        ("bright_foreground", "bright_fg"),
+    ):
+        if canon not in c and short in c:
+            c[canon] = c[short]
+
+    # ANSI base fallbacks
+    if "background" not in c:
+        c["background"] = c.get("color0", DEFAULT_PALETTE["background"])
+    if "foreground" not in c:
+        c["foreground"] = c.get("color7", DEFAULT_PALETTE["foreground"])
+
+    for canon, ansi in (
+        ("red", "color1"),
+        ("green", "color2"),
+        ("yellow", "color3"),
+        ("blue", "color4"),
+        ("magenta", "color5"),
+        ("cyan", "color6"),
+        ("bright_red", "color9"),
+        ("bright_green", "color10"),
+        ("bright_yellow", "color11"),
+        ("bright_blue", "color12"),
+        ("bright_magenta", "color13"),
+        ("bright_cyan", "color14"),
+    ):
+        if canon not in c and ansi in c:
+            c[canon] = c[ansi]
+    if "magenta" not in c and "purple" in c:
+        c["magenta"] = c["purple"]
+    if "bright_magenta" not in c and "bright_purple" in c:
+        c["bright_magenta"] = c["bright_purple"]
+
+    bg = c["background"]
+    fg = c["foreground"]
+    c.setdefault("blue", c.get("accent", DEFAULT_PALETTE["blue"]))
+    c.setdefault("accent", c.get("color4", c.get("blue", fg)))
+    c.setdefault("red", DEFAULT_PALETTE["red"])
+    c.setdefault("green", DEFAULT_PALETTE["green"])
+    c.setdefault("yellow", DEFAULT_PALETTE["yellow"])
+    c.setdefault("muted", c.get("color8", c.get("dark_foreground", mix_hex(bg, fg, 45))))
+    c.setdefault("selection", c.get("selection_background", c.get("color8", mix_hex(bg, fg, 14))))
+    c.setdefault("dark_background", mix_hex(bg, "#000000", 25))
+    c.setdefault("darker_background", mix_hex(bg, "#000000", 50))
+    c.setdefault("lighter_background", c.get("color0", bg))
+
+    mode = None
+    for key in ("mode", "theme_type"):
+        val = (raw_colors or {}).get(key)
+        if val in ("light", "dark"):
+            mode = val
+            break
+    if mode is None and theme_dir is not None and (Path(theme_dir) / "light.mode").exists():
+        mode = "light"
+    if mode is None:
+        r, g, b = hex_to_rgb(bg)
+        mode = "light" if (r + g + b) > 382 else "dark"
+
+    card_bg = mix_hex(bg, fg, 4)
+    btn_bg = mix_hex(bg, fg, 6)
+    btn_hover_bg = mix_hex(bg, fg, 12)
+    btn_active_bg = mix_hex(bg, fg, 18)
+    btn_disabled_bg = mix_hex(bg, fg, 2)
+    entry_bg = mix_hex(bg, fg, 3)
+
+    accent_bg = c["accent"]
+    accent_fg = contrast_fg(accent_bg, bg, fg)
+    destructive_bg = c["red"]
+    destructive_fg = contrast_fg(destructive_bg, bg, fg)
+
+    palette = dict(c)
+    palette.update({
+        "mode": mode,
+        "window_bg": bg,
+        "window_fg": fg,
+        "card_bg": card_bg,
+        "card_border": rgba_css(fg, 0.22),
+        "header_border": rgba_css(fg, 0.22),
+        "popover_bg": bg,
+        "popover_border": accent_bg,
+        "btn_bg": btn_bg,
+        "btn_hover_bg": btn_hover_bg,
+        "btn_active_bg": btn_active_bg,
+        "btn_border": rgba_css(fg, 0.38),
+        "btn_hover_border": rgba_css(fg, 0.55),
+        "btn_disabled_bg": btn_disabled_bg,
+        "btn_disabled_fg": rgba_css(fg, 0.45),
+        "btn_disabled_border": rgba_css(fg, 0.18),
+        "entry_bg": entry_bg,
+        "entry_border": rgba_css(fg, 0.34),
+        "accent_bg": accent_bg,
+        "accent_fg": accent_fg,
+        "accent_hover_bg": mix_hex(accent_bg, accent_fg, 12),
+        "destructive_bg": destructive_bg,
+        "destructive_fg": destructive_fg,
+        "destructive_hover_bg": mix_hex(destructive_bg, destructive_fg, 12),
+        "log_err_fg": ensure_contrast(c["red"], entry_bg, contrast_fg(entry_bg, bg, fg)),
+    })
+
+    for kind, sem_key in (("success", "green"), ("warning", "yellow"), ("error", "red"), ("accent", "accent")):
+        sem = c[sem_key]
+        b_bg = mix_hex(card_bg, sem, 16)
+        b_border = mix_hex(card_bg, sem, 58)
+        b_fg = ensure_contrast(sem, b_bg, contrast_fg(b_bg, bg, fg))
+        palette[f"badge_{kind}_bg"] = b_bg
+        palette[f"badge_{kind}_border"] = b_border
+        palette[f"badge_{kind}_fg"] = b_fg
+
+    m_bg = mix_hex(bg, fg, 6)
+    palette["badge_muted_bg"] = m_bg
+    palette["badge_muted_border"] = rgba_css(fg, 0.28)
+    palette["badge_muted_fg"] = ensure_contrast(mix_hex(bg, fg, 70), m_bg, contrast_fg(m_bg, bg, fg))
+    return palette
 
 
 def theme():
-    """-> (name, colors dict, monospace font) of the current Omarchy theme (or Nones)."""
+    """-> (name, resolved palette dict, theme dir Path) of current Omarchy theme, or (None, {}, None)."""
     for d in THEME_DIRS:
-        f = d / "theme" / "colors.toml"
+        tdir = d / "theme"
+        f = tdir / "colors.toml"
         try:
-            colors = tomllib.loads(f.read_text())
+            raw = parse_colors_toml(f.read_text())
         except (OSError, ValueError):
             continue
         try:
             name = (d / "theme.name").read_text().strip()
         except OSError:
             name = d.name
-        return name, colors, None
+        return name, resolve_palette(raw, theme_dir=tdir), tdir
     return None, {}, None
 
 
@@ -287,37 +583,126 @@ def mono_font():
     return out.split(",")[0].strip() if rc == 0 and out.strip() else "monospace"
 
 
-def theme_css(colors, font):
-    c = {k: v for k, v in colors.items() if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{3,8}", v)}
-    bg = c.get("background")
-    css = [f'window, dialog, popover, toast {{ font-family: "{font}", monospace; }}',
-           "button, .card, entry, row.entry, toast, list.boxed-list { border-radius: 4px; }",
-           ".omvm-state { font-weight: bold; }",
-           "button:disabled { opacity: 0.4; }",
-           "button:disabled.suggested-action, button:disabled.destructive-action {"
-           " background: alpha(currentColor, 0.08); color: alpha(currentColor, 0.5); }",
-           "textview.omvm-log, textview.omvm-log text { font-size: 0.9em; }"]
-    if not bg:
-        return "\n".join(css)
-    pick = lambda *ks: next((c[k] for k in ks if k in c), bg)  # noqa: E731
+def hypr_rounding(run_fn=None):
+    """Query Hyprland decoration:rounding; default 0px (Omarchy sharp corners)."""
+    runner = run_fn if run_fn is not None else run_sync
+    rc, out, _ = runner(["hyprctl", "-j", "getoption", "decoration:rounding"], 2)
+    if rc == 0 and out.strip():
+        try:
+            r = int(json.loads(out).get("int", 0))
+            return max(0, min(r, 24))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return 0
+
+
+def theme_css(colors, font, rounding=None, theme_dir=None):
+    """Generate flat, high-contrast Omarchy GTK4/libadwaita CSS."""
+    p = resolve_palette(colors, theme_dir=theme_dir)
+    r = hypr_rounding() if rounding is None else max(0, min(int(rounding), 24))
+    fg = p["window_fg"]
     named = {
-        "accent": pick("accent", "blue"), "accent_bg": pick("accent", "blue"), "accent_fg": pick("darker_background", "background"),
-        "window_bg": bg, "window_fg": pick("foreground"),
-        "view_bg": pick("dark_background", "background"), "view_fg": pick("foreground"),
-        "headerbar_bg": pick("dark_background", "background"), "headerbar_fg": pick("foreground"),
-        "headerbar_backdrop": pick("dark_background", "background"),
-        "card_bg": pick("lighter_background", "selection"), "card_fg": pick("foreground"),
-        "dialog_bg": pick("lighter_background", "background"), "dialog_fg": pick("foreground"),
-        "popover_bg": pick("lighter_background", "background"), "popover_fg": pick("foreground"),
-        "sidebar_bg": pick("dark_background", "background"),
-        "destructive": pick("red"), "destructive_bg": pick("red"), "destructive_fg": pick("darker_background", "background"),
-        "success": pick("green"), "success_bg": pick("green"), "success_fg": pick("darker_background", "background"),
-        "warning": pick("yellow"), "warning_bg": pick("yellow"), "warning_fg": pick("darker_background", "background"),
-        "error": pick("red"), "error_bg": pick("red"), "error_fg": pick("darker_background", "background"),
+        "accent": p["accent_bg"], "accent_bg": p["accent_bg"], "accent_fg": p["accent_fg"],
+        "window_bg": p["window_bg"], "window_fg": fg,
+        "view_bg": p["entry_bg"], "view_fg": fg,
+        "headerbar_bg": p["window_bg"], "headerbar_fg": fg, "headerbar_backdrop": p["window_bg"],
+        "card_bg": p["card_bg"], "card_fg": fg,
+        "dialog_bg": p["popover_bg"], "dialog_fg": fg,
+        "popover_bg": p["popover_bg"], "popover_fg": fg,
+        "sidebar_bg": p["window_bg"],
+        "destructive": p["destructive_bg"], "destructive_bg": p["destructive_bg"], "destructive_fg": p["destructive_fg"],
+        "success": p["badge_success_fg"], "success_bg": p["badge_success_bg"], "success_fg": p["badge_success_fg"],
+        "warning": p["badge_warning_fg"], "warning_bg": p["badge_warning_bg"], "warning_fg": p["badge_warning_fg"],
+        "error": p["log_err_fg"], "error_bg": p["badge_error_bg"], "error_fg": p["badge_error_fg"],
     }
-    # libadwaita >= 1.6 reads CSS variables; older releases read the @define-color names
-    css.insert(0, ":root { " + " ".join(f"--{k.replace('_', '-')}-color: {v};" for k, v in named.items()) + " }")
-    css[1:1] = [f"@define-color {k}_color {v};" for k, v in named.items()]
+    css = [
+        ":root { " + " ".join(f"--{k.replace('_', '-')}-color: {v};" for k, v in named.items()) + " }",
+        *[f"@define-color {k}_color {v};" for k, v in named.items()],
+        f'window, dialog, alertdialog, popover, toast {{ font-family: "{font}", monospace; }}',
+        f"window, .background {{ background: {p['window_bg']}; color: {fg}; }}",
+        (f"headerbar {{ background: {p['window_bg']}; color: {fg}; "
+         f"border-bottom: 1px solid {p['header_border']}; box-shadow: none; "
+         "min-height: 44px; padding: 4px 10px; }"),
+        f"headerbar:backdrop {{ background: {p['window_bg']}; color: {fg}; box-shadow: none; }}",
+        (f".omvm-card {{ background: {p['card_bg']}; color: {fg}; "
+         f"border: 1px solid {p['card_border']}; border-radius: {r}px; "
+         "box-shadow: none; padding: 8px 10px; }"),
+        ".omvm-card-title { font-weight: bold; font-size: 1.02em; }",
+        f".omvm-muted {{ color: {rgba_css(fg, 0.72)}; font-size: 0.90em; }}",
+        f".omvm-sep-detail {{ color: {rgba_css(fg, 0.85)}; font-size: 0.86em; }}",
+        (f"popover > contents {{ "
+         f"background: {p['popover_bg']}; color: {fg}; "
+         f"border: 2px solid {p['popover_border']}; border-radius: {r}px; box-shadow: none; }}"),
+        (f"dialog-host > dialog.alert sheet, dialog.alert sheet {{ "
+         f"background: {p['popover_bg']}; color: {fg}; "
+         f"border: 2px solid {p['popover_border']}; border-radius: {r}px; "
+         "box-shadow: none; outline: none; }"),
+        (f"dialog.alert .response-area > button {{ "
+         f"background: {p['btn_bg']}; color: {fg}; "
+         f"border: 1px solid {p['btn_border']}; border-radius: {r}px; "
+         "box-shadow: none; padding: 6px 12px; min-height: 30px; }"),
+        (f"dialog.alert .response-area > button:hover {{ "
+         f"background: {p['btn_hover_bg']}; border-color: {p['btn_hover_border']}; }}"),
+        (f"dialog.alert .response-area > button:active {{ "
+         f"background: {p['btn_active_bg']}; }}"),
+        (f"dialog.alert .response-area > button.suggested {{ "
+         f"background: {p['accent_bg']}; color: {p['accent_fg']}; "
+         f"border: 1px solid {p['accent_bg']}; font-weight: bold; }}"),
+        (f"dialog.alert .response-area > button.suggested:hover {{ "
+         f"background: {p['accent_hover_bg']}; border-color: {p['accent_hover_bg']}; }}"),
+        (f"dialog.alert .response-area > button.destructive {{ "
+         f"background: {p['destructive_bg']}; color: {p['destructive_fg']}; "
+         f"border: 1px solid {p['destructive_bg']}; font-weight: bold; }}"),
+        (f"dialog.alert .response-area > button.destructive:hover {{ "
+         f"background: {p['destructive_hover_bg']}; border-color: {p['destructive_hover_bg']}; }}"),
+        (f"toast {{ background: {p['popover_bg']}; color: {fg}; "
+         f"border: 1px solid {p['popover_border']}; border-radius: {r}px; box-shadow: none; }}"),
+        (f"button, headerbar button, headerbar dropdown > button {{ background: {p['btn_bg']}; color: {fg}; "
+         f"border: 1px solid {p['btn_border']}; border-radius: {r}px; "
+         "box-shadow: none; padding: 4px 10px; min-height: 28px; }"),
+        ".omvm-seg button.toggle { padding: 3px 8px; }",
+        ".omvm-power button { padding: 4px 6px; }",
+        f"button:hover, headerbar button:hover, headerbar dropdown > button:hover {{ background: {p['btn_hover_bg']}; border-color: {p['btn_hover_border']}; }}",
+        f"button:active, headerbar button:active {{ background: {p['btn_active_bg']}; }}",
+        ("headerbar windowcontrols > button { padding: 2px; min-height: 24px; min-width: 24px; "
+         "border: 1px solid transparent; background: transparent; }"),
+        f"headerbar windowcontrols > button:hover {{ background: {p['btn_hover_bg']}; border-color: {p['btn_hover_border']}; }}",
+        (f"button.toggle:checked, toggle-group button:checked, button.suggested-action, button.suggested {{ "
+         f"background: {p['accent_bg']}; color: {p['accent_fg']}; "
+         f"border: 1px solid {p['accent_bg']}; font-weight: bold; }}"),
+        (f"button.toggle:checked:hover, toggle-group button:checked:hover, button.suggested-action:hover, button.suggested:hover {{ "
+         f"background: {p['accent_hover_bg']}; border-color: {p['accent_hover_bg']}; }}"),
+        (f"button.destructive-action, button.destructive {{ "
+         f"background: {p['destructive_bg']}; color: {p['destructive_fg']}; "
+         f"border: 1px solid {p['destructive_bg']}; font-weight: bold; }}"),
+        (f"button.destructive-action:hover, button.destructive:hover {{ "
+         f"background: {p['destructive_hover_bg']}; border-color: {p['destructive_hover_bg']}; }}"),
+        ("button:disabled, headerbar button:disabled, button.suggested-action:disabled, "
+         "button.destructive-action:disabled, button.toggle:disabled { opacity: 1.0; filter: none; "
+         f"background: {p['btn_disabled_bg']}; color: {p['btn_disabled_fg']}; "
+         f"border: 1px solid {p['btn_disabled_border']}; box-shadow: none; }}"),
+        ("button.toggle:checked:disabled { opacity: 1.0; filter: none; "
+         f"background: {mix_hex(p['window_bg'], p['accent_bg'], 14)}; color: {p['btn_disabled_fg']}; "
+         f"border: 1px solid {mix_hex(p['window_bg'], p['accent_bg'], 48)}; font-weight: bold; }}"),
+        f"button:disabled label, button:disabled image {{ opacity: 1.0; filter: none; color: {p['btn_disabled_fg']}; }}",
+        (f"entry, dropdown > button {{ background: {p['entry_bg']}; color: {fg}; "
+         f"border: 1px solid {p['entry_border']}; border-radius: {r}px; "
+         "box-shadow: none; min-height: 28px; }"),
+        f"entry:focus, entry:focus-within {{ border-color: {p['accent_bg']}; box-shadow: none; }}",
+        f"list.omvm-list, list.omvm-list > row {{ background: transparent; border-radius: {r}px; }}",
+        f"list.omvm-list > row {{ padding: 4px 2px; border-bottom: 1px solid {rgba_css(fg, 0.12)}; }}",
+        (f"scrolledwindow.omvm-scroll {{ background: {p['entry_bg']}; "
+         f"border: 1px solid {p['card_border']}; border-radius: {r}px; }}"),
+        "scrolledwindow.omvm-col-scroll { background: transparent; border: none; box-shadow: none; }",
+        f"textview.omvm-log, textview.omvm-log text {{ background: {p['entry_bg']}; color: {fg}; font-size: 0.88em; }}",
+        f".omvm-badge {{ border-radius: {r}px; padding: 2px 8px; font-weight: bold; font-size: 0.86em; }}",
+        f"scrollbar slider {{ background: {p['muted']}; border-radius: {r}px; }}",
+    ]
+    for kind in ("success", "warning", "error", "accent", "muted"):
+        css.append(
+            f".badge-{kind} {{ background: {p[f'badge_{kind}_bg']}; "
+            f"color: {p[f'badge_{kind}_fg']}; border: 1px solid {p[f'badge_{kind}_border']}; }}"
+        )
     return "\n".join(css)
 
 
@@ -347,30 +732,35 @@ def selftest():
 
     print(f"omvm-gui self-test (VM {VM}, omvm {omvm_bin()})")
     check("PATH has /usr/bin", "/usr/bin" in ENV["PATH"].split(":"), ENV["PATH"])
+    on_linux = sys.platform.startswith("linux")
     rc, out, err = run_sync([omvm_bin(), "help"], 10)
     feats = parse_features(out)
-    check("omvm help", rc == 0 and "mode" in feats, f"rc {rc}, {len(feats)} commands")
+    check("omvm help", rc == 0 and "mode" in feats,
+          f"rc {rc}, {len(feats)} commands" + (f" ({last_line(err)})" if rc and not on_linux else ""),
+          required=on_linux)
     check("omvm power verbs", {"restart", "pause", "resume"} <= feats,
           "start|stop|restart|pause|resume listed" if {"restart", "pause", "resume"} <= feats else
-          "missing: update bin/omvm")
+          ("missing: update bin/omvm" if rc == 0 else "skipped (omvm help failed)"),
+          required=on_linux)
+
+    has_virsh = bool(shutil.which("virsh", path=ENV["PATH"]))
+    vm_defined = has_virsh and VM in domains()
     rc, out, err = run_sync(VIRSH + ["domstate", VM], 10)
     st = parse_state(rc, out)
-    check("virsh domstate", st in STATES, f"{st}" + (f" ({last_line(err)})" if rc else ""))
+    check("virsh domstate", st in STATES, f"{st}" + (f" ({last_line(err)})" if rc else ""),
+          required=vm_defined)
     rc, out, err = run_sync([omvm_bin(), "mode", VM], 20)
-    check("omvm mode", parse_mode(rc, out) is not None, parse_mode(rc, out) or last_line(err, out))
+    check("omvm mode", parse_mode(rc, out) is not None, parse_mode(rc, out) or last_line(err, out),
+          required=vm_defined)
     rc, out, err = run_sync([omvm_bin(), "perf"], 10)
     pv, pst = parse_perf(rc, out)
     check("omvm perf", pv is not None, f"{pv} ({pst})" if pv else pst, required=False)
     check("parse perf", parse_perf(0, "ac\n  governor schedutil, power battery, local VMs: none\n")[0] == "ac"
           and parse_perf(1, "")[0] is None, "setting + status, error -> None")
     rc, out, err = run_sync(["systemctl", "--user", "is-active", WATCHDOG], 10)
-    check("watchdog", rc in (0, 3), f"{WATCHDOG} {out or '?'}")
-    for name, conf, port, unit in HOSTS:
-        cl = paired_clients(conf)
-        check(f"paired clients {name}", cl is not None, f"{len(cl)} ({conf.name}/sunshine_state.json)"
-              if cl is not None else "unreadable", required=False)
-        rc, out, _ = run_sync(["systemctl", "--user", "is-active", unit], 10)
-        check(f"sunshine {name}", rc in (0, 3), out or "?", required=False)
+    wd_ok, wd_detail = parse_watchdog(rc, out, err)
+    check("watchdog", wd_ok, f"{WATCHDOG} {wd_detail}",
+          required=vm_defined and bool(shutil.which("systemctl", path=ENV["PATH"])))
     rc, out, err = run_sync(["lsusb"], 10)
     devs, note = parse_lsusb(rc, out)
     check("lsusb", rc != 127, f"{len(devs)} devices" + (f", '{note}'" if note else ""), required=False)
@@ -381,26 +771,69 @@ def selftest():
     check("parse state error", parse_state(1, "error: failed") == "unknown", "virsh error -> unknown")
     check("parse features", {"start", "stop", "restart", "show"} <= parse_features(
         "  omvm start|stop|restart|pause|resume NAME\n  omvm show [NAME]\n"), "a|b|c verbs")
-    rc, out, err = run_sync(["tailscale", "ip", "-4"], 10)
-    check("tailscale ip", rc == 0, out.split()[0] if rc == 0 and out else last_line(err), required=False)
-    name, colors, _ = theme()
-    css = theme_css(colors, mono_font())
-    check("Omarchy theme", bool(colors.get("background")), f"{name}, accent {colors.get('accent')}, font {mono_font()}",
+
+    # SEP / Apple Services probe (read-only, zero sudo prompt)
+    sep = probe_sep(VM)
+    check("SEP status", sep["action"] != "error" and sep["tier"] in ("basic", "apple-services"),
+          f"tier={sep['tier']}, action={sep['action']} ({sep['subtitle']})", required=on_linux)
+
+    # Zero legacy streaming references in omvm-gui
+    self_text = SELF.read_text()
+    legacy_pat = re.compile("moon" + "light|sun" + "shine|paired_" + "clients", re.I)
+    check("no legacy streaming code", not legacy_pat.search(self_text), "clean")
+
+    # Theme palette & WCAG contrast checks across dark, light, and flat-bg palettes
+    rep_palettes = {
+        "dark (tokyo-night)": {"mode": "dark", "background": "#1a1b26", "foreground": "#a9b1d6",
+                               "accent": "#7aa2f7", "red": "#f7768e", "green": "#9ece6a", "yellow": "#e0af68"},
+        "light (white)": {"mode": "light", "background": "#ffffff", "foreground": "#000000",
+                          "accent": "#6e6e6e", "red": "#2a2a2a", "green": "#3a3a3a", "yellow": "#4a4a4a",
+                          "lighter_background": "#c0c0c0"},
+        "light (catppuccin-latte)": {"mode": "light", "background": "#eff1f5", "foreground": "#4c4f69",
+                                     "accent": "#1e66f5", "red": "#d20f39", "green": "#40a02b", "yellow": "#df8e1d"},
+        "flat-bg (solitude)": {"mode": "dark", "background": "#101315", "foreground": "#cacccc",
+                               "accent": "#798186", "red": "#565d60", "green": "#9fa5a9", "yellow": "#d9dbdc",
+                               "lighter_background": "#101315"},
+    }
+    min_ratio = 99.0
+    distinct_cards = True
+    generated_css = []
+    for pname, raw in rep_palettes.items():
+        pal = resolve_palette(raw)
+        if pal["card_bg"] == pal["window_bg"]:
+            distinct_cards = False
+        ratios = [
+            contrast_ratio(pal["accent_bg"], pal["accent_fg"]),
+            contrast_ratio(pal["destructive_bg"], pal["destructive_fg"]),
+            *(contrast_ratio(pal[f"badge_{k}_bg"], pal[f"badge_{k}_fg"])
+              for k in ("success", "warning", "error", "accent", "muted")),
+        ]
+        min_ratio = min(min_ratio, *ratios)
+        generated_css.append((pname, theme_css(pal, "monospace", rounding=0)))
+    check("theme contrast & cards", min_ratio >= 4.5 and distinct_cards,
+          f"min contrast {min_ratio:.2f}:1 across {len(rep_palettes)} palettes, card != window bg")
+
+    name, colors, tdir = theme()
+    font = mono_font()
+    css = theme_css(colors, font, theme_dir=tdir)
+    check("Omarchy theme", bool(colors.get("background")),
+          f"{name}, accent {colors.get('accent')}, font {font}" if colors else "none active (using default)",
           required=False)
     try:
         import gi
         gi.require_version("Gtk", "4.0")
         gi.require_version("Adw", "1")
         from gi.repository import Adw, Gtk  # noqa: F401
-        errors = []
-        prov = Gtk.CssProvider()
-        prov.connect("parsing-error", lambda _p, _s, e: errors.append(e.message))
-        prov.load_from_string(css)
         check("GTK4 + libadwaita", True, f"Gtk {Gtk.get_major_version()}.{Gtk.get_minor_version()}, "
               f"Adw {Adw.get_major_version()}.{Adw.get_minor_version()}")
+        errors = []
+        for pname, pcss in [("active", css), *generated_css]:
+            prov = Gtk.CssProvider()
+            prov.connect("parsing-error", lambda _p, _s, e, pn=pname: errors.append(f"{pn}: {e.message}"))
+            prov.load_from_string(pcss)
         check("theme CSS parses", not errors, "; ".join(errors[:3]) or f"{len(css)} bytes")
     except (ImportError, ValueError) as e:
-        check("GTK4 + libadwaita", False, str(e))
+        check("GTK4 + libadwaita", False, f"{e} (optional outside Omarchy)", required=False)
     print("self-test " + ("passed" if not fails else f"failed ({fails})"))
     return 1 if fails else 0
 
@@ -417,11 +850,55 @@ def main_gui():
                  "  sudo pacman -S --needed python-gobject gtk4 libadwaita\n"
                  "The omvm CLI works without them.")
 
-    def busy_child(text):
+    def busy_child(text="", *, compact=False, max_width_chars=8):
+        if compact or not text:
+            box = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            box.append(Adw.Spinner())
+            return box
         box = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
         box.append(Adw.Spinner())
-        box.append(Gtk.Label(label=text))
+        box.append(Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END,
+                             max_width_chars=max_width_chars))
         return box
+
+    class SegmentedControl(Gtk.Box):
+        """Flat Omarchy segmented toggle row backed by grouped Gtk.ToggleButtons."""
+
+        def __init__(self, items, on_change):
+            super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER,
+                             css_classes=["omvm-seg"])
+            self.buttons = {}
+            self._active = None
+            self._guard = False
+            first = None
+            for name, label in items:
+                btn = Gtk.ToggleButton(label=label, css_classes=["toggle"])
+                if first is None:
+                    first = btn
+                else:
+                    btn.set_group(first)
+                btn.connect("toggled", self._on_toggled, name, on_change)
+                self.append(btn)
+                self.buttons[name] = btn
+
+        def _on_toggled(self, btn, name, on_change):
+            if not btn.get_active() or self._guard:
+                return
+            self._active = name
+            on_change(name)
+
+        def get_active_name(self):
+            return self._active
+
+        def set_active_name(self, name):
+            self._guard = True
+            self._active = name
+            if name in self.buttons:
+                self.buttons[name].set_active(True)
+            else:
+                for btn in self.buttons.values():
+                    btn.set_active(False)
+            self._guard = False
 
     class Window(Adw.ApplicationWindow):
         def __init__(self, app):
@@ -429,15 +906,21 @@ def main_gui():
             self.features = set()
             self.state = None          # libvirt domstate
             self.mode = None           # local | remote
-            self.action = None         # verb of the power/mode action in progress
-            self.action_text = ""      # what the state row says meanwhile, e.g. "Stopping…"
-            self.busy_btn = None       # (button, label) showing a spinner
+            self.tier = None           # basic | apple-services
+            self.sep_info = None       # latest probe_sep dict
+            self.action = None         # verb of the lifecycle action in progress
+            self.action_text = ""      # what the state badge says meanwhile
+            self._action_btn = None    # button owned by the lifecycle action
+            self.opening = False       # True while open_desktop (`omvm show`) is running
+            self._btn_orig = {}        # btn -> (orig_label, orig_child, orig_tooltip)
             self._setting_mode = False
             self._poll_src = None
             self._polling = False
+            self._watchdog = "?"
 
             self.toasts = Adw.ToastOverlay()
             view = Adw.ToolbarView()
+
             header = Adw.HeaderBar()
             self.wtitle = Adw.WindowTitle(title="macOS VM", subtitle=VM)
             header.set_title_widget(self.wtitle)
@@ -446,7 +929,7 @@ def main_gui():
             names = domains()
             if VM not in names:
                 names.insert(0, VM)
-            if len(names) > 1:  # switch VM: the window is built around one name, so start over with it
+            if len(names) > 1:  # switch VM: window state is bound to one name
                 self.vm_pick = Gtk.DropDown.new_from_strings(names)
                 self.vm_pick.set_selected(names.index(VM))
                 self.vm_pick.set_tooltip_text("Which VM this window controls")
@@ -457,23 +940,60 @@ def main_gui():
             header.pack_end(refresh)
             view.add_top_bar(header)
 
-            page = Adw.PreferencesPage()
-            for g in (self.build_vm(), self.build_display(), self.build_moonlight(),
-                      self.build_usb(), self.build_shares(), self.build_log()):
-                page.add(g)
-            view.set_content(page)
+            # 2-column flat Omarchy layout filling 875x600 without overflowing at larger fonts
+            root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True,
+                           margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, hexpand=True)
+            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, hexpand=True)
+
+            left.append(self.build_vm())
+            left.append(self.build_display())
+            left.append(self.build_sep())
+
+            right.append(self.build_usb())
+            right.append(self.build_shares())
+            right.append(self.build_log())
+
+            left_scroll = Gtk.ScrolledWindow(
+                hscrollbar_policy=Gtk.PolicyType.NEVER,
+                vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                propagate_natural_height=False,
+                min_content_width=410,
+                hexpand=True,
+                vexpand=True,
+                child=left,
+                css_classes=["omvm-col-scroll"],
+            )
+            root.append(left_scroll)
+            root.append(right)
+
+            view.set_content(root)
             self.toasts.set_child(view)
             self.set_content(self.toasts)
 
             keys = Gtk.ShortcutController(scope=Gtk.ShortcutScope.MANAGED)
             for accel, fn in (("Escape", lambda: self.close()), ("<Control>w", lambda: self.close()),
                               ("<Control>q", lambda: self.close()),
-                              ("<Control>r", lambda: self.refresh_all(log=True)), ("F5", lambda: self.refresh_all(log=True))):
+                              ("<Control>r", lambda: self.refresh_all(log=True)),
+                              ("F5", lambda: self.refresh_all(log=True))):
                 keys.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(accel),
                                                action=Gtk.CallbackAction.new(lambda *_a, f=fn: (f(), True)[1])))
             self.add_controller(keys)
 
             self.refresh_all(log=True)
+
+        def make_card(self, title, subtitle_widget=None, header_end=None, vexpand=False):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                           css_classes=["omvm-card"], hexpand=True, vexpand=vexpand)
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            ttl = Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["omvm-card-title"])
+            head.append(ttl)
+            if subtitle_widget is not None:
+                head.append(subtitle_widget)
+            if header_end is not None:
+                head.append(header_end)
+            card.append(head)
+            return card
 
         # ---------------------------------------------------------- runner
         def run(self, argv, label=None, done=None, timeout=120, log=True, ok=(0,), quiet=False):
@@ -499,7 +1019,7 @@ def main_gui():
 
         def set_busy(self, d):
             self.busy = getattr(self, "busy", 0) + d
-            self.spinner.set_visible(self.busy > 0 or self.action is not None)
+            self.spinner.set_visible(self.busy > 0 or self.action is not None or self.opening)
 
         def log(self, cmd, out="", rc=0, label=None):
             buf = self.logview.get_buffer()
@@ -520,18 +1040,24 @@ def main_gui():
                 t.connect("button-clicked", lambda *_: action[1]())
             self.toasts.add_toast(t)
 
-        def button_busy(self, btn, text):
-            self.button_idle()
-            self.busy_btn = (btn, btn.get_label())
-            btn.set_child(busy_child(text))
+        def set_button_busy(self, btn, text, *, compact=False, max_width_chars=8):
+            if btn not in self._btn_orig:
+                self._btn_orig[btn] = (btn.get_label(), btn.get_child(), btn.get_tooltip_text())
+            btn.set_child(busy_child(text, compact=compact, max_width_chars=max_width_chars))
+            if compact and text:
+                btn.set_tooltip_text(text)
             btn.set_sensitive(False)
 
-        def button_idle(self):
-            if self.busy_btn:
-                btn, label = self.busy_btn
-                btn.set_label(label)
-                btn.set_sensitive(True)
-                self.busy_btn = None
+        def restore_button(self, btn):
+            orig = self._btn_orig.pop(btn, None)
+            if orig is None:
+                return
+            orig_label, orig_child, orig_tip = orig
+            if orig_label is not None:
+                btn.set_label(orig_label)
+            else:
+                btn.set_child(orig_child)
+            btn.set_tooltip_text(orig_tip)
 
         def switch_vm(self, name):
             if name != VM:
@@ -540,32 +1066,35 @@ def main_gui():
 
         # ---------------------------------------------------------- 1. VM
         def build_vm(self):
-            g = Adw.PreferencesGroup(title="VM", description=f"libvirt domain “{VM}” (qemu:///session)")
-            self.status_row = Adw.ActionRow(title="State", subtitle="…")
+            self.watchdog_label = Gtk.Label(label=f"{VM} · watchdog …", xalign=1, css_classes=["omvm-muted"])
+            card = self.make_card("VM", subtitle_widget=self.watchdog_label)
+
+            status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            status_row.append(Gtk.Label(label="State", xalign=0))
             self.state_spinner = Adw.Spinner(visible=False)
-            self.state_label = Gtk.Label(label="…", css_classes=["omvm-state"])
-            self.status_row.add_suffix(self.state_spinner)
-            self.status_row.add_suffix(self.state_label)
-            g.add(self.status_row)
-
-            row = Adw.ActionRow(title="Power")
-            box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
-            self.btn = {}
-            for verb, label, css in (("start", "Start", ["suggested-action"]), ("pause", "Pause", []),
-                                     ("stop", "Stop", ["destructive-action"]), ("restart", "Restart", [])):
-                b = Gtk.Button(label=label, css_classes=css, sensitive=False)
-                b.connect("clicked", lambda _b, v=verb: self.on_power(v))
-                box.append(b)
-                self.btn[verb] = b
-            row.add_suffix(box)
-            g.add(row)
-
-            desk = Adw.ActionRow(title="Open desktop", subtitle="local: focus its window · remote: VNC viewer")
-            self.btn_open = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+            self.state_label = Gtk.Label(label="…", css_classes=["omvm-badge", "badge-muted"])
+            status_row.append(self.state_spinner)
+            status_row.append(self.state_label)
+            status_row.append(Gtk.Box(hexpand=True))
+            self.btn_open = Gtk.Button(label="Open Desktop", css_classes=["suggested-action"],
+                                       tooltip_text="local: focus window · remote: open VNC viewer")
             self.btn_open.connect("clicked", lambda *_: self.open_desktop())
-            desk.add_suffix(self.btn_open)
-            g.add(desk)
-            return g
+            status_row.append(self.btn_open)
+            card.append(status_row)
+
+            power_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True,
+                                css_classes=["omvm-power"])
+            self.btn = {}
+            for verb, label, css in (("start", "Start", ["suggested-action"]),
+                                     ("pause", "Pause", []),
+                                     ("stop", "Stop", ["destructive-action"]),
+                                     ("restart", "Restart", [])):
+                b = Gtk.Button(label=label, css_classes=css, sensitive=False, hexpand=True)
+                b.connect("clicked", lambda _b, v=verb: self.on_power(v))
+                power_row.append(b)
+                self.btn[verb] = b
+            card.append(power_row)
+            return card
 
         def schedule_poll(self, seconds=None):
             if self._poll_src:
@@ -590,35 +1119,56 @@ def main_gui():
             self.render_state()
             self.schedule_poll()
 
+        def update_header_subtitle(self):
+            label, _ = STATES.get(self.state, (self.state or "…", "muted"))
+            state_txt = (self.action_text if self.action else label).lower()
+            mode_txt = self.mode or "…"
+            tier_txt = self.tier or "…"
+            self.wtitle.set_subtitle(f"{VM} · {state_txt} · {mode_txt} · {tier_txt}")
+
         def render_state(self):
-            label, css = STATES.get(self.state, (self.state or "…", "error"))
+            label, kind = STATES.get(self.state, (self.state or "…", "error"))
             if self.action:
-                label, css = self.action_text, "accent"
+                label, kind = self.action_text, "accent"
             self.state_label.set_label(label)
-            self.state_label.set_css_classes(["omvm-state", css])
+            self.state_label.set_css_classes(["omvm-badge", f"badge-{kind}"])
             self.state_spinner.set_visible(self.action is not None)
-            self.spinner.set_visible(self.action is not None or getattr(self, "busy", 0) > 0)
-            self.wtitle.set_subtitle(f"{VM} · {label.lower()}" + (f" · {self.mode}" if self.mode else ""))
+            self.spinner.set_visible(self.action is not None or self.opening or getattr(self, "busy", 0) > 0)
+            self.update_header_subtitle()
+
             s, idle = self.state, self.action is None
             on = s in ("running", "paused", "pmsuspended", "blocked")
-            self.btn["start"].set_sensitive(idle and s in ("shut off", "crashed"))
-            if not (self.busy_btn and self.busy_btn[0] is self.btn["pause"]):
+            self.btn["start"].set_sensitive(
+                idle and s in ("shut off", "crashed") and self.btn["start"] not in self._btn_orig
+            )
+            if self.btn["pause"] not in self._btn_orig:
                 self.btn["pause"].set_label("Resume" if s == "paused" else "Pause")
-            self.btn["pause"].set_sensitive(idle and s in ("running", "paused"))
-            self.btn["stop"].set_sensitive(idle and on)
-            self.btn["restart"].set_sensitive(idle and on)
+            self.btn["pause"].set_sensitive(
+                idle and s in ("running", "paused") and self.btn["pause"] not in self._btn_orig
+            )
+            self.btn["stop"].set_sensitive(idle and on and self.btn["stop"] not in self._btn_orig)
+            self.btn["restart"].set_sensitive(idle and on and self.btn["restart"] not in self._btn_orig)
             self.mode_group.set_sensitive(idle and self.mode is not None and s in ("running", "shut off", "crashed"))
-            self.res_row.set_sensitive(idle and self.mode == "remote" and s == "running")
-            self.btn_open.set_sensitive(idle and s != "in shutdown")
-            if self.busy_btn and self.busy_btn[0] in self.btn.values():
-                self.busy_btn[0].set_sensitive(False)
+            res_ready = idle and self.mode == "remote" and s == "running"
+            self.res_entry.set_sensitive(res_ready)
+            self.res_apply_btn.set_sensitive(res_ready)
+            self.btn_open.set_sensitive(
+                idle and not self.opening and s != "in shutdown" and self.btn_open not in self._btn_orig
+            )
+            if self.sep_info:
+                act = self.sep_info["action"]
+                self.sep_btn.set_sensitive(
+                    idle
+                    and s != "in shutdown"
+                    and self.sep_info.get("actionable") is True
+                    and not (act in ("enroll", "import") and sep_tool_missing())
+                    and self.sep_btn not in self._btn_orig
+                )
 
-        def update_subtitle(self, watchdog=None):
+        def update_watchdog_label(self, watchdog=None):
             if watchdog is not None:
                 self._watchdog = watchdog
-            parts = [f"{self.mode} mode" if self.mode else "mode unknown",
-                     f"watchdog {getattr(self, '_watchdog', '?')}"]
-            self.status_row.set_subtitle(" · ".join(parts))
+            self.watchdog_label.set_label(f"{VM} · watchdog {self._watchdog}")
 
         def on_power(self, verb):
             if verb == "pause" and self.state == "paused":
@@ -642,8 +1192,7 @@ def main_gui():
 
             def finished(rc, out, err):
                 if rc == 0:
-                    msg = f"{VM}: {done_text.lower()}"
-                    self.toast(msg)
+                    self.toast(f"{VM}: {done_text.lower()}")
                     if long_:
                         notify(f"macOS VM {done_text.lower()}", last_line(out))
                 else:
@@ -665,28 +1214,42 @@ def main_gui():
 
         def begin_action(self, verb, btn, text):
             self.action, self.action_text = verb, text
+            if self._action_btn and self._action_btn is not btn:
+                self.restore_button(self._action_btn)
+            self._action_btn = btn
             if btn:
-                self.button_busy(btn, text)
+                compact = btn in self.btn.values()
+                self.set_button_busy(btn, text, compact=compact, max_width_chars=14)
             self.render_state()
             self.schedule_poll(2)
 
-        def end_action(self):
+        def end_action(self, refresh_sep=True):
             self.action = None
-            self.button_idle()
+            if self._action_btn:
+                self.restore_button(self._action_btn)
+                self._action_btn = None
             self.render_state()
             self.poll_state()
             self.refresh_watchdog()
+            if refresh_sep:
+                self.refresh_sep(log=False)
 
         def refresh_watchdog(self):
             self.run(["systemctl", "--user", "is-active", WATCHDOG], log=False, quiet=True, timeout=10,
-                     done=lambda rc, out, err: self.update_subtitle(out.strip() or "?"))
+                     done=lambda rc, out, err: self.update_watchdog_label(
+                         "not installed" if rc == 4 else (out.strip() or "?")))
 
         def open_desktop(self):
             if "show" in self.features:
-                self.button_busy(self.btn_open, "Opening…")
+                if self.opening:
+                    return
+                self.opening = True
+                self.set_button_busy(self.btn_open, "Opening…", max_width_chars=8)
+                self.render_state()
 
                 def shown(rc, out, err):
-                    self.button_idle()
+                    self.opening = False
+                    self.restore_button(self.btn_open)
                     self.render_state()
                     if rc != 0:
                         self.toast(f"Open failed: {last_line(err, out) or rc}")
@@ -712,64 +1275,76 @@ def main_gui():
                     self.toast(f"Open failed: {e}")
             self.run(VIRSH + ["vncdisplay", VM], done=got_port, log=False)
 
-        # ---------------------------------------------------------- 2. display
+        # ---------------------------------------------------------- 2. Display
         def build_display(self):
-            g = Adw.PreferencesGroup(title="Display")
-            row = Adw.ActionRow(title="Mode", subtitle="local: 120 Hz window here · remote: VNC + Moonlight "
-                                                        "· switching restarts the VM")
-            self.mode_group = Adw.ToggleGroup(valign=Gtk.Align.CENTER, sensitive=False)
-            self.mode_group.add(Adw.Toggle(name="local", label="Local"))
-            self.mode_group.add(Adw.Toggle(name="remote", label="Remote"))
-            self.mode_group.connect("notify::active-name", self.on_mode_toggled)
-            row.add_suffix(self.mode_group)
-            g.add(row)
+            self.display_status_label = Gtk.Label(label="local · native · remote · VNC", xalign=1,
+                                                  css_classes=["omvm-muted"])
+            card = self.make_card("Display", subtitle_widget=self.display_status_label)
 
-            self.perf_row = Adw.ActionRow(title="CPU performance (local mode)",
-                                          subtitle="less pointer lag, more power")
-            self.perf_group = Adw.ToggleGroup(valign=Gtk.Align.CENTER, sensitive=False, homogeneous=False)
-            for name, label in PERF.items():
-                self.perf_group.add(Adw.Toggle(name=name, label=label))
-            self.perf_group.connect("notify::active-name", self.on_perf_toggled)
+            mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            mode_lbl = Gtk.Label(label="Mode", xalign=0, hexpand=True,
+                                 tooltip_text="local: native window · remote: VNC viewer · switching restarts VM")
+            self.mode_group = SegmentedControl([("local", "Local"), ("remote", "Remote")], self.on_mode_toggled)
+            self.mode_group.set_sensitive(False)
+            mode_row.append(mode_lbl)
+            mode_row.append(self.mode_group)
+            card.append(mode_row)
+
+            perf_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            perf_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+            perf_box.append(Gtk.Label(label="CPU Perf", xalign=0))
+            self.perf_subtitle = Gtk.Label(label="checking…", xalign=0, css_classes=["omvm-muted"],
+                                           ellipsize=Pango.EllipsizeMode.END)
+            perf_box.append(self.perf_subtitle)
+            self.perf_group = SegmentedControl(list(PERF.items()), self.on_perf_toggled)
+            self.perf_group.set_sensitive(False)
             self.perf = None
             self._setting_perf = False
-            self.perf_row.add_suffix(self.perf_group)
-            g.add(self.perf_row)
+            perf_row.append(perf_box)
+            perf_row.append(self.perf_group)
+            card.append(perf_row)
 
-            self.res_row = Adw.EntryRow(title="Resolution (remote mode, WxH e.g. 2560x1440)",
-                                        show_apply_button=True, sensitive=False)
-            self.res_row.connect("apply", self.on_res_apply)
-            g.add(self.res_row)
-            return g
+            res_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            self.res_label = Gtk.Label(label="Resolution (remote mode)", xalign=0, css_classes=["omvm-muted"])
+            res_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.res_entry = Gtk.Entry(placeholder_text="2560x1440", hexpand=True, sensitive=False,
+                                       tooltip_text="Remote VNC mode only: WxH e.g. 2560x1440")
+            self.res_entry.connect("activate", lambda *_: self.on_res_apply())
+            self.res_apply_btn = Gtk.Button(label="Apply", sensitive=False)
+            self.res_apply_btn.connect("clicked", lambda *_: self.on_res_apply())
+            res_row.append(self.res_entry)
+            res_row.append(self.res_apply_btn)
+            res_wrap.append(self.res_label)
+            res_wrap.append(res_row)
+            card.append(res_wrap)
+            return card
 
         def got_mode(self, rc, out, err):
             self.mode = parse_mode(rc, out)
             self._setting_mode = True
-            if self.mode:
-                self.mode_group.set_active_name(self.mode)
+            self.mode_group.set_active_name(self.mode)
             self._setting_mode = False
-            self.update_subtitle()
             self.render_state()
             if self.mode == "remote" and self.state == "running":
                 self.run([omvm_bin(), "res", VM], "Current size", timeout=20,
-                         done=lambda rc, out, err: rc == 0 and out and
-                         self.res_row.set_title(f"Resolution (now {out.split()[0]}; WxH e.g. 2560x1440)"))
+                         done=lambda rrc, rout, _rerr: rrc == 0 and rout and
+                         self.res_label.set_label(f"Resolution (remote · now {rout.split()[0]})"))
+            else:
+                self.res_label.set_label("Resolution (remote mode)")
 
         def got_perf(self, rc, out, err):
             self.perf, status = parse_perf(rc, out)
             self._setting_perf = True
-            if self.perf:
-                self.perf_group.set_active_name(self.perf)
+            self.perf_group.set_active_name(self.perf)
             self._setting_perf = False
             self.perf_group.set_sensitive(self.perf is not None)
-            # "governor performance, power AC, local VMs: macos" -> "now performance · AC"
             m = re.match(r"governor (\S+), power (\S+)", status or "")
-            now = f" · now {m.group(1)} · {m.group(2)}" if m else ""
-            self.perf_row.set_subtitle(f"less pointer lag, more power{now}" if self.perf else f"omvm perf: {status}")
-            self.perf_row.set_tooltip_text("performance CPU governor while a local-mode VM runs: Always, "
-                                           "only on AC power, or Off (omvm perf always|ac|off)")
+            if self.perf:
+                self.perf_subtitle.set_label(f"{m.group(1)} · {m.group(2)}" if m else "local mode")
+            else:
+                self.perf_subtitle.set_label(status or "unavailable")
 
-        def on_perf_toggled(self, group, _pspec):
-            new = group.get_active_name()
+        def on_perf_toggled(self, new):
             if self._setting_perf or not self.perf or new == self.perf:
                 return
             self.perf_group.set_sensitive(False)
@@ -779,13 +1354,12 @@ def main_gui():
                 self.run([omvm_bin(), "perf"], "CPU performance", self.got_perf, timeout=10, log=False)
             self.run([omvm_bin(), "perf", new], f"CPU performance → {PERF[new]}", done, timeout=30)
 
-        def on_mode_toggled(self, group, _pspec):
-            new = group.get_active_name()
+        def on_mode_toggled(self, new):
             if self._setting_mode or not self.mode or new == self.mode:
                 return
             old = self.mode
             self._setting_mode = True
-            group.set_active_name(old)  # until confirmed
+            self.mode_group.set_active_name(old)  # revert visually until confirmed
             self._setting_mode = False
             if self.action:
                 return
@@ -808,8 +1382,8 @@ def main_gui():
                          "This shuts the VM down cleanly and starts it again in the new mode.",
                          "Restart VM", go, destructive=True)
 
-        def on_res_apply(self, row):
-            v = row.get_text().strip()
+        def on_res_apply(self):
+            v = self.res_entry.get_text().strip()
             if not re.fullmatch(r"\d+x\d+", v):
                 self.toast(f"'{v}' is not WxH, e.g. 2560x1440")
                 return
@@ -817,128 +1391,234 @@ def main_gui():
                      done=lambda rc, out, err: self.toast(f"asked macOS for {v}" if rc == 0 else
                                                           f"Resolution failed: {last_line(err, out)}"))
 
-        # ---------------------------------------------------------- 3. moonlight
-        def build_moonlight(self):
-            g = Adw.PreferencesGroup(title="Moonlight", description="Sunshine hosts (add in Moonlight as ADDRESS:PORT)")
-            self.host_rows = []
-            for name, conf, port, unit in HOSTS:
-                r = Adw.ExpanderRow(title=f"{name}  :{port}", subtitle="…")
-                g.add(r)
-                self.host_rows.append((r, name, conf, port, unit, []))
+        # ---------------------------------------------------------- 3. Apple Services (SEP)
+        def build_sep(self):
+            self.sep_badge = Gtk.Label(label="…", css_classes=["omvm-badge", "badge-muted"])
+            card = self.make_card("Apple Services (SEP)", header_end=self.sep_badge)
 
-            pair = Adw.ExpanderRow(title="Pair device", subtitle="enter the PIN Moonlight shows")
-            self.pair_target = Adw.ComboRow(title="Host", model=Gtk.StringList.new(
-                ["Auto (whichever host is waiting)", f"{VM} (:48989)"]))
-            self.pin_row = Adw.EntryRow(title="PIN", input_purpose=Gtk.InputPurpose.DIGITS)
-            self.devname_row = Adw.EntryRow(title="Device name", text="phone")
-            btn_row = Adw.ActionRow()
-            self.btn_pair = Gtk.Button(label="Pair", css_classes=["suggested-action"], valign=Gtk.Align.CENTER)
-            self.btn_pair.connect("clicked", lambda *_: self.pair())
-            self.pin_row.connect("entry-activated", lambda *_: self.pair())
-            btn_row.add_suffix(self.btn_pair)
-            for r in (self.pair_target, self.pin_row, self.devname_row, btn_row):
-                pair.add_row(r)
-            g.add(pair)
-            return g
+            self.sep_subtitle = Gtk.Label(
+                label="Checking host readiness…",
+                xalign=0,
+                wrap=True,
+                lines=2,
+                ellipsize=Pango.EllipsizeMode.END,
+                tooltip_text="Checking host readiness…",
+                css_classes=["omvm-muted"],
+            )
+            card.append(self.sep_subtitle)
 
-        def refresh_moonlight(self, log):
-            def got_ip(rc, out, err):
-                ip = out.split()[0] if rc == 0 and out.strip() else None
-                for r, name, conf, port, unit, kids in self.host_rows:
-                    self.run(["systemctl", "--user", "is-active", unit], log=log, label=f"{name} host", ok=(0, 3),
-                             quiet=True, done=lambda rc, out, err, r=r, ip=ip, port=port: r.set_subtitle(
-                                 (f"{ip}:{port}" if ip else f"address unavailable (port {port})") + f" · sunshine {out.strip() or '?'}"))
-                    for k in kids:
-                        r.remove(k)
-                    kids.clear()
-                    clients = paired_clients(conf)
-                    if log:
-                        self.log(f"paired clients of {name} ({conf}/sunshine_state.json, names only)",
-                                 ", ".join(clients) if clients else "none" if clients is not None else "unreadable")
-                    rows = [Adw.ActionRow(title=c, subtitle="paired client") for c in clients or []] or [
-                        Adw.ActionRow(title="no paired clients" if clients is not None else "no Sunshine config")]
-                    for k in rows:
-                        r.add_row(k)
-                        kids.append(k)
-            self.run(["tailscale", "ip", "-4"], done=got_ip, log=log, label="Tailscale IP", timeout=10, quiet=True)
+            self.sep_checks = Gtk.Label(label="", xalign=0, wrap=True, css_classes=["omvm-sep-detail"])
+            card.append(self.sep_checks)
 
-        def pair(self):
-            pin = self.pin_row.get_text().strip()
-            name = self.devname_row.get_text().strip() or "phone"
-            if not re.fullmatch(r"\d{4}", pin):
-                self.toast("the PIN is the 4 digits Moonlight shows")
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.sep_btn = Gtk.Button(label="Checking…", sensitive=False)
+            self.sep_btn.connect("clicked", lambda *_: self.on_sep_action())
+            btn_row.append(self.sep_btn)
+            card.append(btn_row)
+            return card
+
+        def refresh_sep(self, log=False):
+            self.set_busy(+1)
+
+            def work():
+                try:
+                    info = probe_sep(VM)
+                except Exception as e:  # never leave the card at "Checking…" with the spinner on
+                    info = sep_unavailable(VM, f"{type(e).__name__}: {e}")
+                GLib.idle_add(finish, info)
+
+            def finish(info):
+                self.set_busy(-1)
+                self.got_sep(info, log=log)
+                return False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def got_sep(self, info, log=False):
+            self.sep_info = info
+            self.tier = info["tier"]
+            self.sep_badge.set_label(info["badge_text"])
+            self.sep_badge.set_css_classes(["omvm-badge", f"badge-{info['badge_kind']}"])
+            subtitle = info["subtitle"]
+            if info["action"] in ("enroll", "import") and sep_tool_missing():
+                subtitle = f"{SEP_TOOL} is not installed (omarchy-mac-pkgs) · {subtitle}"
+            self.sep_subtitle.set_label(subtitle)
+            self.sep_subtitle.set_tooltip_text(subtitle)
+            self.sep_checks.set_label(info["details"])
+            self.sep_checks.set_tooltip_text(info["details"])
+            if self.sep_btn in self._btn_orig:
+                _lbl, orig_child, orig_tip = self._btn_orig[self.sep_btn]
+                self._btn_orig[self.sep_btn] = (info["button_label"], orig_child, orig_tip)
+            else:
+                self.sep_btn.set_label(info["button_label"])
+            if log:
+                self.log("SEP readiness probe", f"tier={info['tier']} action={info['action']} ({info['details']})")
+            self.render_state()
+
+        def on_sep_action(self):
+            if not self.sep_info or self.action or self.sep_info.get("actionable") is not True:
                 return
-            argv = [omvm_bin(), "remote"]
-            if self.pair_target.get_selected() == 1:
-                argv += ["-i", VM]
-            argv += ["pin", pin, name]
-            self.button_busy(self.btn_pair, "Pairing…")
+            act = self.sep_info["action"]
+            running = self.state in ("running", "paused", "pmsuspended", "blocked")
+            if act in ("enroll", "import") and sep_tool_missing():
+                self.toast(f"{SEP_TOOL} is not installed: install omarchy-mac-pkgs' omarchy-macos-vm first",
+                           timeout=0)
+                return
+            if act == "disable":
+                body = (f"Stops {VM}, switches it to the basic tier without SEP/FairPlay, and restarts it."
+                        if running else
+                        f"Switches {VM} to the basic tier without SEP, UID1, or FairPlay.")
+                self.confirm("Disable Apple Services (SEP)?", body, "Disable SEP",
+                             lambda: self.switch_tier("basic"), destructive=True)
+            elif act == "enable":
+                body = ("Warning: omvm-uid1-provider blocks laptop suspend/sleep while active.\n\n"
+                        + (f"{VM} will be stopped, switched to apple-services tier, and restarted."
+                           if running else f"{VM} will be configured for the apple-services tier."))
+                self.confirm("Enable Apple Services (SEP)?", body, "Enable SEP",
+                             lambda: self.switch_tier("apple-services"), destructive=False)
+            elif act == "enroll":
+                cmd = f"OMVM_VM={shlex.quote(VM)} {SEP_TOOL} apple-services enable"
+                self.confirm(
+                    "Enroll & Enable Apple Services?",
+                    "Warning: omvm-uid1-provider blocks laptop suspend/sleep once enabled.\n\n"
+                    f"Opens a terminal to run (with sudo):\n{cmd}",
+                    "Open Terminal",
+                    lambda: self.launch_sep_terminal(
+                        cmd, "SEP enroll",
+                        "Opened terminal for SEP enrollment — click Refresh when done"),
+                )
+            elif act == "import":
+                # The source (old-root or a path) is the user's to name: the terminal asks for it.
+                cmd = SEP_IMPORT_CMD
+                self.confirm(
+                    "Import Apple Services from another install?",
+                    "Imports SEP identity, FairPlay assets, and identity QEMU read-only from another "
+                    "Linux install on this Mac (old-root, or a path you give). A reboot is required "
+                    f"afterward.\n\nOpens a terminal that asks for the source, then runs (with sudo):\n"
+                    f"{SEP_TOOL} apple-services import old-root|SRC",
+                    "Open Terminal",
+                    lambda: self.launch_sep_terminal(
+                        cmd, "SEP import",
+                        "Opened terminal for SEP import — reboot after it finishes"),
+                )
 
-            def paired(rc, out, err):
-                self.button_idle()
-                self.pin_row.set_text("")
-                self.toast(f"paired {name}" if rc == 0 else f"Pair failed: {last_line(err, out) or rc}",
-                           timeout=4 if rc == 0 else 0)
-                self.refresh_moonlight(False)
-            self.run(argv, "Pair", paired, timeout=60)
+        def switch_tier(self, target_tier):
+            """`omvm tier VM TIER`: the CLI holds off the watchdog, shuts down, redefines, restarts."""
+            verb_text = "Disabling SEP…" if target_tier == "basic" else "Enabling SEP…"
+            self.begin_action("sep", self.sep_btn, verb_text)
+            argv = [omvm_bin(), "tier", VM, target_tier]
 
-        # ---------------------------------------------------------- 4. usb + shares
+            def work():
+                try:
+                    rc, out, err = run_sync(argv, 600)
+                except Exception as e:
+                    rc, out, err = 1, "", f"{type(e).__name__}: {e}"
+                try:
+                    fresh_sep = probe_sep(VM)
+                except Exception:
+                    fresh_sep = None
+                GLib.idle_add(finish, rc, out, err, fresh_sep)
+
+            def finish(rc, out, err, fresh_sep):
+                self.log(f"$ {shlex.join(argv)}", "\n".join(t for t in (out, err) if t), rc,
+                         f"Tier → {target_tier}")
+                ok = rc == 0
+                msg = (last_line(out) or f"{VM}: {target_tier} tier") if ok else \
+                    f"Tier switch failed: {last_line(err, out) or f'exit {rc}'}"
+                self.toast(msg, timeout=4 if ok else 0)
+                notify("macOS VM SEP", msg, urgent=not ok)
+                if fresh_sep is not None:
+                    self.got_sep(fresh_sep, log=False)
+                self.end_action(refresh_sep=fresh_sep is None)
+                return False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def launch_sep_terminal(self, shell_cmd, label, toast_msg):
+            argv = terminal_argv(shell_cmd, ENV)
+            if not argv:
+                self.log(f"$ {shell_cmd}", "no terminal emulator found (omarchy-launch-floating-terminal-with-presentation, xdg-terminal-exec, ghostty, alacritty, foot)", 1, label)
+                self.toast(f"No terminal found; run manually: {shell_cmd}", timeout=0)
+                return
+            try:
+                subprocess.Popen(argv, env=ENV, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.log(f"$ {shlex.join(argv)} &", "", 0, label)
+                self.toast(toast_msg, timeout=6)
+            except OSError as e:
+                self.log(f"$ {shlex.join(argv)}", str(e), 1, label)
+                self.toast(f"Failed to open terminal: {e}", timeout=0)
+
+        # ---------------------------------------------------------- 4. USB + Shares
         def build_usb(self):
-            self.usb_group = Adw.PreferencesGroup(title="USB devices",
-                                                  description="host devices (lsusb) → omvm usb attach|detach")
+            self.usb_subtitle = Gtk.Label(label="host devices", xalign=1, css_classes=["omvm-muted"])
+            card = self.make_card("USB Devices", subtitle_widget=self.usb_subtitle)
+            self.usb_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["omvm-list"])
             self.usb_rows = []
-            return self.usb_group
+            sw = Gtk.ScrolledWindow(min_content_height=110, max_content_height=145,
+                                    propagate_natural_height=True,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                    child=self.usb_list, css_classes=["omvm-scroll"])
+            card.append(sw)
+            return card
+
+        def add_usb_row(self, widget):
+            row = Gtk.ListBoxRow(activatable=False, selectable=False, child=widget)
+            self.usb_list.append(row)
+            self.usb_rows.append(row)
 
         def refresh_usb(self, log):
             def got(rc, out, err):
                 for r in self.usb_rows:
-                    self.usb_group.remove(r)
+                    self.usb_list.remove(r)
                 self.usb_rows.clear()
                 avail = "usb" in self.features
-                if not avail:
-                    self.add_usb_row(Adw.ActionRow(title="omvm usb: not available yet",
-                                                   subtitle="buttons enable when `omvm help` lists it"))
+                self.usb_subtitle.set_label("omvm usb attach|detach" if avail else "omvm usb unavailable")
                 devs, note = parse_lsusb(rc, out)
                 if note:
-                    self.add_usb_row(Adw.ActionRow(title=note))
+                    self.add_usb_row(Gtk.Label(label=note, xalign=0, margin_top=6, margin_bottom=6,
+                                               margin_start=6, margin_end=6, css_classes=["omvm-muted"]))
                 for bus, dev, vidpid, desc in devs:
-                    r = Adw.ActionRow(title=desc or vidpid, subtitle=f"{vidpid} · bus {bus} device {dev}")
-                    box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+                    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                                  margin_top=2, margin_bottom=2, margin_start=4, margin_end=4)
+                    info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+                    info.append(Gtk.Label(label=desc or vidpid, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+                    info.append(Gtk.Label(label=f"{vidpid} · bus {bus} dev {dev}", xalign=0, css_classes=["omvm-muted"]))
+                    box.append(info)
+                    btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
                     for verb in ("attach", "detach"):
                         b = Gtk.Button(label=verb.capitalize(), sensitive=avail)
                         b.connect("clicked", lambda _b, v=verb, d=vidpid: self.run(
                             [omvm_bin(), "usb", v, d, VM], f"USB {v}", done=lambda rc, out, err, v=v: self.toast(
                                 f"USB {v}: " + ("done" if rc == 0 else last_line(err, out)))))
-                        box.append(b)
-                    r.add_suffix(box)
-                    self.add_usb_row(r)
+                        btns.append(b)
+                    box.append(btns)
+                    self.add_usb_row(box)
             self.run(["lsusb"], "USB devices", got, timeout=10, log=log, ok=(0, 1), quiet=True)
 
-        def add_usb_row(self, r):
-            self.usb_group.add(r)
-            self.usb_rows.append(r)
-
         def build_shares(self):
-            g = Adw.PreferencesGroup(title="Shared folders", description="omvm share add|remove PATH")
-            self.share_row = Adw.EntryRow(title="Folder on this machine")
-            pick = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Choose…",
-                              css_classes=["flat"])
+            self.share_subtitle = Gtk.Label(label="omvm share add|remove", xalign=1, css_classes=["omvm-muted"])
+            card = self.make_card("Shared Folders", subtitle_widget=self.share_subtitle)
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.share_entry = Gtk.Entry(placeholder_text="Folder path…", hexpand=True)
+            pick = Gtk.Button(label="Browse", tooltip_text="Choose folder…", hexpand=False)
             pick.connect("clicked", lambda *_: self.pick_folder())
-            self.share_row.add_suffix(pick)
+            row.append(self.share_entry)
+            row.append(pick)
             self.share_btns = []
             for verb in ("add", "remove"):
-                b = Gtk.Button(label=verb.capitalize(), valign=Gtk.Align.CENTER)
+                b = Gtk.Button(label=verb.capitalize(), hexpand=False)
                 b.connect("clicked", lambda _b, v=verb: self.share(v))
-                self.share_row.add_suffix(b)
+                row.append(b)
                 self.share_btns.append(b)
-            g.add(self.share_row)
-            self.shares_group = g
-            return g
+            card.append(row)
+            return card
 
         def update_share_avail(self):
             avail = "share" in self.features
-            self.shares_group.set_description("omvm share add|remove PATH" if avail else
-                                              "omvm share: not available yet")
+            self.share_subtitle.set_label("omvm share add|remove" if avail else "omvm share: not available yet")
             for b in self.share_btns:
                 b.set_sensitive(avail)
 
@@ -949,35 +1629,37 @@ def main_gui():
         def _picked(self, dlg, res):
             try:
                 f = dlg.select_folder_finish(res)
-                if f:
-                    self.share_row.set_text(f.get_path())
+                path = f.get_path() if f else None
+                if path:
+                    self.share_entry.set_text(path)
             except GLib.Error:
                 pass
 
         def share(self, verb):
-            path = self.share_row.get_text().strip()
+            path = self.share_entry.get_text().strip()
             if not path:
                 self.toast("choose a folder first")
                 return
             self.run([omvm_bin(), "share", verb, path], f"Share {verb}",
                      done=lambda rc, out, err: self.toast(f"share {verb}: " + ("done" if rc == 0 else last_line(err, out))))
 
-        # ---------------------------------------------------------- 5. log
+        # ---------------------------------------------------------- 5. Log
         def build_log(self):
-            g = Adw.PreferencesGroup(title="Log", description="each command and its output")
-            clear = Gtk.Button(icon_name="edit-clear-all-symbolic", tooltip_text="Clear", valign=Gtk.Align.CENTER,
-                               css_classes=["flat"])
-            g.set_header_suffix(clear)
+            clear = Gtk.Button(label="Clear", tooltip_text="Clear command log", valign=Gtk.Align.CENTER)
+            card = self.make_card("Log", subtitle_widget=Gtk.Label(label="command output", xalign=1,
+                                                                   css_classes=["omvm-muted"]),
+                                  header_end=clear, vexpand=True)
             self.logview = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
                                         top_margin=8, bottom_margin=8, left_margin=8, right_margin=8,
-                                        css_classes=["omvm-log"])
+                                        vexpand=True, css_classes=["omvm-log"])
             buf = self.logview.get_buffer()
             buf.create_tag("cmd", weight=Pango.Weight.BOLD)
             self.err_tag = buf.create_tag("err", foreground="#e01b24")
             clear.connect("clicked", lambda *_: buf.set_text(""))
-            sw = Gtk.ScrolledWindow(min_content_height=160, child=self.logview, css_classes=["card"])
-            g.add(sw)
-            return g
+            sw = Gtk.ScrolledWindow(min_content_height=140, vexpand=True, child=self.logview,
+                                    css_classes=["omvm-scroll"])
+            card.append(sw)
+            return card
 
         # ---------------------------------------------------------- misc
         def confirm(self, heading, body, verb, action, destructive=False):
@@ -1004,8 +1686,8 @@ def main_gui():
             self._polling = True
             self.run(VIRSH + ["domstate", VM], "VM state", state, timeout=10, log=log)
             self.refresh_watchdog()
-            self.refresh_moonlight(log)
             self.run([omvm_bin(), "perf"], "CPU performance", self.got_perf, timeout=10, log=log)
+            self.refresh_sep(log=log)
 
     class App(Adw.Application):
         def __init__(self):
@@ -1029,22 +1711,23 @@ def main_gui():
                                                              False)[2])
 
         def apply_theme(self):
-            name, colors, _ = theme()
+            name, colors, tdir = theme()
+            pal = resolve_palette(colors, theme_dir=tdir)
             sm = Adw.StyleManager.get_default()
-            mode = colors.get("mode")
+            mode = pal.get("mode")
             sm.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT if mode == "light" else
                                 Adw.ColorScheme.FORCE_DARK if mode == "dark" else Adw.ColorScheme.PREFER_DARK)
             prov = Gtk.CssProvider()
-            prov.load_from_string(theme_css(colors, mono_font()))
+            prov.load_from_string(theme_css(pal, mono_font(), theme_dir=tdir))
             disp = Gdk.Display.get_default()
             if self.css:
                 Gtk.StyleContext.remove_provider_for_display(disp, self.css)
             Gtk.StyleContext.add_provider_for_display(disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.css = prov
             w = self.get_active_window()
-            if w and colors.get("red"):
-                w.err_tag.set_property("foreground", colors["red"])
-            self.err_color = colors.get("red")
+            if w and pal.get("log_err_fg"):
+                w.err_tag.set_property("foreground", pal["log_err_fg"])
+            self.err_color = pal.get("log_err_fg")
 
         def do_activate(self):
             w = self.get_active_window()

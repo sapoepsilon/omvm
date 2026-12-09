@@ -6,12 +6,15 @@ socket-peer identity. Existing SEP wire tests do not cover orchestration.
 """
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
 import socket
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,11 +25,33 @@ from unittest.mock import patch
 
 TEST_TMP='/run' if os.geteuid()==0 else None
 SRC=Path(__file__).resolve().parents[1]/'share/apple-helpers.py'
+# The diagnostic build the multi-client provenance pins: what an operator stages.
+MULTI_CLIENT=Path(__file__).resolve().parents[1]/'contrib/apple-services/patches/standalone-fairplay/multi-client-provenance.json'
+PINNED_DIAGNOSTIC=json.loads(MULTI_CLIENT.read_text(encoding='utf-8'))['artifacts']['omvm-uid1-diagnostic']['sha256']
 spec=importlib.util.spec_from_file_location('helpers',SRC)
 h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
 CFG={'allow_uid':1000,'vms':{'one':{'identifier':{}}},'provider':{'diagnostic':{'path':'/fake/diagnostic'}}}
 TWO={**CFG,'max_active_vms':2,'backend':{'path':'/fake/backend'},
      'vms':{name:{'identifier':{'path':'/fake/'+name}} for name in ('one','two','three')}}
+
+
+class OsProxy:
+    """The os module as one module under test sees it, with a few functions
+    replaced: patching h.os itself would change os.uname for everything else
+    running in this process too."""
+
+    def __init__(self, **overrides):
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
+def stat_ok(path):
+    """secure_file's ancestor test, for this user as well as root."""
+    st = os.lstat(path)
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.getuid())
+            and not st.st_mode & 0o022)
 
 
 def fake_uuid(name):
@@ -82,7 +107,7 @@ def fake_two_gate(run,running=None,starts=None):
     starts={501:100} if starts is None else starts
     mutex=threading.Lock()
     @contextlib.contextmanager
-    def locked(path):
+    def locked(path,timeout=None):
         with mutex:yield
     def private_dir(path):path.mkdir(mode=0o700,parents=True,exist_ok=True)
     with contextlib.ExitStack() as stack:
@@ -130,6 +155,58 @@ class GateTests(unittest.TestCase):
         for xml in (duplicate,override):
             with self.subTest(xml=xml),self.assertRaises(h.Failure):h.check_domain('one',h.domain('one',xml))
 
+    def one_vm_start(self):
+        """Run the one-VM prepare gate (non-root: RUN is a temp dir, the libvirt
+        daemon ancestry is faked) -> the timeout its `systemctl start` used."""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            run=Path(d);original=Path.read_text;starts=[]
+            def process_name(path,*args,**kwargs):
+                if str(path)==f'/proc/{os.getppid()}/comm':return 'virtqemud\n'
+                return original(path,*args,**kwargs)
+            def command(argv,timeout=30):
+                self.assertEqual(argv,['/usr/bin/systemctl','start',h.unit('one')])
+                starts.append(timeout);return b''
+            with patch.object(h,'RUN',run),patch.object(h,'running_guests',return_value=set()), \
+                 patch.object(h,'locked',return_value=contextlib.nullcontext()), \
+                 patch.object(h,'wait_for_clock') as clock,patch.object(h,'ready') as ready, \
+                 patch.object(h,'command',side_effect=command),patch.object(Path,'read_text',process_name):
+                h.gate(CFG,'one','prepare','begin',XML)
+            clock.assert_called_once_with()
+            ready.assert_called_once_with(CFG,'one',acl=True)
+            self.assertEqual(json.loads((run/'active.json').read_text())['vm'],'one')
+            self.assertEqual(len(starts),1)
+            return starts[0]
+
+    def test_guest_lock_wait_outlasts_a_slow_first_start(self):
+        # The gate holding guest.lock waits for the clock, `systemctl start` and
+        # the helpers' readiness; a second VM's gate must outwait all three as
+        # the gate really runs them: wait_for_clock() and ready() with their
+        # defaults, `systemctl start` with the timeout the one-VM gate passes.
+        clock=inspect.signature(h.wait_for_clock).parameters['timeout'].default
+        ready_wait=inspect.signature(h.ready).parameters['wait'].default
+        start=self.one_vm_start()
+        self.assertEqual((clock,start,ready_wait),(h.CLOCK_WAIT,h.SERVICE_START_TIMEOUT,h.READY_WAIT))
+        self.assertGreater(h.GUEST_LOCK_WAIT, clock + start + ready_wait)
+        xml=b'<domain><name>other</name><os><type machine="vmapple"/></os></domain>'
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d,patch.object(h,'RUN',Path(d)), \
+             patch.object(h,'locked',return_value=contextlib.nullcontext()) as locked, \
+             patch.object(h,'running_guests',return_value={'one'}):
+            with self.assertRaisesRegex(h.Failure,'another macOS guest'):h.gate(CFG,'other','prepare','begin',xml)
+        locked.assert_called_once_with(Path(d)/'guest.lock',timeout=h.GUEST_LOCK_WAIT)
+
+    def test_wait_for_clock_waits_exactly_clock_wait_by_default(self):
+        # Behaviour, not the signature: with the clock never synchronized, the
+        # default call asks once at CLOCK_WAIT-1 s (1 s left), sleeps, and gives
+        # up at CLOCK_WAIT. A longer default would ask again (the fake clock runs
+        # out); a shorter one would give up before asking.
+        t=h.CLOCK_WAIT
+        with patch.object(h,'command',return_value=b'no\n') as command, \
+             patch.object(h.time,'monotonic',side_effect=[0,t-1,t-1,t]), \
+             patch.object(h.time,'sleep') as sleep:
+            with self.assertRaisesRegex(h.Failure,'clock is not synchronized'):h.wait_for_clock()
+        command.assert_called_once_with(['/usr/bin/timedatectl','show','-p','NTPSynchronized','--value'],timeout=1)
+        sleep.assert_called_once_with(.25)
+
     def test_unmanaged_vmapple_guest_cannot_bypass_active_guest_guard(self):
         xml=b'<domain><name>other</name><os><type machine="vmapple"/></os></domain>'
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d,patch.object(h,'RUN',Path(d)), \
@@ -162,7 +239,7 @@ class ManifestTests(unittest.TestCase):
             cache=Path(d)/'cache';cache.mkdir();(cache/'asset').write_bytes(b'cache')
             hashes={
                 'module':'ee1f7ab9f1a05d2c043bd13694a095e71bb3d4d372cdd0463ba65c741841d4da',
-                'diagnostic':'4c016ac4e28d2dd65f4405ca32859dd5daa2fe3757f736edab6beb30d38a0b11',
+                'diagnostic':PINNED_DIAGNOSTIC,
                 'seeds':'1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d',
                 'boot':'0'*64,'update_m1n1':'1'*64,
             }
@@ -237,6 +314,729 @@ class ManifestTests(unittest.TestCase):
             command.assert_not_called()
             # Legacy manifests retain their existing one-at-a-time behavior.
             cfg.pop('max_active_vms');h.validate(cfg)
+
+    def test_unified_kernel_auto_and_dynamic_module_hash_are_accepted(self):
+        for kernel in ('7.2.11-15-4-ARCH', '7.2.11-15vmapple-1-ARCH', 'auto'):
+            with self.subTest(kernel=kernel), self.manifest() as (cfg, contents, artifact, command):
+                cfg['provider']['kernel'] = kernel
+                cfg['provider']['module']['sha256'] = 'a' * 64
+                h.validate(cfg)
+                self.assertIn(cfg['provider']['module'], [c.args[0] for c in artifact.call_args_list])
+
+    def test_invalid_kernel_values_are_rejected(self):
+        for bad in ('', '   ', '7.2.11 bad', '../evil', None, 123, True):
+            with self.subTest(kernel=bad), self.manifest() as (cfg, contents, artifact, command):
+                cfg['provider']['kernel'] = bad
+                with self.assertRaisesRegex(h.Failure, 'kernel'):
+                    h.validate(cfg)
+
+    def test_native_dt_makes_boot_and_update_m1n1_optional(self):
+        variants = [
+            ('omitted', lambda p: (p.pop('boot'), p.pop('update_m1n1'))),
+            ('none', lambda p: (p.__setitem__('boot', None), p.__setitem__('update_m1n1', None))),
+            ('native-dt', lambda p: (p.__setitem__('boot', {'mode': 'native-dt'}), p.pop('update_m1n1'))),
+        ]
+        for label, mutate in variants:
+            for source in ('sysfs', 'dt'):
+                with self.subTest(label=label, source=source), \
+                     tempfile.TemporaryDirectory(dir=TEST_TMP) as d, \
+                     self.manifest() as (cfg, contents, artifact, command):
+                    root = Path(d)
+                    board = root / 'sys/bus/platform/devices/39b060000.crypto'
+                    dt = root / 'proc/device-tree'
+                    if source == 'sysfs':
+                        (board / 'of_node').mkdir(parents=True)
+                        (board / 'of_node/status').write_bytes(b'okay\0')
+                    else:
+                        (dt / 'soc/crypto@39b060000').mkdir(parents=True)
+                        (dt / 'soc/crypto@39b060000/status').write_bytes(b'okay\0')
+                    cfg['provider']['kernel'] = '7.2.11-15-4-ARCH'
+                    mutate(cfg['provider'])
+                    with patch.object(h, 'BOARD', board), patch.object(h, 'DEVICE_TREE', dt):
+                        h.validate(cfg)
+
+    def test_native_dt_rejects_missing_or_disabled_aes_node(self):
+        for state in ('absent', 'board-disabled', 'dt-disabled'):
+            with self.subTest(state=state), \
+                 tempfile.TemporaryDirectory(dir=TEST_TMP) as d, \
+                 self.manifest() as (cfg, contents, artifact, command):
+                root = Path(d)
+                board = root / 'sys/bus/platform/devices/39b060000.crypto'
+                dt = root / 'proc/device-tree'
+                if state == 'board-disabled':
+                    (board / 'of_node').mkdir(parents=True)
+                    (board / 'of_node/status').write_bytes(b'disabled\0')
+                elif state == 'dt-disabled':
+                    (dt / 'soc/crypto@39b060000').mkdir(parents=True)
+                    (dt / 'soc/crypto@39b060000/status').write_bytes(b'disabled\0')
+                cfg['provider']['kernel'] = '7.2.11-15-4-ARCH'
+                cfg['provider'].pop('boot')
+                cfg['provider'].pop('update_m1n1')
+                with patch.object(h, 'BOARD', board), patch.object(h, 'DEVICE_TREE', dt):
+                    with self.assertRaisesRegex(h.Failure, 'live device tree'):
+                        h.validate(cfg)
+
+    def test_unknown_boot_mode_is_an_invalid_boot_artifact_not_native_dt(self):
+        # Only {'mode': 'native-dt'} (or no boot record) selects the native
+        # device tree; any other dict is a legacy boot artifact record, so a
+        # bogus mode fails as an invalid record even with the AES node live,
+        # and the device tree is never consulted for it.
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            root = Path(d)
+            dt = root / 'proc/device-tree'
+            (dt / 'soc/crypto@39b060000').mkdir(parents=True)
+            (dt / 'soc/crypto@39b060000/status').write_bytes(b'okay\0')
+            mod = root / 'uid1.ko'; mod.write_bytes(b'ko')
+            diag = root / 'diagnostic'; diag.write_bytes(b'diag')
+            seeds = root / 'seeds.bin'; seeds.write_bytes(b's' * 32)
+            backend = root / 'backend'; backend.write_bytes(b'be')
+            cache = root / 'cache'; cache.mkdir(); (cache / 'a').write_bytes(b'c')
+            ident = root / 'one.id'; ident.write_bytes(b'x' * 16)
+            digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+            cfg = {
+                'version': 1, 'allow_uid': 1000,
+                'provider': {
+                    'kernel': 'auto',
+                    'module': {'path': str(mod), 'sha256': digest(mod)},
+                    'diagnostic': {'path': str(diag), 'sha256': digest(diag)},
+                    'seeds': {'path': str(seeds), 'sha256': digest(seeds)},
+                    'boot': {'mode': 'bogus'},
+                },
+                'backend': {'path': str(backend), 'sha256': digest(backend)},
+                'cache': {'path': str(cache), 'files': {'a': digest(cache / 'a')}},
+                'vms': {'one': {'identifier': {'path': str(ident), 'sha256': digest(ident)}}},
+            }
+            with patch.object(h, 'DEVICE_TREE', dt), patch.object(h, 'BOARD', root / 'no-board'), \
+                 patch.object(h, 'REVIEWED_DIAGNOSTIC_SHA256', {digest(diag)}), \
+                 patch.object(h, 'SEEDS_SHA256', digest(seeds)), \
+                 patch.object(h, 'secure_file', side_effect=lambda p, limit=None: Path(p).read_bytes()), \
+                 patch.object(h, 'native_aes_dt_present', wraps=h.native_aes_dt_present) as dt_check:
+                self.assertTrue(h.native_aes_dt_present())
+                dt_check.reset_mock()
+                with self.assertRaisesRegex(h.Failure, 'invalid artifact record'):
+                    h.validate(cfg)
+                dt_check.assert_not_called()
+                # The same manifest with the native-dt mode validates.
+                cfg['provider']['boot'] = {'mode': 'native-dt'}
+                h.validate(cfg)
+                dt_check.assert_called()
+
+    def dt_dirs(self, root, live):
+        board = root / 'sys/bus/platform/devices/39b060000.crypto'
+        dt = root / 'proc/device-tree'
+        dt.mkdir(parents=True)
+        if live:
+            (dt / 'soc/crypto@39b060000').mkdir(parents=True)
+            (dt / 'soc/crypto@39b060000/status').write_bytes(b'okay\0')
+        return board, dt
+
+    def test_legacy_boot_without_update_m1n1_needs_the_native_aes_node(self):
+        for live in (True, False):
+            with self.subTest(live=live), tempfile.TemporaryDirectory(dir=TEST_TMP) as d, \
+                 self.manifest() as (cfg, contents, artifact, command):
+                board, dt = self.dt_dirs(Path(d), live)
+                cfg['provider'].pop('update_m1n1')
+                with patch.object(h, 'BOARD', board), patch.object(h, 'DEVICE_TREE', dt):
+                    if live:
+                        h.validate(cfg)
+                    else:
+                        with self.assertRaisesRegex(h.Failure, 'missing update_m1n1 artifact and live device tree'):
+                            h.validate(cfg)
+                # The boot artifact itself is always checked.
+                self.assertIn(cfg['provider']['boot'], [c.args[0] for c in artifact.call_args_list])
+
+    def test_legacy_boot_with_update_m1n1_needs_no_native_node(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d, self.manifest() as (cfg, contents, artifact, command):
+            board, dt = self.dt_dirs(Path(d), False)
+            with patch.object(h, 'BOARD', board), patch.object(h, 'DEVICE_TREE', dt):
+                h.validate(cfg)
+            records = [c.args[0] for c in artifact.call_args_list]
+            self.assertIn(cfg['provider']['boot'], records)
+            self.assertIn(cfg['provider']['update_m1n1'], records)
+
+    def test_native_dt_with_update_m1n1_checks_both(self):
+        for live in (True, False):
+            with self.subTest(live=live), tempfile.TemporaryDirectory(dir=TEST_TMP) as d, \
+                 self.manifest() as (cfg, contents, artifact, command):
+                board, dt = self.dt_dirs(Path(d), live)
+                cfg['provider']['boot'] = {'mode': 'native-dt'}
+                with patch.object(h, 'BOARD', board), patch.object(h, 'DEVICE_TREE', dt):
+                    if not live:
+                        with self.assertRaisesRegex(h.Failure, 'missing provider boot artifact and live device tree'):
+                            h.validate(cfg)
+                        continue
+                    h.validate(cfg)
+                    records = [c.args[0] for c in artifact.call_args_list]
+                    self.assertIn(cfg['provider']['update_m1n1'], records)
+                    self.assertNotIn({'mode': 'native-dt'}, records)
+                    # A bad update_m1n1 pin still fails there.
+                    bad = cfg['provider']['update_m1n1']
+                    artifact.side_effect = (lambda record, limit=None:
+                                            (_ for _ in ()).throw(h.Failure('artifact digest mismatch'))
+                                            if record is bad else contents.get(record['path'], b'asset'))
+                    with self.assertRaisesRegex(h.Failure, 'digest mismatch'):
+                        h.validate(cfg)
+
+    def test_seeds_and_diagnostic_pins_are_still_enforced(self):
+        with self.manifest() as (cfg, contents, artifact, command):
+            cfg['provider']['seeds']['sha256'] = 'f' * 64
+            with self.assertRaisesRegex(h.Failure, 'wrong seed bundle'):
+                h.validate(cfg)
+
+    def test_provider_fields_are_required_plus_optional_only(self):
+        for label, mutate in (
+            ('unknown', lambda p: p.__setitem__('extra', {'path': '/fake/extra', 'sha256': '6' * 64})),
+            ('typo', lambda p: p.__setitem__('update_m1n2', p.pop('update_m1n1'))),
+            *((f'missing {key}', lambda p, key=key: p.pop(key)) for key in ('kernel', 'module', 'diagnostic', 'seeds')),
+            ('not a dict', lambda p: p.clear()),
+        ):
+            with self.subTest(label), self.manifest() as (cfg, contents, artifact, command):
+                mutate(cfg['provider'])
+                with self.assertRaisesRegex(h.Failure, 'invalid provider fields'):
+                    h.validate(cfg)
+                artifact.assert_not_called()
+        # Both optional fields may go.
+        with self.manifest() as (cfg, contents, artifact, command), \
+             patch.object(h, 'native_aes_dt_present', return_value=True):
+            cfg['provider'].pop('boot'); cfg['provider'].pop('update_m1n1')
+            h.validate(cfg)
+
+    def real_provider(self, root, seed_bytes):
+        """A provider block on real files (artifact() and its digest checks run)."""
+        files = {'module': b'ko', 'diagnostic': b'diag', 'seeds': seed_bytes}
+        provider = {'kernel': 'auto'}
+        for key, data in files.items():
+            (root / key).write_bytes(data)
+            provider[key] = {'path': str(root / key), 'sha256': hashlib.sha256(data).hexdigest()}
+        provider['boot'] = {'mode': 'native-dt'}
+        return provider
+
+    def test_seed_bundle_must_be_exactly_32_bytes(self):
+        def read(path, limit=None):
+            data = Path(path).read_bytes()
+            if limit is not None and len(data) > limit:
+                raise h.Failure('artifact exceeds size limit')
+            return data
+        for size, error in ((31, 'wrong seed bundle size'), (0, 'wrong seed bundle size'),
+                            (33, 'artifact exceeds size limit'), (32, None)):
+            with self.subTest(size=size), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+                provider = self.real_provider(Path(d), b's' * size)
+                with patch.object(h, 'secure_file', side_effect=read), \
+                     patch.object(h, 'native_aes_dt_present', return_value=True), \
+                     patch.object(h, 'REVIEWED_DIAGNOSTIC_SHA256', {provider['diagnostic']['sha256']}), \
+                     patch.object(h, 'SEEDS_SHA256', provider['seeds']['sha256']):
+                    if error is None:
+                        h.validate_provider(provider)
+                    else:
+                        with self.assertRaisesRegex(h.Failure, error):
+                            h.validate_provider(provider)
+
+    def test_artifact_path_must_be_a_non_empty_string(self):
+        for bad in ('', None, 123, b'/fake/x', ['/fake/x']):
+            with self.subTest(path=bad), patch.object(h, 'secure_file', side_effect=AssertionError('read')):
+                with self.assertRaisesRegex(h.Failure, 'invalid artifact path'):
+                    h.artifact({'path': bad, 'sha256': 'a' * 64})
+        for bad in ({'path': '/fake/x'}, {'path': '/fake/x', 'sha256': 'a' * 64, 'x': 1}, None, []):
+            with self.subTest(record=bad):
+                with self.assertRaisesRegex(h.Failure, 'invalid artifact record'):
+                    h.artifact(bad)
+        with patch.object(h, 'secure_file', return_value=b'x'):
+            with self.assertRaisesRegex(h.Failure, 'invalid SHA256'):
+                h.artifact({'path': '/fake/x', 'sha256': 'A' * 64})
+            with self.assertRaisesRegex(h.Failure, 'artifact digest mismatch'):
+                h.artifact({'path': '/fake/x', 'sha256': 'a' * 64})
+            self.assertEqual(h.artifact({'path': '/fake/x', 'sha256': hashlib.sha256(b'x').hexdigest()}), b'x')
+
+
+class NativeAesNodeTests(unittest.TestCase):
+    """native_aes_dt_present: the sysfs board device first (its of_node/status,
+    then its own status, then the device-tree nodes' status, else present), and
+    without the board device only a device-tree node whose status is okay."""
+
+    def check(self, *, board=None, board_status=None, dt_nodes=()):
+        """board: None (absent) or 'dir'; board_status: {'of_node'|'own': bytes};
+        dt_nodes: (relative node dir, status bytes or None)."""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            root = Path(d)
+            sysfs = root / 'sys/bus/platform/devices/39b060000.crypto'
+            dt = root / 'proc/device-tree'
+            dt.mkdir(parents=True)
+            if board:
+                sysfs.mkdir(parents=True)
+                for where, value in (board_status or {}).items():
+                    path = sysfs / 'of_node/status' if where == 'of_node' else sysfs / 'status'
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(value)
+            for node, value in dt_nodes:
+                (dt / node).mkdir(parents=True)
+                if value is not None:
+                    (dt / node / 'status').write_bytes(value)
+            with patch.object(h, 'BOARD', sysfs), patch.object(h, 'DEVICE_TREE', dt):
+                return h.native_aes_dt_present()
+
+    def test_board_without_any_status_is_present(self):
+        self.assertIs(self.check(board='dir'), True)
+        # Device-tree nodes without a status file do not change that.
+        self.assertIs(self.check(board='dir', dt_nodes=[('soc/crypto@39b060000', None)]), True)
+
+    def test_board_status_file_fallback(self):
+        self.assertIs(self.check(board='dir', board_status={'own': b'okay\0'}), True)
+        self.assertIs(self.check(board='dir', board_status={'own': b'disabled\0'}), False)
+        # of_node/status wins over the board's own status.
+        self.assertIs(self.check(board='dir', board_status={'of_node': b'disabled\0', 'own': b'okay\0'}), False)
+        self.assertIs(self.check(board='dir', board_status={'of_node': b'okay\0', 'own': b'disabled\0'}), True)
+        # A board status settles it: the device-tree nodes are not consulted.
+        self.assertIs(self.check(board='dir', board_status={'own': b'disabled\0'},
+                                 dt_nodes=[('soc/crypto@39b060000', b'okay\0')]), False)
+
+    def test_board_present_follows_the_device_tree_node_status(self):
+        for status, expected in ((b'okay\0', True), (b'disabled\0', False), (b'fail\0', False)):
+            with self.subTest(status=status):
+                self.assertIs(self.check(board='dir', dt_nodes=[('soc/crypto@39b060000', status)]), expected)
+        # Any okay node of several is enough.
+        self.assertIs(self.check(board='dir', dt_nodes=[('soc/crypto@39b060000', b'disabled\0'),
+                                                        ('crypto@39b060000', b'okay\0')]), True)
+
+    def test_ok_and_okay_spellings_only(self):
+        for status, expected in ((b'ok\0', True), (b'okay', True), (b'okay\n', True), (b'OKAY\0', False),
+                                 (b'okayish\0', False), (b'\0', False), (b'\xff\0', False)):
+            with self.subTest(status=status):
+                self.assertIs(self.check(board='dir', board_status={'of_node': status}), expected)
+                self.assertIs(self.check(dt_nodes=[('soc/crypto@39b060000', status)]), expected)
+
+    def test_without_board_only_an_okay_node_counts(self):
+        self.assertIs(self.check(), False)
+        self.assertIs(self.check(dt_nodes=[('soc/crypto@39b060000', None)]), False)
+        self.assertIs(self.check(dt_nodes=[('soc/crypto@39b060000', b'disabled\0')]), False)
+        self.assertIs(self.check(dt_nodes=[('soc/crypto@39b060000', b'okay\0')]), True)
+        self.assertIs(self.check(dt_nodes=[('arm-io/apple/crypto@39b060000', b'okay\0')]), True)
+        self.assertIs(self.check(dt_nodes=[('soc/crypto@39b060001', b'okay\0')]), False)
+
+
+class ProviderRuntimeContractTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def provider_env(self, root: Path, *, running_release='7.2.11-15-4-ARCH', manifest_kernel='7.2.11-15-4-ARCH',
+                     vermagic=None, loaded=False, snapshot=False, kexec='0', hwirqs=(42,),
+                     loaded_note=b'BUILDID', insmod_note=b'BUILDID', pinned_note=b'BUILDID',
+                     compatible=b'apple,j314c\0apple,t6001\0', real_secure_file=False):
+        """compatible: the device tree's compatible property, None for no file.
+        real_secure_file: run the real secure_file, trusting this user's uid as
+        well as root's (root must be a directory secure_file accepts then)."""
+        dt = root / 'proc/device-tree'
+        (dt / 'soc/crypto@39b060000').mkdir(parents=True)
+        (dt / 'soc/crypto@39b060000/status').write_bytes(b'okay\0')
+        if compatible is not None:
+            (dt / 'compatible').write_bytes(compatible)
+
+        board = root / 'sys/bus/platform/devices/39b060000.crypto'
+        (board / 'of_node').mkdir(parents=True)
+        (board / 'of_node/status').write_bytes(b'okay\0')
+
+        module_sysfs = root / 'sys/module/omvm_uid1_provider'
+        if loaded:
+            (module_sysfs / 'notes').mkdir(parents=True)
+            (module_sysfs / 'notes/.note.gnu.build-id').write_bytes(loaded_note)
+            (board / 'driver').symlink_to(root / 'sys/bus/platform/drivers/omvm-uid1-provider')
+
+        snapshot_mod = root / 'sys/module/apple_sio_aes_snapshot'
+        if snapshot:
+            snapshot_mod.mkdir(parents=True)
+
+        kexec_loaded = root / 'sys/kernel/kexec_loaded'
+        kexec_loaded.parent.mkdir(parents=True, exist_ok=True)
+        kexec_loaded.write_text(kexec + '\n')
+        kexec_disable = root / 'proc/sys/kernel/kexec_load_disabled'
+        kexec_disable.parent.mkdir(parents=True, exist_ok=True)
+        kexec_disable.write_text('0\n')
+        sys_irq = root / 'sys/kernel/irq'
+        for n, hwirq in enumerate(hwirqs, start=10):
+            (sys_irq / str(n)).mkdir(parents=True)
+            (sys_irq / str(n) / 'hwirq').write_text(f'{hwirq}\n')
+
+        pkg = root / 'usr/lib/omvm-apple-services'
+        pkg.mkdir(parents=True)
+        ko = pkg / 'omvm-uid1-provider.ko'
+        ko.write_bytes(b'packaged-uid1-ko-v2')
+        diag = root / 'diagnostic'
+        diag.write_bytes(b'diag')
+        seeds = root / 'seeds.bin'
+        seeds.write_bytes(b's' * 32)
+        backend = root / 'backend'
+        backend.write_bytes(b'backend')
+        cache = root / 'cache'
+        cache.mkdir()
+        (cache / 'asset').write_bytes(b'cache')
+        ident = root / 'one.id'
+        ident.write_bytes(b'i' * 16)
+
+        ko_sha = hashlib.sha256(ko.read_bytes()).hexdigest()
+        diag_sha = hashlib.sha256(diag.read_bytes()).hexdigest()
+        seeds_sha = hashlib.sha256(seeds.read_bytes()).hexdigest()
+        cfg = {
+            'version': 1,
+            'allow_uid': 1000,
+            'provider': {
+                'kernel': manifest_kernel,
+                'module': {'path': str(ko), 'sha256': ko_sha},
+                'diagnostic': {'path': str(diag), 'sha256': diag_sha},
+                'seeds': {'path': str(seeds), 'sha256': seeds_sha},
+            },
+            'backend': {'path': str(backend), 'sha256': hashlib.sha256(backend.read_bytes()).hexdigest()},
+            'cache': {'path': str(cache), 'files': {'asset': hashlib.sha256((cache / 'asset').read_bytes()).hexdigest()}},
+            'vms': {'one': {'identifier': {'path': str(ident), 'sha256': hashlib.sha256(ident.read_bytes()).hexdigest()}}},
+        }
+
+        magic = f'{running_release} SMP preempt mod_unload aarch64\n'.encode() if vermagic is None else vermagic
+        calls = []
+
+        def fake_command(args, timeout=30):
+            calls.append(list(args))
+            if args[0] == '/usr/bin/modinfo':
+                return magic
+            if args[0] == '/usr/bin/insmod':
+                (module_sysfs / 'notes').mkdir(parents=True, exist_ok=True)
+                (module_sysfs / 'notes/.note.gnu.build-id').write_bytes(insmod_note)
+                (board / 'driver').symlink_to(root / 'sys/bus/platform/drivers/omvm-uid1-provider')
+                return b''
+            if args[0] == '/usr/bin/objcopy':
+                return pinned_note
+            raise AssertionError(f'unexpected command: {args}')
+
+        def fake_secure_file(path, limit=None):
+            data = Path(path).read_bytes()
+            if limit is not None and len(data) > limit:
+                raise h.Failure('artifact exceeds size limit')
+            return data
+
+        self.module_sysfs, self.board, self.sys_irq = module_sysfs, board, sys_irq
+        with patch.object(h, 'DEVICE_TREE', dt), \
+             patch.object(h, 'BOARD', board), \
+             patch.object(h, 'MODULE', module_sysfs), \
+             patch.object(h, 'SNAPSHOT_MODULE', snapshot_mod), \
+             patch.object(h, 'KEXEC_LOADED', kexec_loaded), \
+             patch.object(h, 'KEXEC_DISABLE', kexec_disable), \
+             patch.object(h, 'SYS_IRQ', sys_irq), \
+             patch.object(h, 'RUN', root / 'run'), \
+             patch.object(h, 'REVIEWED_DIAGNOSTIC_SHA256', {diag_sha}), \
+             patch.object(h, 'SEEDS_SHA256', seeds_sha), \
+             patch.object(h, 'locked', return_value=contextlib.nullcontext()), \
+             (patch.object(h, 'TRUSTED_UIDS', frozenset({0, os.getuid()})) if real_secure_file
+              else patch.object(h, 'secure_file', side_effect=fake_secure_file)), \
+             patch.object(h, 'os', OsProxy(uname=lambda: SimpleNamespace(release=running_release))), \
+             patch.object(h, 'command', side_effect=fake_command), \
+             patch.object(h, 'initialize_provider') as init_prov:
+            yield cfg, ko, calls, init_prov, kexec_disable
+
+    def test_other_boards_are_refused_before_anything_is_loaded(self):
+        for compatible in (
+            b'apple,j314s\0apple,t6000\0', b'apple,j316c\0apple,t6001\0', b'apple,j413\0apple,t8112\0',
+            # Near misses: only the exact compatible string counts.
+            b'apple,j314c-foo\0apple,t6001\0', b'apple,j314cx\0', b'xapple,j314c\0', b'apple,j314\0',
+            b'Apple,J314c\0', b'apple,j314c \0', b'apple,t6001\0apple,j314c-foo\0', b'apple,j314c\n',
+            b'', b'\0', None,
+        ):
+            with self.subTest(compatible=compatible), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+                with self.provider_env(Path(d), compatible=compatible) as (cfg, _ko, calls, init_prov, kexec_disable), \
+                     patch.object(h, 'validate', side_effect=AssertionError('manifest validated')), \
+                     patch.object(h, 'sha256_file', side_effect=AssertionError('module read')):
+                    with self.assertRaisesRegex(h.Failure, '(?s)unsupported board.*J314c'):
+                        h.ensure_provider(cfg)
+                    self.assertEqual(calls, [])   # no modinfo, insmod or objcopy
+                    self.assertEqual(kexec_disable.read_text(), '0\n')
+                    self.assertFalse((self.module_sysfs / 'notes').exists())
+                    init_prov.assert_not_called()
+
+    def test_j314c_anywhere_in_compatible_is_accepted(self):
+        for compatible in (b'apple,j314c\0apple,t6001\0apple,arm-platform\0', b'apple,j314c',
+                           b'apple,arm-platform\0apple,j314c\0'):
+            with self.subTest(compatible=compatible), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+                with self.provider_env(Path(d), compatible=compatible) as (cfg, ko, calls, init_prov, kexec_disable):
+                    h.ensure_provider(cfg)
+                    self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                    init_prov.assert_called_once_with(cfg)
+
+    def trusted_base(self):
+        """A directory whose ancestors the real secure_file accepts once this
+        user's uid is trusted (not group/world-writable, no symlinks), or skip."""
+        for candidate in (TEST_TMP, tempfile.gettempdir(), str(Path.home())):
+            if not candidate:
+                continue
+            base = Path(candidate).resolve()
+            try:
+                ok = all(stat_ok(p) for p in (base, *base.parents))
+            except OSError:
+                ok = False
+            if ok:
+                return str(base)
+        self.skipTest('no directory with trusted, non-writable ancestors for the real secure_file')
+
+    def test_real_secure_file_pins_the_manifest_module(self):
+        base = self.trusted_base()
+        with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d:
+            root = Path(d)
+            with self.provider_env(root, real_secure_file=True) as (cfg, ko, calls, init_prov, kexec_disable):
+                self.assertEqual(h.sha256_file(ko), cfg['provider']['module']['sha256'])
+                h.ensure_provider(cfg)
+                self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                init_prov.assert_called_once_with(cfg)
+            for label, tamper, error in (
+                ('different bytes', lambda ko: ko.write_bytes(b'tampered-ko'), 'digest mismatch'),
+                ('group-writable', lambda ko: ko.chmod(0o664), 'not a root-owned regular file'),
+                ('symlink', lambda ko: (ko.rename(ko.with_name('real.ko')), ko.symlink_to(ko.with_name('real.ko'))),
+                 None),
+            ):
+                with self.subTest(label), tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d2:
+                    with self.provider_env(Path(d2), real_secure_file=True) as (cfg, ko, calls, init_prov, kexec_disable):
+                        tamper(ko)
+                        if error is None:   # O_NOFOLLOW: the kernel refuses the symlink (ELOOP)
+                            with self.assertRaises(OSError):
+                                h.ensure_provider(cfg)
+                        else:
+                            with self.assertRaisesRegex(h.Failure, error):
+                                h.ensure_provider(cfg)
+                        self.assertEqual(calls, [])
+                        self.assertEqual(kexec_disable.read_text(), '0\n')
+                        init_prov.assert_not_called()
+            # The owner check is live: with only root trusted, this user's files are refused.
+            if os.geteuid() != 0:
+                with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d3:
+                    with self.provider_env(Path(d3), real_secure_file=True) as (cfg, ko, calls, _i, _k), \
+                         patch.object(h, 'TRUSTED_UIDS', frozenset({0})):
+                        with self.assertRaisesRegex(h.Failure, 'not root-owned'):
+                            h.ensure_provider(cfg)
+                        self.assertEqual(calls, [])
+
+    def test_unified_kernel_and_auto_resolve_with_dynamic_ko_sha256(self):
+        for manifest_kernel in ('7.2.11-15-4-ARCH', 'auto'):
+            with self.subTest(kernel=manifest_kernel), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+                with self.provider_env(Path(d), running_release='7.2.11-15-4-ARCH',
+                                       manifest_kernel=manifest_kernel) as (cfg, ko, calls, init_prov, kexec_disable):
+                    h.ensure_provider(cfg)
+                    self.assertEqual(kexec_disable.read_text(), '1\n')
+                    self.assertIn(['/usr/bin/modinfo', '-F', 'vermagic', str(ko)], calls)
+                    self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                    init_prov.assert_called_once_with(cfg)
+
+    def test_kernel_release_mismatch_rejects_before_insmod(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), running_release='7.2.11-15-4-ARCH',
+                                   manifest_kernel='7.2.11-15vmapple-1-ARCH') as (cfg, _ko, calls, init_prov, kexec_disable):
+                with self.assertRaisesRegex(h.Failure, 'running kernel'):
+                    h.ensure_provider(cfg)
+                self.assertEqual(calls, [])
+                self.assertEqual(kexec_disable.read_text(), '0\n')
+                init_prov.assert_not_called()
+
+    def test_vermagic_mismatch_and_prefix_trap_reject_before_insmod(self):
+        for bad_magic in (
+            b'7.2.11-15vmapple-1-ARCH SMP preempt mod_unload aarch64\n',
+            b'7.2.11-15-4-ARCH-custom SMP preempt mod_unload aarch64\n',
+            b'7.2.11-15-4-ARCH\n',
+            b'',
+        ):
+            with self.subTest(vermagic=bad_magic), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+                with self.provider_env(Path(d), running_release='7.2.11-15-4-ARCH',
+                                       manifest_kernel='auto', vermagic=bad_magic) as (cfg, _ko, calls, init_prov, kexec_disable):
+                    with self.assertRaisesRegex(h.Failure, 'vermagic'):
+                        h.ensure_provider(cfg)
+                    self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
+                    self.assertEqual(kexec_disable.read_text(), '0\n')
+                    init_prov.assert_not_called()
+
+    def test_ko_hash_mismatch_before_insmod_fails_closed(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), running_release='7.2.11-15-4-ARCH',
+                                   manifest_kernel='auto') as (cfg, ko, calls, init_prov, kexec_disable):
+                with patch.object(h, 'sha256_file', return_value='0' * 64):
+                    with self.assertRaisesRegex(h.Failure, 'digest mismatch'):
+                        h.ensure_provider(cfg)
+                self.assertEqual(calls, [])
+                self.assertEqual(kexec_disable.read_text(), '0\n')
+                init_prov.assert_not_called()
+
+    def test_snapshot_module_or_bound_driver_still_blocks_provider(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), snapshot=True) as (cfg, _ko, calls, _init, _kd):
+                with self.assertRaisesRegex(h.Failure, 'another AES provider'):
+                    h.ensure_provider(cfg)
+                self.assertEqual(calls, [])
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            root = Path(d)
+            with self.provider_env(root, loaded=False) as (cfg, _ko, calls, _init, _kd):
+                (root / 'sys/bus/platform/devices/39b060000.crypto/driver').symlink_to(
+                    root / 'sys/bus/platform/drivers/wrong-driver')
+                with self.assertRaisesRegex(h.Failure, 'owned or missing'):
+                    h.ensure_provider(cfg)
+                self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
+
+    def test_uname_patch_stays_inside_the_helpers_module(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), running_release='9.9.9-fake'):
+                self.assertEqual(h.os.uname().release, '9.9.9-fake')
+                self.assertNotEqual(os.uname().release, '9.9.9-fake')
+                self.assertIs(h.os.path, os.path)
+
+    def test_already_loaded_matching_provider_is_reused_without_insmod(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), loaded=True) as (cfg, ko, calls, init_prov, kexec_disable):
+                # An already-mapped AES IRQ is expected once the provider runs.
+                (self.sys_irq / '11').mkdir()
+                (self.sys_irq / '11/hwirq').write_text(f'{0x1045d}\n')
+                h.ensure_provider(cfg)
+                self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls), calls)
+                self.assertIn(['/usr/bin/objcopy', '--dump-section', '.note.gnu.build-id=/dev/stdout',
+                               str(ko), '/dev/null'], calls)
+                self.assertEqual(kexec_disable.read_text(), '0\n')   # only written before an insmod
+                init_prov.assert_called_once_with(cfg)
+
+    def test_already_loaded_with_unexpected_aes_owner_fails(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            root = Path(d)
+            with self.provider_env(root, loaded=True) as (cfg, _ko, calls, init_prov, _kd):
+                (self.board / 'driver').unlink()
+                (self.board / 'driver').symlink_to(root / 'sys/bus/platform/drivers/apple-sio-aes')
+                with self.assertRaisesRegex(h.Failure, 'unexpected AES owner'):
+                    h.ensure_provider(cfg)
+                self.assertFalse(any(c[0] in ('/usr/bin/insmod', '/usr/bin/objcopy') for c in calls), calls)
+                init_prov.assert_not_called()
+
+    def test_already_loaded_with_another_build_id_fails(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), loaded=True, loaded_note=b'OLDBUILD') as (cfg, _ko, calls, init_prov, kd):
+                with self.assertRaisesRegex(h.Failure, 'does not match the manifest-pinned module'):
+                    h.ensure_provider(cfg)
+                self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
+                init_prov.assert_not_called()
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            # An empty pinned note never matches, even an empty loaded one.
+            with self.provider_env(Path(d), loaded=True, loaded_note=b'', pinned_note=b'') as (cfg, _ko, _c, init_prov, _kd):
+                with self.assertRaisesRegex(h.Failure, 'manifest-pinned'):
+                    h.ensure_provider(cfg)
+                init_prov.assert_not_called()
+
+    def test_build_id_mismatch_after_insmod_fails_closed(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), insmod_note=b'SOMETHING-ELSE') as (cfg, ko, calls, init_prov, kexec_disable):
+                with self.assertRaisesRegex(h.Failure, 'does not match the manifest-pinned module'):
+                    h.ensure_provider(cfg)
+                self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                self.assertEqual(kexec_disable.read_text(), '1\n')
+                init_prov.assert_not_called()
+
+    def test_loaded_kexec_image_blocks_before_insmod(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), kexec='1') as (cfg, _ko, calls, init_prov, kexec_disable):
+                with self.assertRaisesRegex(h.Failure, 'kexec image is loaded'):
+                    h.ensure_provider(cfg)
+                self.assertEqual(calls, [])
+                self.assertEqual(kexec_disable.read_text(), '0\n')
+                init_prov.assert_not_called()
+
+    def test_already_mapped_aes_irq_blocks_insmod(self):
+        for hwirqs in ((0x1045d,), (42, 0x1045d, 7)):
+            with self.subTest(hwirqs=hwirqs), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+                with self.provider_env(Path(d), hwirqs=hwirqs) as (cfg, _ko, calls, init_prov, kexec_disable):
+                    with self.assertRaisesRegex(h.Failure, 'AES IRQ already mapped; normal reboot required'):
+                        h.ensure_provider(cfg)
+                    self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
+                    self.assertEqual(kexec_disable.read_text(), '0\n')
+                    init_prov.assert_not_called()
+        # Neighbouring IRQ numbers are not the AES one.
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), hwirqs=(0x1045c, 0x1045e)) as (cfg, _ko, calls, init_prov, _kd):
+                h.ensure_provider(cfg)
+                init_prov.assert_called_once_with(cfg)
+
+    @unittest.skipUnless(os.geteuid() == 0 and sys.platform == 'linux', 'Linux root manifest/ko ownership contract')
+    def test_root_manifest_pins_dynamic_ko_sha256_with_real_secure_file(self):
+        with tempfile.TemporaryDirectory(dir='/run') as d:
+            root = Path(d)
+            root.chmod(0o755)
+            dt = root / 'proc-dt'
+            (dt / 'soc/crypto@39b060000').mkdir(parents=True)
+            (dt / 'soc/crypto@39b060000/status').write_bytes(b'okay\0')
+            pkg = root / 'pkg'
+            pkg.mkdir(mode=0o755)
+            ko = pkg / 'omvm-uid1-provider.ko'; ko.write_bytes(b'real-root-ko-bytes'); ko.chmod(0o644)
+            diag = pkg / 'diagnostic'; diag.write_bytes(b'diag'); diag.chmod(0o755)
+            seeds = pkg / 'seeds.bin'; seeds.write_bytes(b's' * 32); seeds.chmod(0o644)
+            backend = pkg / 'backend'; backend.write_bytes(b'be'); backend.chmod(0o755)
+            cache = pkg / 'cache'; cache.mkdir(mode=0o755)
+            asset = cache / 'asset'; asset.write_bytes(b'cache'); asset.chmod(0o644)
+            ident = pkg / 'one.id'; ident.write_bytes(b'i' * 16); ident.chmod(0o600)
+            digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+            cfg = {
+                'version': 1, 'allow_uid': 1000,
+                'provider': {
+                    'kernel': '7.2.11-15-4-ARCH',
+                    'module': {'path': str(ko), 'sha256': digest(ko)},
+                    'diagnostic': {'path': str(diag), 'sha256': digest(diag)},
+                    'seeds': {'path': str(seeds), 'sha256': digest(seeds)},
+                },
+                'backend': {'path': str(backend), 'sha256': digest(backend)},
+                'cache': {'path': str(cache), 'files': {'asset': digest(asset)}},
+                'vms': {'one': {'identifier': {'path': str(ident), 'sha256': digest(ident)}}},
+            }
+            with patch.object(h, 'DEVICE_TREE', dt), \
+                 patch.object(h, 'BOARD', root / 'no-board'), \
+                 patch.object(h, 'REVIEWED_DIAGNOSTIC_SHA256', {digest(diag)}), \
+                 patch.object(h, 'SEEDS_SHA256', digest(seeds)):
+                h.validate(cfg)
+                self.assertEqual(h.sha256_file(ko), digest(ko))
+                ko.write_bytes(b'tampered-ko')
+                with self.assertRaisesRegex(h.Failure, 'digest mismatch'):
+                    h.validate(cfg)
+
+
+class InstallerBoardTests(unittest.TestCase):
+    """share/install-apple-helpers.py refuses another board before it reads the
+    manifest or touches anything (as root, as it always runs)."""
+
+    def load_installer(self):
+        spec = importlib.util.spec_from_file_location('omvm_install_helpers', SRC.parent / 'install-apple-helpers.py')
+        inst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst)
+        return inst
+
+    def run_installer(self, compatible):
+        inst = self.load_installer()
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            dt = Path(d) / 'dt'
+            dt.mkdir()
+            if compatible is not None:
+                (dt / 'compatible').write_bytes(compatible)
+            reached = inst.helpers.Failure('reached the manifest')
+            with patch.object(inst, 'os', OsProxy(geteuid=lambda: 0)), \
+                 patch.object(inst.helpers, 'DEVICE_TREE', dt), \
+                 patch.object(inst.helpers, 'secure_file', side_effect=reached) as read, \
+                 patch.object(inst.helpers, 'command', side_effect=AssertionError('command ran')), \
+                 patch.object(inst, 'atomic', side_effect=AssertionError('wrote a file')), \
+                 patch.object(sys, 'argv', ['install-apple-helpers.py', str(Path(d) / 'manifest.json')]):
+                with self.assertRaises(inst.helpers.Failure) as failure:
+                    inst.main()
+            return str(failure.exception), read
+
+    def test_other_boards_are_refused_before_the_manifest_is_read(self):
+        for compatible in (b'apple,j413\0apple,t8112\0', b'apple,j314s\0apple,t6000\0', b'', None,
+                           b'apple,j314c-foo\0', b'apple,j314cx\0', b'xapple,j314c\0'):
+            with self.subTest(compatible=compatible):
+                message, read = self.run_installer(compatible)
+                self.assertIn('unsupported board', message)
+                self.assertIn('J314c', message)
+                read.assert_not_called()
+
+    def test_j314c_goes_on_to_the_manifest(self):
+        message, read = self.run_installer(b'apple,j314c\0apple,t6001\0')
+        self.assertEqual(message, 'reached the manifest')
+        read.assert_called_once()
+
+    def test_non_root_is_refused_first(self):
+        inst = self.load_installer()
+        with patch.object(inst, 'os', OsProxy(geteuid=lambda: 1000)), \
+             patch.object(inst.helpers, 'require_supported_board', side_effect=AssertionError('board read')), \
+             patch.object(sys, 'argv', ['install-apple-helpers.py', '/nonexistent/manifest.json']):
+            with self.assertRaisesRegex(inst.helpers.Failure, 'run installer as root'):
+                inst.main()
 
 
 class TwoGateTests(unittest.TestCase):
