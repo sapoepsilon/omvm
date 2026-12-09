@@ -55,6 +55,15 @@ def last_line(*texts):
     return ""
 
 
+def exists(path):
+    """Path.exists that says False instead of raising when a parent is not
+    traversable (Python <= 3.12 raises PermissionError there)."""
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
 def is_file(path):
     try:
         return Path(path).is_file()
@@ -97,7 +106,7 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     board_ok = APPLE_SERVICES_BOARD in compatible
     board = compatible[0] if compatible else "unknown board"
 
-    flag = (vm_dir / "apple_services").exists()
+    flag = exists((vm_dir / "apple_services"))
     try:
         has_serial = (vm_dir / "serial").is_file() and (vm_dir / "serial").stat().st_size > 0
     except OSError:
@@ -114,13 +123,13 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     # own VMDIR/identity-provider.json wins over the host-wide one.
     vm_provider = vm_dir / "identity-provider.json"
     host_provider = Path(config_dir) / "omvm" / "apple-services" / "identity-provider.json"
-    provider = "vm" if vm_provider.exists() else "host" if host_provider.exists() else None
+    provider = "vm" if exists(vm_provider) else "host" if exists(host_provider) else None
 
-    has_sep_conf = p["sep_conf"].exists()
-    has_template = p["template_json"].exists()
+    has_sep_conf = exists(p["sep_conf"])
+    has_template = exists(p["template_json"])
     has_qemu = is_file(apple_qemu) and os.access(apple_qemu, os.X_OK)
-    has_sep_sock = p["sep_sock"].exists()
-    has_uid1_dev = p["uid1_dev"].exists()
+    has_sep_sock = exists(p["sep_sock"])
+    has_uid1_dev = exists(p["uid1_dev"])
 
     def active(unit):
         rc, out, _ = run(["systemctl", "is-active", unit], 5)
@@ -134,7 +143,7 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     # UID1 module itself is checked at runtime (its device and service below);
     # its path is the root manifest's, not a fixed one.
     enrolled, helpers_ready, enrol_why = False, None, ""
-    if p["manifest_json"].exists():
+    if exists(p["manifest_json"]):
         parsed = False
         try:
             data = json.loads(p["manifest_json"].read_text())

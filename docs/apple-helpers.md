@@ -171,7 +171,9 @@ It copies this omvm's helper and units over the installed ones (the SEP signer's
 script and unit only where they are installed), backing up what it replaces,
 rewrites the helper sudo rule (which now also allows `check`), reloads systemd
 when it is running, then runs `repin`. It does nothing on a host without the
-helpers and never starts, stops or restarts a service. If the hook did not run,
+helpers and never starts, stops or restarts a service. A manifest that pins an
+imported module (not the packaged path) is left as it is, with a note, and the
+hook still succeeds; `repin` run by itself refuses it. If the hook did not run,
 the UID1 provider service re-pins a stale packaged pin itself at boot, with the
 same checks, before it loads the module; a manifest that still does not match
 names the command above. `omvm helpers check` (sudo, no password, through the

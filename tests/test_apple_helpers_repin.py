@@ -154,7 +154,10 @@ def patched(host: Host, *, running=NEW_KVER, validate=None):
             raise h.Failure('artifact digest mismatch')
         return cfg
 
+    dirs = []
+
     def private_dir(path):
+        dirs.append(Path(path))
         Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
 
     packaged = host.ko
@@ -177,7 +180,7 @@ def patched(host: Host, *, running=NEW_KVER, validate=None):
             if data['provider']['module']['path'] == '/usr/lib/omvm-apple-services/omvm-uid1-provider.ko':
                 data['provider']['module']['path'] = str(packaged)
                 path.write_text(json.dumps(data))
-        yield SimpleNamespace(calls=calls, validate=validated)
+        yield SimpleNamespace(calls=calls, validate=validated, dirs=dirs)
 
 
 def quiet(fn, *args):
@@ -269,6 +272,9 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(oct(host.config.stat().st_mode & 0o777), '0o600')
         # The manifest it replaced is kept, and the new one validated first.
         self.assertEqual([b.read_bytes() for b in host.backups.iterdir()], [before])
+        # Only the backup directory itself is held to root 0700: its parent is
+        # made by plain `mkdir -p` (0755) on a real host and must not fail this.
+        self.assertEqual(p.dirs, [host.backups])
         p.validate.assert_called_once()
         tpl = json.loads(host.template.read_text())
         self.assertEqual(tpl['provider']['kernel'], NEW_KVER)
@@ -336,16 +342,70 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(host.template.read_bytes(), before)
         self.assertEqual(json.loads(host.config.read_text())['provider']['kernel'], NEW_KVER)
 
+    def test_current_manifest_with_a_stale_template_rewrites_the_template(self):
+        host = Host(self.root)
+        with patched(host):
+            quiet(h.repin)
+            manifest = host.config.read_bytes()
+            tpl = json.loads(host.template.read_text())
+            tpl['provider'] = dict(tpl['provider'], kernel=OLD_KVER)
+            host.template.write_text(json.dumps(tpl))
+            os.chmod(host.template, 0o644)
+            changed, out = quiet(h.repin)
+        self.assertTrue(changed)
+        self.assertIn('re-pinned', out)
+        self.assertEqual(host.config.read_bytes(), manifest)
+        self.assertEqual(json.loads(host.template.read_text())['provider']['kernel'], NEW_KVER)
+        # The template belongs to the import: its mode is kept.
+        self.assertEqual(oct(host.template.stat().st_mode & 0o777), '0o644')
+
+    def test_bad_template_leaves_the_manifest_as_it_was(self):
+        host = Host(self.root)
+        with patched(host):
+            host.template.write_text('{not json')
+            before = host.config.read_bytes()
+            with self.assertRaises(ValueError):
+                h.repin()
+        self.assertEqual(host.config.read_bytes(), before)
+        self.assertFalse(host.backups.exists())
+
+    def test_truncated_mtree_is_a_clean_failure(self):
+        for label, data in (('truncated', lambda b: b[:len(b) // 2]), ('not gzip', lambda b: b'garbage')):
+            with self.subTest(label), tempfile.TemporaryDirectory() as d:
+                host = Host(Path(d))
+                mtree = host.entry() / 'mtree'
+                mtree.write_bytes(data(mtree.read_bytes()))
+                with patched(host), self.assertRaisesRegex(h.Failure, 'unreadable package mtree'):
+                    h.packaged_module()
+
+    def test_two_packages_named_linux_aurora_or_no_mtree_line_are_refused(self):
+        host = Host(self.root)
+        host.package('linux-aurora', '7.2.11.aurora15-7', NEW_KVER, b'uid1-ko-new')
+        with patched(host), self.assertRaisesRegex(h.Failure, 'no kernel package owns the UID1 module'):
+            h.packaged_module()
+        with tempfile.TemporaryDirectory() as d:
+            host = Host(Path(d))
+            mtree = host.entry() / 'mtree'
+            mtree.write_bytes(gzip.compress(b'\n'.join(
+                l for l in gzip.decompress(mtree.read_bytes()).splitlines() if b'uid1-provider.ko' not in l)))
+            with patched(host), self.assertRaisesRegex(h.Failure, 'is not in its package mtree'):
+                h.packaged_module()
+
     def test_real_pacman_entry_reads_through_secure_file(self):
         # secure_file as written (root-owned, no writable ancestors) on the
         # package database, with this user trusted: the parser sees the same.
+        # secure_file also checks every ancestor's owner: only a home this
+        # user (or root) owns all the way up, none of it group/world-writable.
         base = None
-        for candidate in (str(Path.home()),):
-            p = Path(candidate).resolve()
-            if all(not (q.stat().st_mode & 0o022) for q in (p, *p.parents)):
+        try:
+            p = Path.home().resolve()
+            if (all(q.stat().st_uid in (0, os.getuid()) and not (q.stat().st_mode & 0o022)
+                    for q in (p, *p.parents)) and os.access(p, os.W_OK)):
                 base = p
+        except (OSError, RuntimeError):
+            pass
         if base is None:
-            self.skipTest('no directory without group/world-writable ancestors')
+            self.skipTest('no writable home without group/world-writable or foreign-owned ancestors')
         with tempfile.TemporaryDirectory(dir=base, prefix='omvm-repin-') as d:
             os.chmod(d, 0o755)
             host = Host(Path(d))
@@ -526,6 +586,39 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(self.sep_unit.read_bytes(), (SHARE / 'omvm-sep-identity.service').read_bytes())
         self.assertEqual(self.sep.read_bytes(), (SHARE / 'sep-identity-provider.py').read_bytes())
 
+    def test_helper_without_a_manifest_is_refreshed_but_not_repinned(self):
+        self.install_old(manifest=False)
+        with self.env():
+            rc, out = self.refresh()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.helper.read_bytes(), (SHARE / 'apple-helpers.py').read_bytes())
+        self.assertNotIn(['repin'], self.calls)
+        self.assertFalse(self.sudoers.exists())
+
+    def test_imported_module_manifest_is_noted_and_the_hook_succeeds(self):
+        self.install_old()
+        cfg = self.root / 'etc/omvm/apple-helpers.json'
+        cfg.write_text(json.dumps({'allow_uid': 1000, 'provider': {
+            'module': {'path': '/var/lib/omvm/uid1-v3/omvm-uid1-provider.ko', 'sha256': '6' * 64}}}))
+        with self.env():
+            rc, out = self.refresh()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(['repin'], self.calls)
+        self.assertIn('pins the imported module /var/lib/omvm/uid1-v3/omvm-uid1-provider.ko', out)
+
+    def test_malformed_manifest_fails_before_anything_is_copied(self):
+        for content in ('{not json', json.dumps({'allow_uid': '1000; ALL'}), json.dumps([1000])):
+            with self.subTest(content=content):
+                if not self.helper.exists():
+                    self.install_old()
+                (self.root / 'etc/omvm/apple-helpers.json').write_text(content)
+                with self.env():
+                    with self.assertRaises((self.inst.helpers.Failure, ValueError)):
+                        self.refresh()
+                self.assertEqual(self.helper.read_text(), 'old helper\n')
+                self.assertFalse(self.sudoers.exists())
+                self.assertNotIn(['repin'], self.calls)
+
     def test_chroot_or_image_build_skips_daemon_reload(self):
         self.install_old()
         with self.env():
@@ -589,7 +682,9 @@ class DoctorTierTests(unittest.TestCase):
         (h.vmdir('macos') / 'apple_services').touch()
         r = h.run('doctor', OMVM_TIER='basic', OMVM_HELPERS_ROOT=str(root))
         self.assertIn('profile tier: basic for new VMs; apple-services (experimental opt-in) VMs: macos', r.stdout)
-        self.assertIn('only verified on J314c', r.stdout)
+        # A failure (✗), not a warning: doctor exits 1 for other reasons too.
+        self.assertTrue(any(l.lstrip().startswith('✗') and 'only verified on J314c' in l
+                            for l in r.stdout.splitlines()), r.stdout)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_identity_definition_counts_as_apple_services(self):
@@ -620,6 +715,12 @@ class DoctorTierTests(unittest.TestCase):
         self.install_helpers(root, stale=True)
         r = h.run('doctor', OMVM_TIER='basic', OMVM_HELPERS_ROOT=str(root))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        # Both are failures (✗), not warnings: doctor exits 1 for other reasons too.
+        lines = r.stdout.splitlines()
+        self.assertTrue(any(l.lstrip().startswith('✗') and 'installed Apple helpers differ from omvm' in l
+                            for l in lines), r.stdout)
+        self.assertTrue(any(l.lstrip().startswith('✗') and 'UID1 module changed since it was pinned' in l
+                            for l in lines), r.stdout)
         self.assertIn('installed Apple helpers differ from omvm', r.stdout)
         self.assertIn('omvm-apple-helpers', r.stdout)
         self.assertIn('install-apple-helpers.py --refresh', r.stdout)
@@ -657,6 +758,7 @@ class PackagingTests(unittest.TestCase):
             self.assertIn('usr/lib/omvm/share/' + name, targets)
             self.assertTrue((SHARE / name).is_file(), name)
         self.assertRegex(text, r'(?m)^Type = Path$')
+        self.assertRegex(text, r'(?m)^Operation = Install$')
         self.assertRegex(text, r'(?m)^Operation = Upgrade$')
         self.assertRegex(text, r'(?m)^When = PostTransaction$')
         self.assertRegex(text, r'(?m)^Exec = /usr/bin/python3 -I /usr/lib/omvm/share/install-apple-helpers.py --refresh$')
@@ -678,6 +780,15 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('--device /dev/sep-bio', text)
         # As systemd runs it ($$ -> $), with the device and a short limit swapped in.
         script = wait[len("/bin/sh -c '"):-1].replace('$$', '$')
+        # 120 polls of 0.5 s: the 60 s the unit's comment states.
+        self.assertIn('-le 120', script)
+        self.assertIn('sleep 0.5', script)
+        self.assertIn('wait up to 60 s', text)
+        # Each failed start (60 s wait + RestartSec) must fit StartLimitBurst
+        # times into StartLimitIntervalSec, or the limit can never trip.
+        limits = dict(re.findall(r'^(StartLimitIntervalSec|StartLimitBurst|RestartSec)=(\d+)$', text, re.M))
+        self.assertLess((60 + int(limits['RestartSec'])) * int(limits['StartLimitBurst']),
+                        int(limits['StartLimitIntervalSec']))
         with tempfile.TemporaryDirectory() as d:
             ok = subprocess.run(['sh', '-c', script.replace('/dev/sep-bio', '/dev/null')],
                                 capture_output=True, text=True, timeout=10)

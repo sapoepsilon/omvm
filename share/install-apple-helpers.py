@@ -86,20 +86,35 @@ def refresh():
         print('omvm Apple helpers are not installed here; nothing to refresh')
         return 0
     helpers.require_supported_board()
+    # Read and check the manifest before anything is copied: a malformed one
+    # fails here, with nothing changed, and never reaches the sudo rule.
+    cfg=None
+    if helpers.CONFIG.exists():
+        cfg=helpers.config()
+        helpers.require(isinstance(cfg,dict) and type(cfg.get('allow_uid')) is int and cfg['allow_uid']>0,
+                        'invalid manifest: allow_uid')
     changed=[]
     for target,(source,mode) in DESTINATIONS.items():
         if place(target,HERE/source,mode):changed.append(str(target))
     for target,(source,mode) in SEP_DESTINATIONS.items():
         if target.exists() and place(target,HERE/source,mode):changed.append(str(target))
-    if helpers.CONFIG.exists():
-        content=sudoers(helpers.config()['allow_uid']).encode()
+    if cfg is not None:
+        content=sudoers(cfg['allow_uid']).encode()
         if not SUDOERS.exists() or SUDOERS.read_bytes()!=content:
             atomic(SUDOERS,content,0o440); changed.append(str(SUDOERS))
     if changed and SYSTEMD_RUNNING.is_dir():
         helpers.command(['/usr/bin/systemctl','daemon-reload'])
     print('Refreshed: '+', '.join(changed) if changed else 'Installed helpers already match this omvm.')
     status=0
-    if helpers.CONFIG.exists():
+    provider=cfg.get('provider') if cfg is not None else None
+    module=provider.get('module') if isinstance(provider,dict) else None
+    pinned=module.get('path') if isinstance(module,dict) else None
+    if isinstance(pinned,str) and pinned!=str(helpers.PACKAGED_MODULE):
+        # An imported (non-packaged) module is never re-pinned automatically;
+        # that is the expected state of such a host, not a failed update.
+        print(f'UID1 provider pins the imported module {pinned}, which kernel updates do not '
+              'replace: not re-pinned (import the Apple services again to follow the kernel package)')
+    elif cfg is not None:
         try:
             helpers.repin()
         except (helpers.Failure,OSError,ValueError,KeyError,subprocess.TimeoutExpired) as exc:

@@ -29,7 +29,11 @@ qemu-vmapple installed answers like one without. Not every host fact is redirect
 look at `uname -m`, `getconf PAGESIZE` and /dev/kvm: a test of those paths gets
 the answer of the host it runs on (an x86_64 CI box and the J314c laptop
 differ), so assert only on what comes before them. The system Vulkan driver
-path is redirected (OMVM_SYS_ICD).
+path is redirected (OMVM_SYS_ICD), and so are the packaged Mesa ICD
+(OMVM_PKG_MESA) and the installed Apple helpers (OMVM_HELPERS_ROOT, a prefix
+for /usr/local/libexec/omvm-apple-helpers and its units, which doctor, the
+start-time staleness warning and virt-hook's admission gate test): a host with
+either installed answers like one without.
 
 bin/omvm resets PATH to the system directories when it runs as root; the copy
 the harness makes (wrapper and `omvm_lib`) has that reset removed, so the stubs
@@ -89,7 +93,9 @@ HOST_TOOLS = (
     "true", "truncate", "uname", "uniq", "wc", "xargs",
 )
 HOST = {t: shutil.which(t) for t in HOST_TOOLS}
-HOST["python3"] = HOST["python3"] or sys.executable
+# The interpreter running the suite, not a pyenv/asdf shim found on PATH: a
+# shim breaks under the stripped PATH and fake HOME.
+HOST["python3"] = sys.executable or HOST["python3"]
 REAL_CP = shutil.which("cp")
 # Tools bin/omvm may run that act on the real host (root, packages, desktop,
 # device tree). OmvmEnv stubs each one: it logs "DENIED <tool> <args>" and fails.
@@ -398,7 +404,13 @@ class OmvmEnv:
             case "${{1:-}}" in
             define)
                 [ -e {q(self.define_fails)} ] && {{ echo "error: define refused" >&2; exit 1; }}
-                n="$({q(HOST["python3"])} -c 'import sys,xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).findtext("name"))' "$2")"
+                # libvirt refuses unparseable XML and a domain without a name;
+                # the name is a plain file name here, never a path.
+                n="$({q(HOST["python3"])} -c 'import sys,xml.etree.ElementTree as E; print(E.parse(sys.argv[1]).findtext("name") or "")' "$2")" \
+                    || {{ echo "error: XML error in $2" >&2; exit 1; }}
+                case "$n" in
+                ""|.|..|*/*) echo "error: invalid domain name '$n'" >&2; exit 1 ;;
+                esac
                 cp "$2" "$d/$n.xml" ;;
             undefine)
                 have "$2"; rm -f "$d/$2.xml" "$d/$2.autostart" ;;
@@ -464,6 +476,11 @@ class OmvmEnv:
             "OMVM_APPLE_QEMU": str(self.base / "no-apple-qemu"),
             "OMVM_VK_ICD": str(self.icd),
             "OMVM_SYS_ICD": str(self.base / "no-system-icd" / "asahi_icd.aarch64.json"),
+            # Never the host's packaged Mesa ICD (/usr/lib/mesa-honeykrisp-vmapple).
+            "OMVM_PKG_MESA": str(self.base / "no-pkg-mesa"),
+            # Never the host's installed Apple helpers (/usr/local/libexec,
+            # /etc/systemd/system): doctor, start and virt-hook see none.
+            "OMVM_HELPERS_ROOT": str(self.base / "no-helpers-root"),
             "TMPDIR": str(self.tmp),
             "OMVM_DISPLAY_FOLLOW": "0",
             "OMVM_TEST_DT_COMPAT": str(self.dt),

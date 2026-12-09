@@ -477,7 +477,7 @@ class ManifestTests(unittest.TestCase):
                     with self.assertRaisesRegex(h.Failure, 'digest mismatch'):
                         h.validate(cfg)
 
-    def test_seeds_and_diagnostic_pins_are_still_enforced(self):
+    def test_seed_pin_is_still_enforced(self):
         with self.manifest() as (cfg, contents, artifact, command):
             cfg['provider']['seeds']['sha256'] = 'f' * 64
             with self.assertRaisesRegex(h.Failure, 'wrong seed bundle'):
@@ -488,10 +488,16 @@ class ManifestTests(unittest.TestCase):
             ('unknown', lambda p: p.__setitem__('extra', {'path': '/fake/extra', 'sha256': '6' * 64})),
             ('typo', lambda p: p.__setitem__('update_m1n2', p.pop('update_m1n1'))),
             *((f'missing {key}', lambda p, key=key: p.pop(key)) for key in ('kernel', 'module', 'diagnostic', 'seeds')),
-            ('not a dict', lambda p: p.clear()),
+            ('empty', lambda p: p.clear()),
         ):
             with self.subTest(label), self.manifest() as (cfg, contents, artifact, command):
                 mutate(cfg['provider'])
+                with self.assertRaisesRegex(h.Failure, 'invalid provider fields'):
+                    h.validate(cfg)
+                artifact.assert_not_called()
+        for value in ([['kernel', 'module', 'diagnostic', 'seeds']], 'kernel module diagnostic seeds', None):
+            with self.subTest(provider=value), self.manifest() as (cfg, contents, artifact, command):
+                cfg['provider'] = value
                 with self.assertRaisesRegex(h.Failure, 'invalid provider fields'):
                     h.validate(cfg)
                 artifact.assert_not_called()
@@ -770,7 +776,29 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 return str(base)
         self.skipTest('no directory with trusted, non-writable ancestors for the real secure_file')
 
+    def test_only_root_is_trusted_by_default(self):
+        # The unpatched module: tests widen TRUSTED_UIDS only inside patch blocks.
+        self.assertEqual(h.TRUSTED_UIDS, frozenset({0}))
+
+    def test_ensure_provider_and_check_validate_after_the_board_gate(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d)) as (cfg, _ko, calls, init_prov, kexec_disable), \
+                 patch.object(h, 'validate', side_effect=h.Failure('manifest refused')) as validate:
+                with self.assertRaisesRegex(h.Failure, 'manifest refused'):
+                    h.ensure_provider(cfg)
+                validate.assert_called_once_with(cfg)
+                self.assertEqual(calls, [])
+                init_prov.assert_not_called()
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), compatible=b'apple,j316c\0apple,t6001\0') as (cfg, *_), \
+                 patch.object(h, 'validate', side_effect=AssertionError('manifest validated')):
+                with self.assertRaisesRegex(h.Failure, 'unsupported board'):
+                    h.check(cfg)
+
     def test_real_secure_file_pins_the_manifest_module(self):
+        # The fixtures inherit the umask; group-writable ones (umask 002) would
+        # be refused by the real secure_file for reasons this test is not about.
+        self.addCleanup(os.umask, os.umask(0o022))
         base = self.trusted_base()
         with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d:
             root = Path(d)
@@ -797,6 +825,27 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                         self.assertEqual(calls, [])
                         self.assertEqual(kexec_disable.read_text(), '0\n')
                         init_prov.assert_not_called()
+            # Ancestors, path shape and the size limit, on the real secure_file.
+            with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d4, \
+                 patch.object(h, 'TRUSTED_UIDS', frozenset({0, os.getuid()})):
+                root = Path(d4)
+                (root / 'sub').mkdir()
+                f = root / 'sub' / 'file'
+                f.write_bytes(b'12345')
+                self.assertEqual(h.secure_file(f, 5), b'12345')
+                with self.assertRaisesRegex(h.Failure, 'exceeds size limit'):
+                    h.secure_file(f, 4)
+                for bad in (Path(os.path.relpath(f)), root / 'sub' / '..' / 'sub' / 'file'):
+                    with self.subTest(path=str(bad)), self.assertRaisesRegex(h.Failure, 'path must be absolute'):
+                        h.secure_file(bad)
+                for mode in (0o775, 0o757):
+                    with self.subTest(ancestor=oct(mode)):
+                        (root / 'sub').chmod(mode)
+                        try:
+                            with self.assertRaisesRegex(h.Failure, 'ancestor is not root-owned and immutable'):
+                                h.secure_file(f)
+                        finally:
+                            (root / 'sub').chmod(0o755)
             # The owner check is live: with only root trusted, this user's files are refused.
             if os.geteuid() != 0:
                 with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d3:

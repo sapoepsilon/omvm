@@ -419,6 +419,33 @@ int main(void)
 """
         self.assertEqual(self.build_and_run(src), ["1", "1", "1", "1", "0", "0", "0"])
 
+    def test_header_is_valid_refuses_hostile_guest_requests(self):
+        # header_is_valid guards every guest request: each rule, with a valid
+        # twin next to the hostile value so the row fails only on that rule.
+        src = self.identity_prelude() + r"""
+static int check(uint32_t mlen, uint32_t blen, uint32_t nb, uint32_t boff, uint32_t tr, size_t buf_len)
+{
+    AppleIdentityHeader h = { 2, 4, 1, tr, mlen, blen, nb, boff };
+    return header_is_valid(&h, buf_len);
+}
+int main(void)
+{
+    printf("%d\n", check(16, 10, 1, 0, 0x20 + 16 + 10, 4096));   /* one buffer record fits */
+    printf("%d\n", check(16, 10, 2, 0, 0x20 + 16 + 10, 4096));   /* two records past message_len */
+    printf("%d\n", check(20, 4, 1, 4, 0x20 + 20 + 4, 4096));     /* offset leaves room for one */
+    printf("%d\n", check(20, 4, 1, 21, 0x20 + 20 + 4, 4096));    /* offset past message_len */
+    printf("%d\n", check(0xfffffff0u, 0x20, 0, 0, 0x30, 4096));  /* lengths past 32 bits */
+    printf("%d\n", check(0, 0, 0, 0, 0x20, 4096));                /* no buffers, nothing else */
+    printf("%d\n", check(0, 4, 0, 0, 0x20 + 4, 4096));            /* no buffers, buffer bytes */
+    printf("%d\n", check(8, 0, 0, 4, 0x20 + 8, 4096));            /* no buffers, an offset */
+    printf("%d\n", check(16, 10, 1, 0, 0x20 + 16 + 10, 0x20 + 16 + 10));      /* exactly fits */
+    printf("%d\n", check(16, 10, 1, 0, 0x20 + 16 + 10, 0x20 + 16 + 10 - 1));  /* one byte short */
+    printf("%d\n", check(16, 10, 1, 0, 0x20 + 16 + 9, 4096));     /* transport_len one short */
+    return 0;
+}
+"""
+        self.assertEqual(self.build_and_run(src), ["1", "0", "1", "0", "0", "1", "0", "0", "1", "0", "0"])
+
     def test_syscfg_encoder(self):
         src = self.identity_prelude() + r"""
 int main(void)
