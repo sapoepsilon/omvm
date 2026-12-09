@@ -21,7 +21,16 @@ test -f "$xip" || { echo "no such .dmg: $xip" >&2; exit 1; }
 
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 name="xcode-$$"
-GOLDEN="$src" SSH_PORT="$port" CPUS="${CPUS:-8}" RAM="${RAM:-16G}" INJECT="${INJECT:-0}" \
+# Guest size: omvm passes CPUS/RAM; run alone, the host-derived default (vm-size.py).
+if [ -z "${CPUS:-}" ] || [ -z "${RAM:-}" ]; then
+    def_size="$(python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/vm-size.py" defaults)" || def_size=""
+    read -r def_cpus def_ram <<<"$def_size" || true
+    if ! [[ ${def_cpus:-} =~ ^[1-9][0-9]*$ && ${def_ram:-} =~ ^[1-9][0-9]*$ ]]; then
+        echo "$(basename "$0"): no default guest size from vm-size.py (got '$def_size'): set CPUS and RAM" >&2
+        exit 1
+    fi
+fi
+GOLDEN="$src" SSH_PORT="$port" CPUS="${CPUS:-$def_cpus}" RAM="${RAM:-${def_ram}G}" INJECT="${INJECT:-0}" \
     "$repo_root/scripts/vm-run.sh" start "$name"
 ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no
           -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)

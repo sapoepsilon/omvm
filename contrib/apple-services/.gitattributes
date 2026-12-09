@@ -1,0 +1,7 @@
+# Provenance manifests record the exact bytes of these files (patches, source
+# snapshots, scripts), and the patches must apply byte for byte, so never
+# convert line endings on checkout or commit, whatever core.autocrlf says.
+* -text
+# Patch context lines may carry trailing whitespace from the patched source;
+# don't report it as a whitespace error (git diff --check, git apply).
+*.patch -whitespace

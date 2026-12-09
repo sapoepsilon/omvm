@@ -1,0 +1,313 @@
+{
+  "schema_version": 1,
+  "patches": [
+    {
+      "path": "linux-sep-prerequisites.patch",
+      "repository": "https://github.com/omacom/linux-aurora.git",
+      "base_commit": "b798f2b0c767e3d780896cff2f57e19e412bf954",
+      "files": [
+        {
+          "path": "drivers/soc/apple/der.rs",
+          "base_sha256": "965989ad84f58152b733b79577815f49a0ba174b596a656adae915a9ec5bc8fb",
+          "prerequisite_sha256": "717e358c6dbabb9d54c5e4973b2341caef2bf9c0da60265411449e22b5f56729"
+        },
+        {
+          "path": "drivers/soc/apple/keybag.rs",
+          "base_sha256": "b1b87d21c46332e709623fdf891fba933faffde878e7881bdcaf3d8dd42ae713",
+          "prerequisite_sha256": "bb49752e407b7a04b5558e71d2a75b6c9e975ff454fc0e4eec11ebcd1df93379"
+        },
+        {
+          "path": "drivers/soc/apple/profile.rs",
+          "base_sha256": "9f2ca393c0a70011c4d169a5c27f556597513c105d22b78bb850f58d4748fce6",
+          "prerequisite_sha256": "0bb305aa3eff0578218b3ee1cad19e2fac028fa54116e455ff281a1790fa9010"
+        },
+        {
+          "path": "drivers/soc/apple/sep.rs",
+          "base_sha256": "d5e207e37b98105b0c287a815b9fe63d521d968687d1c2239a01bfab8c029cc1",
+          "prerequisite_sha256": "65c5b6bfda1aa3792428a85b822a84fd545cbb934eb267e266a0be28340bdb5a"
+        },
+        {
+          "path": "drivers/soc/apple/shim.h",
+          "base_sha256": "db46f7e3eacf8e696b7cc398b530d9bbf5dc3f7f29e09e7a04e0ce25aa520d35",
+          "prerequisite_sha256": "6dcf2315c198b29d5280d846d86fff6d2872774aa9e6d1ec5223ff5b846b494f"
+        },
+        {
+          "path": "drivers/soc/apple/shim.rs",
+          "base_sha256": "89d2aacabc411b28671b9e0dea6718a57bec34d45df9ff57a85aca531a892308",
+          "prerequisite_sha256": "aef5d97359bdc3f80f20db198ae5b76cc8564c5dc90381857e3589d790969d03"
+        },
+        {
+          "path": "drivers/soc/apple/sks.rs",
+          "base_sha256": "58f347172e9763a1f6086d29e979034d1a7cc90a75e13ca6d6f1160c3f9346c7",
+          "prerequisite_sha256": "eb0993e309010c1e7bdaf5d9879ec8c05888d9d2f6c06988e20dca271bac3973"
+        },
+        {
+          "path": "drivers/soc/apple/store_shim.c",
+          "base_sha256": "b35c9131ad485b56a0c7c11a2f42b1b05d2c9777cd59e9f48fef51845c6a417a",
+          "prerequisite_sha256": "d6c9ddb324946fd06a1bd2aede0fa530d58c0139544096ae63574edf80f6034e"
+        },
+        {
+          "path": "drivers/soc/apple/xart_guard.rs",
+          "base_sha256": "65b47c5ea9bb98feb18f666e12a4958b78e7131bebf4fd0e45ea7b858ef1b979",
+          "prerequisite_sha256": "ad1cb7116950a1b2c0219e9de6f94193cd10290d7a7df1a252974ce5fad29ace"
+        },
+        {
+          "path": "tools/aurora-sep/XART-SAFETY.md",
+          "base_sha256": "393bd394471e33706253027c48c19d9c1c8a4f6c0d9891bad1bd1364f7081a16",
+          "prerequisite_sha256": "fd5139e90286197c49d47bd7079843c8ab1ff49660561d2950d1c19f3e9c62cf"
+        }
+      ],
+      "license": "GPL-2.0-only OR MIT (existing per-file SPDX and copyright notices retained)",
+      "sha256": "4b49e93705b43c276df245d1af18fa7d784a00309be5ebaa4539fd5981a47e28",
+      "source_commit": "392bb3fa8b60034b1eaaec9d476feaa1de70730c",
+      "source_commit_public": false,
+      "source_kind": "local and unpublished: source_commit is on the packager's linux-aurora branch pr/macos-vm-beta, which is not on the recorded repository or any public fork, so it cannot be fetched. base_commit is public; base_commit plus the two patches reproduces every recorded prerequisite and reconstruction hash without it. matches_source_commit is the packager's record and needs a tree that holds source_commit to re-check.",
+      "change": "2026-12-09: regenerated from linux-aurora source_commit (branch pr/macos-vm-beta, final reviewed 392bb3fa) with `git diff base_commit source_commit` over these paths. Each file's prerequisite_sha256 is its blob at source_commit. xart_store.rs left the list (unchanged from base at source_commit); shim.h, shim.rs, store_shim.c and tools/aurora-sep/XART-SAFETY.md joined it. Since efddb8d, store_shim.c, shim.h and shim.rs add sep_store_dir_ready() (EAGAIN until /var/lib is a writable, non-volatile directory) and sep_store_publish() (write and sync an unnamed O_TMPFILE, then link it in; EEXIST instead of replacing)."
+    },
+    {
+      "path": "qemu-identity-prerequisites.patch",
+      "repository": "https://github.com/steelbrain/qemu-reims-vgpu.git",
+      "base_commit": "1b41f5f5db4d1067d023973b9bd74c7b341e0d28",
+      "base_series": "qemu_public_base.patches, applied in order on base_commit",
+      "local_integration_commit": "760d1d0d29b07341409825eb55e760a52fd7d58f",
+      "base_kind": "public base_commit plus the omvm QEMU/USB patch series in qemu_public_base; base_sha256 values are of that reconstructed tree, whose source equals local_integration_commit (a local commit that is not on the public repository).",
+      "files": [
+        {
+          "path": "hw/vmapple/cfg.c",
+          "base_sha256": "f53649f35878743cf4a60ac080bf956230885da819f23535c0474ff4baf68a76",
+          "prerequisite_sha256": "07b5aa754e5750eaa9a2fa147ce59c1cfdc58aa9b644c18efe50208177b84931"
+        },
+        {
+          "path": "hw/vmapple/Kconfig",
+          "base_sha256": "475ce89eaeafc3e908e60d7e97e02c9ef017c9625100fb2a654a9aa06c7fdb8f",
+          "prerequisite_sha256": "523ee5b3e535f9d101bae38115387e989cf0e8e6ba7c9d2c7026195ac2ce8103"
+        },
+        {
+          "path": "hw/vmapple/meson.build",
+          "base_sha256": "6a8ebae008dbdde859c4652f80950f01879eb79e1599f333b9d9a4d3dada78c4",
+          "prerequisite_sha256": "6261f5ddd3673ba17363c32558d95f2eba133dbc630e32cf50353c1976b31f2e"
+        }
+      ],
+      "license": "GPL-2.0-or-later",
+      "sha256": "3cd46e08f4610e91ac251fe2b51a3175090831fe77c9a4e5e14ac6d9a5d34ebe",
+      "change": "2026-12-08 round 3: dma-mailbox.c and apple-fairplay.c get their own Kconfig symbols (VMAPPLE_DMA_MAILBOX, VMAPPLE_FAIRPLAY), implied by VMAPPLE, so a --without-default-devices build can leave them out; cfg.c is unchanged."
+    }
+  ],
+  "validation": [
+    {
+      "check": "linux_prerequisite_then_export_reconstruction",
+      "passed": true,
+      "files": [
+        {
+          "path": "drivers/soc/apple/bio.rs",
+          "sha256": "c41f227b459deef10de28ea658dfb067b426cad226f566a9571cdcad675ce126"
+        },
+        {
+          "path": "drivers/soc/apple/der.rs",
+          "sha256": "717e358c6dbabb9d54c5e4973b2341caef2bf9c0da60265411449e22b5f56729"
+        },
+        {
+          "path": "drivers/soc/apple/keybag.rs",
+          "sha256": "bb49752e407b7a04b5558e71d2a75b6c9e975ff454fc0e4eec11ebcd1df93379"
+        },
+        {
+          "path": "drivers/soc/apple/profile.rs",
+          "sha256": "0bb305aa3eff0578218b3ee1cad19e2fac028fa54116e455ff281a1790fa9010"
+        },
+        {
+          "path": "drivers/soc/apple/refkey.rs",
+          "sha256": "6f526cea23e8c88a14b5c611c93db30a7e3aafb4e23e5673f346dc40779ec615"
+        },
+        {
+          "path": "drivers/soc/apple/sbio.rs",
+          "sha256": "6e7ba41fc4458372272bf60d24fb60e1e438063471814c426644c96418b07c3a"
+        },
+        {
+          "path": "drivers/soc/apple/sep.rs",
+          "sha256": "65c5b6bfda1aa3792428a85b822a84fd545cbb934eb267e266a0be28340bdb5a"
+        },
+        {
+          "path": "drivers/soc/apple/shim.h",
+          "sha256": "6dcf2315c198b29d5280d846d86fff6d2872774aa9e6d1ec5223ff5b846b494f"
+        },
+        {
+          "path": "drivers/soc/apple/shim.rs",
+          "sha256": "aef5d97359bdc3f80f20db198ae5b76cc8564c5dc90381857e3589d790969d03"
+        },
+        {
+          "path": "drivers/soc/apple/sks.rs",
+          "sha256": "eb0993e309010c1e7bdaf5d9879ec8c05888d9d2f6c06988e20dca271bac3973"
+        },
+        {
+          "path": "drivers/soc/apple/store_shim.c",
+          "sha256": "d6c9ddb324946fd06a1bd2aede0fa530d58c0139544096ae63574edf80f6034e"
+        },
+        {
+          "path": "drivers/soc/apple/xart_guard.rs",
+          "sha256": "ad1cb7116950a1b2c0219e9de6f94193cd10290d7a7df1a252974ce5fad29ace"
+        },
+        {
+          "path": "include/uapi/linux/apple-sep.h",
+          "sha256": "f996d7aab288450352a91b58e47ac22c44faf55396d188a6b8f61720074a0baa"
+        },
+        {
+          "path": "tools/aurora-sep/README.md",
+          "sha256": "baa8a1f0168e6e19a27931a60e183cf89c5d6ad2a99c6d6b73311ff1a8d2c868"
+        },
+        {
+          "path": "tools/aurora-sep/XART-SAFETY.md",
+          "sha256": "fd5139e90286197c49d47bd7079843c8ab1ff49660561d2950d1c19f3e9c62cf"
+        },
+        {
+          "path": "tools/aurora-sep/aurora-sep-export-attestation",
+          "sha256": "6110943b1765e1bfba80ce30a39e0cc7f9c2bf6bd5eb321602de061b5e9260a2"
+        },
+        {
+          "path": "tools/aurora-sep/tests/test_export_attestation.py",
+          "sha256": "3021127942a6570e45eeb76dfa56111cd556d932e40532f29b2c8452d9a44edc"
+        }
+      ],
+      "pre_export_baseline_manifest_matches": true,
+      "note": "Regenerated 2026-12-09 from linux-aurora source_commit: base_commit plus both patches reproduces every listed file byte for byte at source_commit (the export tool keeps mode 100755). The prerequisite carries the SEP driver changes outside the ioctl layer (guard default keyed on J314c, keybag/xART recovery, DER booleans, the ENOENT-only store open, the store-ready check and the O_TMPFILE+link publish); the export patch carries bio.rs, sbio.rs, refkey.rs, the uapi header and the userspace tool. The tree between the two patches is a hash checkpoint only and does not build: the kernel's sep.rs already uses refkey.rs's session lock. Earlier 2026-12-08 revisions of this archive held a prototype that differed from the kernel; they are superseded.",
+      "source_commit": "392bb3fa8b60034b1eaaec9d476feaa1de70730c",
+      "matches_source_commit": true
+    },
+    {
+      "check": "qemu_prerequisite_then_cfg_reconstruction",
+      "passed": true,
+      "files": [
+        {
+          "path": "hw/vmapple/cfg.c",
+          "sha256": "9d48491659bcf200b789b526937b6c2d17ad5959bff0b6af2e9683ac78a929c6"
+        },
+        {
+          "path": "hw/vmapple/Kconfig",
+          "sha256": "523ee5b3e535f9d101bae38115387e989cf0e8e6ba7c9d2c7026195ac2ce8103"
+        },
+        {
+          "path": "hw/vmapple/meson.build",
+          "sha256": "6261f5ddd3673ba17363c32558d95f2eba133dbc630e32cf50353c1976b31f2e"
+        }
+      ]
+    },
+    {
+      "check": "kernel_aes_and_optional_irq_series_application",
+      "passed": true,
+      "patches_root": "contrib/apple-services",
+      "patches": [
+        "patches/standalone-fairplay/aes-snapshot/0001-dt-bindings-apple-t6000-aes.patch",
+        "patches/standalone-fairplay/aes-snapshot/0002-soc-apple-add-powered-aes-snapshot.patch",
+        "patches/standalone-fairplay/aes-snapshot/0003-arm64-dts-apple-describe-disabled-t6000-aes.patch",
+        "patches/standalone-fairplay/aes-snapshot/0004-OPTIONAL-enable-j314c-powered-snapshot.patch",
+        "patches/standalone-fairplay/uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch"
+      ],
+      "makefile_context_rebased_to_clean_kernel": true,
+      "snapshot_driver_bytes_preserved": true
+    },
+    {
+      "check": "qemu_configured_compiler_syntax",
+      "passed": true,
+      "files": [
+        {
+          "path": "hw/vmapple/cfg.c",
+          "passed": true,
+          "warnings_as_errors": true
+        },
+        {
+          "path": "hw/vmapple/aes.c",
+          "passed": true,
+          "warnings_as_errors": true
+        },
+        {
+          "path": "hw/vmapple/vmapple.c",
+          "passed": true,
+          "warnings_as_errors": true
+        },
+        {
+          "path": "hw/vmapple/apple-identity.c",
+          "passed": true,
+          "warnings_as_errors": true,
+          "packaging_time_warnings_as_errors": false,
+          "packaging_time_warnings": [
+            "zero-size array initializer",
+            "mixed boolean-expression parentheses",
+            "uint64_t diagnostic format",
+            "unused diagnostic variables"
+          ],
+          "note": "At packaging the preserved snapshot passed syntax checks only, with these warnings. The 2026-12-08 revision published here compiled with -Werror against the reconstructed tree."
+        },
+        {
+          "path": "hw/vmapple/dma-mailbox.c",
+          "passed": true,
+          "warnings_as_errors": true
+        },
+        {
+          "path": "hw/vmapple/apple-fairplay.c",
+          "passed": true,
+          "warnings_as_errors": true
+        },
+        {
+          "path": "hw/virtio/virtio-qmp.c",
+          "passed": true,
+          "warnings_as_errors": true
+        }
+      ],
+      "limitation": "Uses the existing configured QEMU headers/build flags; no full fresh configure/link/runtime validation. warnings_as_errors describes the published files; packaging_time_* fields keep the earlier result where it differed."
+    },
+    {
+      "check": "rust_parser_only",
+      "passed": true,
+      "files": [
+        "drivers/soc/apple/der.rs",
+        "drivers/soc/apple/keybag.rs",
+        "drivers/soc/apple/profile.rs",
+        "drivers/soc/apple/sep.rs",
+        "drivers/soc/apple/shim.rs",
+        "drivers/soc/apple/sks.rs",
+        "drivers/soc/apple/xart_guard.rs",
+        "drivers/soc/apple/bio.rs",
+        "drivers/soc/apple/sbio.rs",
+        "drivers/soc/apple/refkey.rs"
+      ],
+      "limitation": "Ran on the superseded 2026-12-08 prototype, not on the files regenerated on 2026-12-09, so its pass does not cover the published bytes. kernel_rust_compile was not performed either: no Rust check covers the current revision in omvm.",
+      "covers_published_bytes": false,
+      "checked_revision": "2026-12-08 prototype"
+    },
+    {
+      "check": "kernel_rust_compile",
+      "performed": false,
+      "passed": null,
+      "scope": "Not re-run for the 2026-12-09 regeneration: no arm64 LLVM kernel toolchain was available to this review. The source is byte-identical to linux-aurora source_commit, whose build record belongs to that unpublished branch and cannot be checked from here. The 2026-12-08 compile results applied to the superseded prototype only.",
+      "planned_toolchain": "ARCH=arm64 LLVM=1 (clang/ld.lld 18), rustc 1.89.0, bindgen 0.71.1",
+      "limitation": "No compile, link, KUnit run or hardware test was performed for this revision in omvm."
+    }
+  ],
+  "qemu_public_base": {
+    "repository": "https://github.com/steelbrain/qemu-reims-vgpu.git",
+    "base_commit": "1b41f5f5db4d1067d023973b9bd74c7b341e0d28",
+    "resulting_local_commit": "760d1d0d29b07341409825eb55e760a52fd7d58f",
+    "patches_root": "repository root",
+    "patches": [
+      "patches/graphics/qemu/0001-vmapple-on-KVM-Asahi-port-aquarat-qemu-reims-vgpu-c6.patch",
+      "patches/graphics/qemu/0002-hw-vmapple-virtio-blk-drop-the-macOS-27-vendor-capab.patch",
+      "patches/graphics/qemu/0003-hw-display-apple-gfx-headless-displays-follow-the-UI.patch",
+      "patches/graphics/qemu/0004-hw-vmapple-virtio-blk-apple-vendor-cap-property-defa.patch",
+      "patches/graphics/qemu/0005-hw-vmapple-bdif-implement-backdoor-disk-writes-macOS.patch",
+      "patches/graphics/qemu/0006-hw-vmapple-virtio-blk-ascending-capabilities-without.patch",
+      "patches/graphics/qemu/0007-hw-audio-virtio-snd-pci-x-ascending-capabilities-for.patch",
+      "patches/usb/0001-hw-usb-hcd-xhci-IOC-event-after-a-short-packet.patch"
+    ],
+    "checked_touched_files": 30,
+    "byte_equivalence_verified": true
+  },
+  "privacy_review": {
+    "personal_values_found": false,
+    "scope": "New prerequisite patch text, source comments, manifests and instructions; no captured runtime values included.",
+    "runtime_caveats": [
+      "linux-sep-prerequisites.patch keeps the base kernel's xart_guard default of 1 on every apple,t6000/apple,t6001 board except the 14-inch M1 Max MacBook Pro: a new T6000_J314C profile, selected by the board compatible apple,j314c (diag profile \"T6000/J314c\"), defaults to 0. On J314c the driver therefore does not restrict the enclave's xART rewrites or deletes, including records of other OSes on the Mac, unless xart_guard=1 is passed; with it, records created while the guard was off are refused like another OS's.",
+      "refkey_attest_acl nonzero creates the machine ref-key with an oa/odel ACL, only on J314c (EOPNOTSUPP and no key elsewhere); such a key is persisted only after a seal/unseal/sign round trip (not yet run on hardware), otherwise it is deleted with odel and no key is created again until reboot (EKEYREJECTED). An existing key file is always loaded first, even after such a rejection; the latch only stops creating a new key. While /var/lib is missing, read-only or on rootfs/tmpfs/ramfs nothing is created or latched and the call returns EAGAIN. A new key is persisted by writing an unnamed O_TMPFILE and linking it in, so the key file is either absent or complete and is never replaced. The attestation probes and their debug logs were removed. SEP_BIO_EXPORT_ATTESTATION and SEP_BIO_SYSTEM_PUBLIC_KEY return EOPNOTSUPP on every board but J314c.",
+      "On warm-attach Macs at xart_guard=1 the base kernel's once-per-install first-setup window lets the enclave rewrite one existing kind-4 locker during the first keybag create; the window is recorded as consumed before it opens. No copy of the previous value is kept (the earlier prototype's /var/lib/aurora-sep-xart-policy-previous.bin is gone)."
+    ],
+    "deployment_endorsed": false
+  }
+}

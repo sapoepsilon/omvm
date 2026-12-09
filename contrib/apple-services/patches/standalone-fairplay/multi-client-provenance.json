@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "upstream": "https://github.com/majd/ipatool.git",
+  "upstream_commit": "3e84853e2e5d60540a5022b64895d496910144eb",
+  "apply_order": [
+    "ipatool-linux-experiment.patch",
+    "multi-client-serialization.patch"
+  ],
+  "patch_sha256": {
+    "ipatool-linux-experiment.patch": "a3ae4b8b9507dbaac35a7fb8f20edb72655928f7a8c39a39c8d38006798312d6",
+    "multi-client-serialization.patch": "9728cc6c61d56d25061e0b93a0896c737cc86a065c6f8188ad9da6368ee9115b"
+  },
+  "base_file_sha256": {
+    "internal/sap/deviceaes/client.go": "4491e28d6b25ebed5c9fc8d139704d76195c3ef8c435637f03ce1cb36e0511d0",
+    "internal/sap/deviceaes/client_test.go": "0a14f3e8032abf8ae24d39b01324a65a142ef2504a63d6c27fc7e072ab6a1743",
+    "internal/sap/deviceaes/device_linux.go": null,
+    "internal/sap/deviceaes/device_linux_arm64.go": "69967f0e72bbbb86a9666a433910079fe238030de4d31ee5d793c31953ae80a7",
+    "internal/sap/deviceaes/device_unsupported.go": "070f68fabe08cffe18e837668ed70ff1dec06a2da543b355646c57181f0a728e",
+    "internal/sap/deviceaes/dsb.go": "201255f588d558b936300b3853e2fca6233b45030076b9248b48250b52b8efa6",
+    "internal/sap/deviceaes/transaction_test.go": null,
+    "internal/sap/deviceaes/transaction_linux_test.go": null,
+    "tools/omvm-fairplay-linux/README.md": "e999a1e0bf28280e1d754679b80532d72c67a1ff7ba251851167f815f47b1d30",
+    "tools/omvm-fairplay-linux/main.go": "fb99b3a23d20248ce6f5a6846ebe3532f4080f0b58b7a8720e780cb9e36724cf",
+    "tools/omvm-fairplay-linux/capabilities_test.go": null,
+    "tools/omvm-fairplay-linux/request_deadline_test.go": null,
+    "tools/omvm-uid1-diagnostic/main.go": "df0fb60dd062250163654452216d932901ed9194f95e27e1a69388279bcec0fd",
+    "tools/omvm-uid1-diagnostic/main_test.go": null
+  },
+  "result_file_sha256": {
+    "internal/sap/deviceaes/client.go": "e4ce4315bfde89479edbb1664ac017a588b2563c3466bac296e2918f10290a78",
+    "internal/sap/deviceaes/client_test.go": "6e51a15282b45fcb1597fc64738b13a48b7ab1e0ecfd326cc4a290e72f0ace98",
+    "internal/sap/deviceaes/device_linux.go": "9e8a8b7fc5d36fe9c949ec3095a3652dfa78452d0154a39fe3959aa7fe0f48e4",
+    "internal/sap/deviceaes/device_linux_arm64.go": "cb413c237dbb5e1645a6bc5f1ec33eb53ef5b53b7b5dd780e712829764a8fa3f",
+    "internal/sap/deviceaes/device_unsupported.go": "fd8413bdd1af5cb30f1f27a74d21e77e04b3daacadde37dc2c9ad0105735bd4c",
+    "internal/sap/deviceaes/dsb.go": "6c36d4cbe78e33cb8c66c7ab5728351db553c784ae4ffc268bcc6c2ffa9ce332",
+    "internal/sap/deviceaes/transaction_test.go": "60ea29fb23684c6a19f40cb496ab49d74e8dac9bdc3c1f30659305575ad26428",
+    "internal/sap/deviceaes/transaction_linux_test.go": "03e6461c7919fe5ee8afa4d6b7f7762a5871b861fe673432b5c005c53d49b3df",
+    "tools/omvm-fairplay-linux/README.md": "dc76270b02b49280c28801ce6ea7f65bee3b41600a90875e8c8be6c1387e7dc3",
+    "tools/omvm-fairplay-linux/main.go": "fbb117ad38cf93f928dd65634662fe4a94b639310c2005b69dbdac1d65a0f210",
+    "tools/omvm-fairplay-linux/capabilities_test.go": "102a898ec0fdfcb4017d8ac32e667e9e7357c0fe15b616ca78ca0f71a3423018",
+    "tools/omvm-fairplay-linux/request_deadline_test.go": "72a14ccab4cfe3749d825c14bc2dfa084c9b7e3293389857b749bc916ae3e193",
+    "tools/omvm-uid1-diagnostic/main.go": "2c29289ce79be5abb3e1bdc54f8e9f63a499ac50f4a279a5f6716bdbf295368c",
+    "tools/omvm-uid1-diagnostic/main_test.go": "1a9841cd62ec855cb17856a070c442cef582c74c771e70198fa5851dc6384030"
+  },
+  "build": {
+    "go": "go1.26.5",
+    "goos": "linux",
+    "goarch": "arm64",
+    "cgo_enabled": "0",
+    "flags": [
+      "-trimpath",
+      "-buildvcs=false"
+    ]
+  },
+  "artifacts": {
+    "omvm-fairplay-linux": {
+      "sha256": "2c6d2a0d61d70cd6ce23926602dd07dccad24c620753434b5256360df31b045e",
+      "capabilities": {
+        "schema_version": 1,
+        "device_aes_arbitration": "transaction-flock-v1"
+      },
+      "stderr_empty": true,
+      "size": 13008960
+    },
+    "omvm-uid1-diagnostic": {
+      "sha256": "fafb4669df93ba421233ec309ae7ca41bead4dc6e25212de00cfde48f0676528",
+      "capabilities": {
+        "schema_version": 1,
+        "device_aes_arbitration": "transaction-flock-v1"
+      },
+      "stderr_empty": true,
+      "size": 11908865
+    }
+  }
+}

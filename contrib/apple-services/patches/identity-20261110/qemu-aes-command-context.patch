@@ -1,0 +1,221 @@
+hw/vmapple/aes: command-context corrections (experimental, apple-services tier)
+
+Behind the new apple-aes property x-command-context (default off):
+
+- CMD_IV and CMD_STORE_IV decode their IV context from bits 26-27
+  (CMD_IV_CONTEXT_SHIFT). Upstream's CMD_IV_CONTEXT_MASK uses the
+  key-context shift, so it covers bits 27-28; bit 28 is the opcode's
+  low bit (CMD_SHIFT 28) and is always clear for CMD_IV (0x2) and
+  CMD_STORE_IV (0x6), so upstream decodes only bit 27 (context 0 or 2)
+  and ignores bit 26. Bit 26 is the only command bit whose meaning
+  changes. Both commands share one decoder, so the IV a guest stores
+  back is always the one it loaded, with the property on or off.
+- CMD_DATA honours its IV-context field (bits 25-26) instead of always
+  using IV 0.
+- A builtin key honours a 128/192-bit length request (leading key bytes);
+  a longer request keeps the builtin's 32-byte length.
+
+Unconditional (no change to cipher output):
+
+- An undefined builtin key (slots 4-7) is still selected as upstream does
+  (a zero-length key); it is now logged with LOG_GUEST_ERROR. An oversized
+  new key is still rejected as upstream does and is now logged too. The
+  builtin-key trace also records the key length.
+- CMD_DATA builds the high address bits from fifo[1] and traces only after
+  has_payload(3). Its fifo[2]/fifo[3] initialisers still read before the
+  check, as upstream does (in bounds; unused when the check fails).
+
+Why the property defaults to off: each corrected branch changes
+guest-visible AES output (an IV slot, the DATA IV, or AES-128/192 where
+upstream used AES-256), so data a guest already wrapped under upstream's
+decoding would no longer unwrap, and none of these branches has guest
+evidence. The only boot evidence is one macOS 27.2.1 guest booting to
+desktop/SSH with an earlier revision of this patch (docs/log.md,
+2026-11-11 "AES corrections pass real-guest boot"); that log records only
+256-bit keys with DATA IV context 0, not the CMD_IV or CMD_STORE_IV
+context bits. With the property off this patch leaves cipher output
+identical to upstream aes.c. Turn it on with
+-global apple-aes.x-command-context=on; omvm does not set it.
+
+This patch adds no new rejection: as in upstream aes.c, a command that
+returns false is not dropped; it stays at the FIFO head with no IRQ.
+
+diff --git a/hw/vmapple/aes.c b/hw/vmapple/aes.c
+index 9eed057eab..93b57b992d 100644
+--- a/hw/vmapple/aes.c
++++ b/hw/vmapple/aes.c
+@@ -15,6 +15,7 @@
+ #include "crypto/aes.h"
+ #include "crypto/cipher.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/vmapple/vmapple.h"
+ #include "migration/vmstate.h"
+@@ -44,6 +45,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(AESState, APPLE_AES)
+ #define CMD_IV            0x2
+ #define CMD_IV_CONTEXT_SHIFT     26
+ #define CMD_IV_CONTEXT_MASK      (0x3 << CMD_KEY_CONTEXT_SHIFT)
++/*
++ * Upstream's CMD_IV_CONTEXT_MASK above uses the key-context shift: of its
++ * bits 27-28, bit 28 is the opcode's low bit (CMD_SHIFT), always clear for
++ * CMD_IV and CMD_STORE_IV, so it decodes only bit 27 (context 0 or 2) and
++ * ignores bit 26. With x-command-context=on, CMD_IV and CMD_STORE_IV both
++ * decode the 2-bit field at CMD_IV_CONTEXT_SHIFT (bits 26-27) instead.
++ */
++#define CMD_IV_CONTEXT_FIELD_MASK (0x3 << CMD_IV_CONTEXT_SHIFT)
+ #define CMD_DSB           0x3
+ #define CMD_SKG           0x4
+ #define CMD_DATA          0x5
+@@ -134,6 +143,12 @@ struct AESState {
+     IV iv[4];
+     bool is_encrypt;
+     QCryptoCipherMode block_mode;
++    /*
++     * x-command-context: decode the IV context fields and honour 128/192-bit
++     * builtin-key requests. Off by default, which keeps upstream's
++     * guest-visible behaviour (see aes_properties).
++     */
++    bool command_context;
+ };
+ 
+ static void aes_update_irq(AESState *s)
+@@ -214,15 +229,32 @@ static bool cmd_key(AESState *s)
+     key_len = key_lens[(cmd & CMD_KEY_KEY_LEN_MASK) >> CMD_KEY_KEY_LEN_SHIFT];
+ 
+     if (key_select) {
++        if (!builtin_keys[key_select].key_len) {
++            /* Selected as upstream does (a zero-length key); only logged. */
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: builtin key %u is undefined\n",
++                          __func__, key_select);
++        }
++        s->key[ctxt] = builtin_keys[key_select];
++        /*
++         * With x-command-context=on, a 128/192-bit request uses the leading
++         * bytes of the builtin key. Otherwise, and for a request longer than
++         * the builtin key (the 64-byte encoding), the builtin keeps its own
++         * 32-byte length, as upstream does.
++         */
++        if (s->command_context && key_len < s->key[ctxt].key_len) {
++            s->key[ctxt].key_len = key_len;
++        }
+         trace_aes_cmd_key_select_builtin(ctxt, key_select,
++                                         s->key[ctxt].key_len,
+                                          s->is_encrypt ? "en" : "de",
+                                          QCryptoCipherMode_str(s->block_mode));
+-        s->key[ctxt] = builtin_keys[key_select];
+     } else {
+         trace_aes_cmd_key_select_new(ctxt, key_len,
+                                      s->is_encrypt ? "en" : "de",
+                                      QCryptoCipherMode_str(s->block_mode));
+         if (key_len > sizeof(s->key[ctxt].key)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: unsupported key length %u\n",
++                          __func__, key_len);
+             return false;
+         }
+         if (!has_payload(s, key_len / sizeof(uint32_t))) {
+@@ -237,10 +269,22 @@ static bool cmd_key(AESState *s)
+     return true;
+ }
+ 
++/*
++ * The IV context of a CMD_IV or CMD_STORE_IV command. Both always decode the
++ * same field, so the IV a guest stores back is the one it loaded.
++ */
++static uint32_t cmd_iv_context(AESState *s, uint32_t cmd)
++{
++    uint32_t mask = s->command_context ? CMD_IV_CONTEXT_FIELD_MASK
++                                       : CMD_IV_CONTEXT_MASK;
++
++    return (cmd & mask) >> CMD_IV_CONTEXT_SHIFT;
++}
++
+ static bool cmd_iv(AESState *s)
+ {
+     uint32_t cmd = s->fifo[0];
+-    uint32_t ctxt = (cmd & CMD_IV_CONTEXT_MASK) >> CMD_IV_CONTEXT_SHIFT;
++    uint32_t ctxt = cmd_iv_context(s, cmd);
+ 
+     if (!has_payload(s, 4)) {
+         /* wait for payload */
+@@ -269,7 +313,8 @@ static void dump_data(const char *desc, const void *p, size_t len)
+ static bool cmd_data(AESState *s)
+ {
+     uint32_t cmd = s->fifo[0];
+-    uint32_t ctxt_iv = 0;
++    uint32_t ctxt_iv = s->command_context ?
++        (cmd & CMD_DATA_IV_CTX_MASK) >> CMD_DATA_IV_CTX_SHIFT : 0;
+     uint32_t ctxt_key = (cmd & CMD_DATA_KEY_CTX_MASK) >> CMD_DATA_KEY_CTX_SHIFT;
+     uint32_t len = cmd & CMD_DATA_LEN_MASK;
+     uint64_t src_addr = s->fifo[2];
+@@ -280,17 +325,17 @@ static bool cmd_data(AESState *s)
+     g_autoptr(GByteArray) dst = NULL;
+     MemTxResult r;
+ 
+-    src_addr |= ((uint64_t)s->fifo[1] << 16) & 0xffff00000000ULL;
+-    dst_addr |= ((uint64_t)s->fifo[1] << 32) & 0xffff00000000ULL;
+-
+-    trace_aes_cmd_data(ctxt_key, ctxt_iv, src_addr, dst_addr, len);
+-
+     if (!has_payload(s, 3)) {
+         /* wait for payload */
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: No payload\n", __func__);
+         return false;
+     }
+ 
++    src_addr |= ((uint64_t)s->fifo[1] << 16) & 0xffff00000000ULL;
++    dst_addr |= ((uint64_t)s->fifo[1] << 32) & 0xffff00000000ULL;
++
++    trace_aes_cmd_data(ctxt_key, ctxt_iv, src_addr, dst_addr, len);
++
+     if (ctxt_key >= ARRAY_SIZE(s->key) ||
+         ctxt_iv >= ARRAY_SIZE(s->iv)) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: Invalid key or iv\n", __func__);
+@@ -368,7 +413,7 @@ static bool cmd_data(AESState *s)
+ static bool cmd_store_iv(AESState *s)
+ {
+     uint32_t cmd = s->fifo[0];
+-    uint32_t ctxt = (cmd & CMD_IV_CONTEXT_MASK) >> CMD_IV_CONTEXT_SHIFT;
++    uint32_t ctxt = cmd_iv_context(s, cmd);
+     uint64_t addr = s->fifo[1];
+     MemTxResult dma_result;
+ 
+@@ -593,6 +638,17 @@ static void aes_realize(DeviceState *dev, Error **errp)
+     }
+ }
+ 
++/*
++ * x-command-context changes guest-visible cipher output (IV slot selection,
++ * the DATA IV context and 128/192-bit builtin keys) and none of its branches
++ * has guest evidence, so it is off by default: data a guest wrapped under
++ * the upstream decoding keeps unwrapping. Turn it on with
++ * -global apple-aes.x-command-context=on.
++ */
++static const Property aes_properties[] = {
++    DEFINE_PROP_BOOL("x-command-context", AESState, command_context, false),
++};
++
+ static void aes_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -600,6 +656,7 @@ static void aes_class_init(ObjectClass *klass, const void *data)
+ 
+     dc->realize = aes_realize;
+     rc->phases.hold = aes_reset;
++    device_class_set_props(dc, aes_properties);
+ }
+ 
+ static const TypeInfo aes_info = {
+diff --git a/hw/vmapple/trace-events b/hw/vmapple/trace-events
+index afab9ac04b..847b531cf6 100644
+--- a/hw/vmapple/trace-events
++++ b/hw/vmapple/trace-events
+@@ -3,7 +3,7 @@
+ 
+ # aes.c
+ aes_read(uint64_t offset, uint64_t res) "offset=0x%"PRIx64" res=0x%"PRIx64
+-aes_cmd_key_select_builtin(uint32_t ctx, uint32_t key_id, const char *direction, const char *cipher) "[%d] Selecting builtin key %d to %scrypt with %s"
++aes_cmd_key_select_builtin(uint32_t ctx, uint32_t key_id, uint32_t key_len, const char *direction, const char *cipher) "[%d] Selecting builtin key %d size=%d to %scrypt with %s"
+ aes_cmd_key_select_new(uint32_t ctx, uint32_t key_len, const char *direction, const char *cipher) "[%d] Selecting new key size=%d to %scrypt with %s"
+ aes_cmd_iv(uint32_t ctx, uint32_t iv0, uint32_t iv1, uint32_t iv2, uint32_t iv3) "[%d] 0x%08x 0x%08x 0x%08x 0x%08x"
+ aes_cmd_data(uint32_t key, uint32_t iv, uint64_t src, uint64_t dst, uint32_t len) "[key=%d iv=%d] src=0x%"PRIx64" dst=0x%"PRIx64" len=0x%x"

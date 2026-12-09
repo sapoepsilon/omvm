@@ -17,7 +17,16 @@ repo_root="${OMVM_REPO:?set OMVM_REPO}"
 src="$1"; dst="$2"; note="$3"; shift 3
 key="${RUNNER_KEY:?set RUNNER_KEY}"
 user="${GUEST_USER:?set GUEST_USER}"   # the guest account (omvm: OMVM_GUEST_USER)
-export CPUS="${CPUS:-8}" RAM="${RAM:-16G}" INJECT="${INJECT:-0}"
+# Guest size: omvm passes CPUS/RAM; run alone, the host-derived default (vm-size.py).
+if [ -z "${CPUS:-}" ] || [ -z "${RAM:-}" ]; then
+    def_size="$(python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/vm-size.py" defaults)" || def_size=""
+    read -r def_cpus def_ram <<<"$def_size" || true
+    if ! [[ ${def_cpus:-} =~ ^[1-9][0-9]*$ && ${def_ram:-} =~ ^[1-9][0-9]*$ ]]; then
+        echo "$(basename "$0"): no default guest size from vm-size.py (got '$def_size'): set CPUS and RAM" >&2
+        exit 1
+    fi
+fi
+export CPUS="${CPUS:-$def_cpus}" RAM="${RAM:-${def_ram}G}" INJECT="${INJECT:-0}"
 test -d "$src/guest" || { echo "no $src/guest" >&2; exit 1; }
 test ! -e "$dst" || { echo "$dst exists" >&2; exit 1; }
 

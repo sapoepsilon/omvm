@@ -1,0 +1,2691 @@
+diff --git a/drivers/soc/apple/bio.rs b/drivers/soc/apple/bio.rs
+--- a/drivers/soc/apple/bio.rs
++++ b/drivers/soc/apple/bio.rs
+@@ -4,6 +4,7 @@
+ use crate::store::{Key, Store};
+ use kernel::ioctl::{_IO, _IOR, _IOW, _IOWR};
+ use kernel::prelude::*;
++use kernel::transmute::AsBytes;
+ use kernel::uaccess::{UserPtr, UserSlice};
+ 
+ pub(crate) const IFACE_VERSION: u32 = 4;
+@@ -158,6 +159,39 @@
+     pub(crate) reserved: [u8; 3],
+ }
+ 
++/// Upper bound for a complete, transport-unwrapped system-key attestation DER.
++pub(crate) const EXPORT_ATTESTATION_MAX: usize = 4096;
++
++#[repr(C)]
++pub(crate) struct ExportAttestationHeader {
++    pub(crate) version: u32,
++    pub(crate) der_len: u32,
++    pub(crate) public_key: [u8; ATTEST_PUB_LEN],
++    pub(crate) reserved: [u8; 7],
++}
++
++// This type fixes the ioctl size; the reply is built on the heap by
++// `export_attestation_reply` to keep the complete buffer off the kernel stack.
++#[repr(C)]
++pub(crate) struct ExportAttestation {
++    pub(crate) header: ExportAttestationHeader,
++    pub(crate) der: [u8; EXPORT_ATTESTATION_MAX],
++}
++
++#[repr(C)]
++pub(crate) struct SystemPublicKeyHeader {
++    pub(crate) version: u32,
++    pub(crate) system_key_type: u32,
++    pub(crate) generation: u32,
++    pub(crate) key_len: u32,
++}
++
++#[repr(C)]
++pub(crate) struct SystemPublicKey {
++    pub(crate) header: SystemPublicKeyHeader,
++    pub(crate) data: [u8; EXPORT_ATTESTATION_MAX],
++}
++
+ // Sizes are baked into the ioctl numbers.
+ static_assert!(core::mem::size_of::<Identity>() == 144);
+ static_assert!(core::mem::size_of::<Info>() == 32);
+@@ -168,6 +202,10 @@
+ static_assert!(core::mem::size_of::<VerifyPoll>() == 72);
+ static_assert!(core::mem::size_of::<Delete>() == 16);
+ static_assert!(core::mem::size_of::<Attest>() == 176);
++static_assert!(core::mem::size_of::<ExportAttestationHeader>() == 80);
++static_assert!(core::mem::size_of::<ExportAttestation>() == 4176);
++static_assert!(core::mem::size_of::<SystemPublicKeyHeader>() == 16);
++static_assert!(core::mem::size_of::<SystemPublicKey>() == 4112);
+ 
+ macro_rules! ioctl_pod {
+     (to_user: $($t:ty),*; from_user: $($u:ty),*) => {
+@@ -182,8 +220,8 @@
+     };
+ }
+ ioctl_pod! {
+-    to_user: Info, List, EnrolPoll, VerifyPoll, Attest;
+-    from_user: EnrolStart, VerifyStart, Delete, Attest
++    to_user: Info, List, EnrolPoll, VerifyPoll, Attest, ExportAttestationHeader, SystemPublicKeyHeader;
++    from_user: EnrolStart, VerifyStart, Delete, Attest, SystemPublicKeyHeader
+ }
+ 
+ const MAGIC: u32 = 0xB1;
+@@ -198,6 +236,79 @@
+ const IOC_DELETE: u32 = _IOW::<Delete>(MAGIC, 0x08);
+ const IOC_DELETE_ALL: u32 = _IO(MAGIC, 0x09);
+ pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x0a);
++pub(crate) const IOC_EXPORT_ATTESTATION: u32 = _IOR::<ExportAttestation>(MAGIC, 0x0c);
++pub(crate) const IOC_SYSTEM_PUBLIC_KEY: u32 = _IOWR::<SystemPublicKey>(MAGIC, 0x0d);
++
++// aurora-sep-export-attestation computes these by hand, and its tests compare
++// its values with these two literals.
++static_assert!(IOC_EXPORT_ATTESTATION == 0x9050_b10c);
++static_assert!(IOC_SYSTEM_PUBLIC_KEY == 0xd010_b10d);
++
++/// The header, the payload, then zeros up to `size`: every byte of the
++/// user's buffer is written.
++fn reply(header: &[u8], payload: &[u8], size: usize) -> Result<KVec<u8>> {
++    if header.len() + payload.len() > size {
++        return Err(EOVERFLOW);
++    }
++    let mut out = KVec::with_capacity(size, GFP_KERNEL)?;
++    out.extend_from_slice(header, GFP_KERNEL)?;
++    out.extend_from_slice(payload, GFP_KERNEL)?;
++    out.resize(size, 0u8, GFP_KERNEL)?;
++    Ok(out)
++}
++
++/// The complete `SEP_BIO_EXPORT_ATTESTATION` reply.
++///
++/// `EOVERFLOW` only for a DER over [`EXPORT_ATTESTATION_MAX`], as the uapi
++/// header documents. A public point that is not [`ATTEST_PUB_LEN`] bytes is a
++/// malformed enclave reply, `EIO`, as in `SEP_BIO_ATTEST`.
++pub(crate) fn export_attestation_reply(der: &[u8], public_key: &[u8]) -> Result<KVec<u8>> {
++    if der.len() > EXPORT_ATTESTATION_MAX {
++        return Err(EOVERFLOW);
++    }
++    if public_key.len() != ATTEST_PUB_LEN {
++        return Err(EIO);
++    }
++    let mut header = ExportAttestationHeader {
++        version: 1,
++        der_len: der.len() as u32,
++        public_key: [0u8; ATTEST_PUB_LEN],
++        reserved: [0u8; 7],
++    };
++    header.public_key.copy_from_slice(public_key);
++    reply(header.as_bytes(), der, core::mem::size_of::<ExportAttestation>())
++}
++
++/// Checks a `SEP_BIO_SYSTEM_PUBLIC_KEY` request: version 1, no key yet, and
++/// an all-zero `data` area, so the input area can be given a meaning later
++/// without a new version. The selector is checked by the caller against
++/// what the enclave supports.
++pub(crate) fn system_public_key_request(header: &SystemPublicKeyHeader, data: &[u8]) -> Result {
++    if header.version != 1 || header.key_len != 0 {
++        return Err(EINVAL);
++    }
++    if data.len() != EXPORT_ATTESTATION_MAX || data.iter().any(|byte| *byte != 0) {
++        return Err(EINVAL);
++    }
++    Ok(())
++}
++
++/// The complete `SEP_BIO_SYSTEM_PUBLIC_KEY` reply for request `header`.
++pub(crate) fn system_public_key_reply(
++    header: &SystemPublicKeyHeader,
++    data: &[u8],
++) -> Result<KVec<u8>> {
++    if data.len() > EXPORT_ATTESTATION_MAX {
++        return Err(EOVERFLOW);
++    }
++    let out = SystemPublicKeyHeader {
++        version: header.version,
++        system_key_type: header.system_key_type,
++        generation: header.generation,
++        key_len: data.len() as u32,
++    };
++    reply(out.as_bytes(), data, core::mem::size_of::<SystemPublicKey>())
++}
+ 
+ pub(crate) struct MatchEvidence {
+     identity: [u8; UUID_LEN],
+@@ -1036,3 +1147,103 @@
+ pub(crate) fn release(session: &mut Session) {
+     session.reset();
+ }
++
++#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
++#[::kernel::macros::kunit_tests(apple_sep_bio_reply)]
++mod tests {
++    use super::*;
++
++    fn u32_at(buf: &[u8], off: usize) -> u32 {
++        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
++    }
++
++    fn point() -> [u8; ATTEST_PUB_LEN] {
++        let mut p = [0x11u8; ATTEST_PUB_LEN];
++        p[0] = 4;
++        p
++    }
++
++    #[test]
++    fn export_reply_is_header_then_der_then_zeros() -> Result<()> {
++        let der = [0x30u8, 0x03, 0x02, 0x01, 0x07];
++        let out = export_attestation_reply(&der, &point())?;
++        assert_eq!(out.len(), core::mem::size_of::<ExportAttestation>());
++        assert_eq!(out.len(), 4176);
++        assert_eq!(u32_at(&out, 0), 1);
++        assert_eq!(u32_at(&out, 4), der.len() as u32);
++        assert!(out[8..8 + ATTEST_PUB_LEN] == point());
++        assert!(out[8 + ATTEST_PUB_LEN..80].iter().all(|b| *b == 0));
++        assert!(out[80..80 + der.len()] == der);
++        assert!(out[80 + der.len()..].iter().all(|b| *b == 0));
++        Ok(())
++    }
++
++    #[test]
++    fn export_reply_takes_a_full_der_and_no_more() -> Result<()> {
++        let mut der = KVec::new();
++        der.resize(EXPORT_ATTESTATION_MAX, 0x5a, GFP_KERNEL)?;
++        let out = export_attestation_reply(&der, &point())?;
++        assert_eq!(out.len(), 4176);
++        assert_eq!(u32_at(&out, 4), EXPORT_ATTESTATION_MAX as u32);
++        assert!(out[80..].iter().all(|b| *b == 0x5a));
++        der.push(0x5a, GFP_KERNEL)?;
++        assert_eq!(export_attestation_reply(&der, &point()).err(), Some(EOVERFLOW));
++        Ok(())
++    }
++
++    #[test]
++    fn export_reply_refuses_a_wrong_size_point_with_eio() {
++        let der = [0x30u8, 0x00];
++        assert_eq!(export_attestation_reply(&der, &point()[..64]).err(), Some(EIO));
++        let long = [4u8; ATTEST_PUB_LEN + 1];
++        assert_eq!(export_attestation_reply(&der, &long).err(), Some(EIO));
++        assert_eq!(export_attestation_reply(&der, &[]).err(), Some(EIO));
++    }
++
++    fn request(version: u32, key_len: u32) -> SystemPublicKeyHeader {
++        SystemPublicKeyHeader { version, system_key_type: 2, generation: 2, key_len }
++    }
++
++    #[test]
++    fn system_request_needs_version_1_and_no_key() -> Result<()> {
++        let mut zero = KVec::new();
++        zero.resize(EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
++        assert!(system_public_key_request(&request(1, 0), &zero).is_ok());
++        assert_eq!(system_public_key_request(&request(0, 0), &zero).err(), Some(EINVAL));
++        assert_eq!(system_public_key_request(&request(2, 0), &zero).err(), Some(EINVAL));
++        assert_eq!(system_public_key_request(&request(1, 1), &zero).err(), Some(EINVAL));
++        Ok(())
++    }
++
++    #[test]
++    fn system_request_needs_a_zero_input_area() -> Result<()> {
++        let mut data = KVec::new();
++        data.resize(EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
++        for at in [0, 1, EXPORT_ATTESTATION_MAX - 1] {
++            data[at] = 1;
++            assert_eq!(system_public_key_request(&request(1, 0), &data).err(), Some(EINVAL));
++            data[at] = 0;
++        }
++        assert_eq!(system_public_key_request(&request(1, 0), &data[1..]).err(), Some(EINVAL));
++        Ok(())
++    }
++
++    #[test]
++    fn system_reply_is_header_then_data_then_zeros() -> Result<()> {
++        let data = [0xa5u8; 97];
++        let out = system_public_key_reply(&request(1, 0), &data)?;
++        assert_eq!(out.len(), core::mem::size_of::<SystemPublicKey>());
++        assert_eq!(out.len(), 4112);
++        assert_eq!(u32_at(&out, 0), 1);
++        assert_eq!(u32_at(&out, 4), 2);
++        assert_eq!(u32_at(&out, 8), 2);
++        assert_eq!(u32_at(&out, 12), data.len() as u32);
++        assert!(out[16..16 + data.len()] == data);
++        assert!(out[16 + data.len()..].iter().all(|b| *b == 0));
++
++        let mut full = KVec::new();
++        full.resize(EXPORT_ATTESTATION_MAX + 1, 0, GFP_KERNEL)?;
++        assert_eq!(system_public_key_reply(&request(1, 0), &full).err(), Some(EOVERFLOW));
++        Ok(())
++    }
++}
+diff --git a/drivers/soc/apple/refkey.rs b/drivers/soc/apple/refkey.rs
+--- a/drivers/soc/apple/refkey.rs
++++ b/drivers/soc/apple/refkey.rs
+@@ -13,7 +13,430 @@
+ 
+ pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
+ 
++/// The key store: the directory that holds the machine ref-key files.
++const MACHINE_REFKEY_DIR: &CStr = c"/var/lib";
++const MACHINE_REFKEY_PATH: &CStr = c"/var/lib/aurora-sep-refkey.bin";
++const MACHINE_REFKEY_NAME: &CStr = c"aurora-sep-refkey.bin";
++const MACHINE_REFKEY_V2_PATH: &CStr = c"/var/lib/aurora-sep-refkey-v2.bin";
++const MACHINE_REFKEY_V2_NAME: &CStr = c"aurora-sep-refkey-v2.bin";
++
++/// The machine ref-key file the refkey_v2 parameter selects. Creation,
++/// sealing and export must all read the same one.
++fn machine_refkey_path() -> &'static CStr {
++    if *crate::module_parameters::refkey_v2.value() != 0 {
++        MACHINE_REFKEY_V2_PATH
++    } else {
++        MACHINE_REFKEY_PATH
++    }
++}
++
++/// The name of [`machine_refkey_path`] in [`MACHINE_REFKEY_DIR`].
++fn machine_refkey_name() -> &'static CStr {
++    if *crate::module_parameters::refkey_v2.value() != 0 {
++        MACHINE_REFKEY_V2_NAME
++    } else {
++        MACHINE_REFKEY_NAME
++    }
++}
++
++/// The system keys `oskgp` may be asked for: SIK (1,1) and committed UIK (2,2).
++fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
++    matches!((system_key_type, generation), (1, 1) | (2, 2))
++}
++
++/// Machine ref-key state kept for the boot, behind `SepData::refkey_session`.
++/// Holding the lock serialises every sequence here that recovers, unlocks
++/// and unloads the identity keybag, so one sequence's unload cannot land in
++/// the middle of another's.
++pub(crate) struct RefkeySession {
++    /// A key this boot created could not be kept (it failed its round trip
++    /// or could not be persisted). No further key is created until reboot;
++    /// a key file that exists is still loaded.
++    rejected: bool,
++    /// The enclave's refusal to attest has been logged this boot.
++    attest_refusal_logged: bool,
++    /// The refusal of `refkey_attest_acl=1` on a profile without ref-key
++    /// attestation has been logged.
++    acl_refusal_logged: bool,
++}
++
++impl RefkeySession {
++    pub(crate) const fn new() -> Self {
++        Self {
++            rejected: false,
++            attest_refusal_logged: false,
++            acl_refusal_logged: false,
++        }
++    }
++
++    /// `EKEYREJECTED` once a created key has been rejected this boot.
++    fn may_create(&self) -> Result {
++        if self.rejected {
++            Err(EKEYREJECTED)
++        } else {
++            Ok(())
++        }
++    }
++}
++
++/// Whether a key just created may be kept. One created with the attestation
++/// ACL is kept only once it has proved it still unseals and signs; the
++/// round trip runs only then.
++fn keep_new_refkey(attest_acl: bool, round_trip: impl FnOnce() -> bool) -> bool {
++    !attest_acl || round_trip()
++}
++
++/// The `oc` request that creates the machine ref-key. With `attest_acl` it
++/// carries an ACL that permits attestation (`oa`) and deletion (`odel`);
++/// the ACL can only be set at creation.
++fn refkey_create_request(
++    protection_class: u32,
++    key_type: u32,
++    attest_acl: bool,
++) -> Result<KVec<u8>> {
++    use crate::der::RefKeyValue as RV;
++    let acl = if attest_acl {
++        crate::der::encode_refkey_set(&[
++            (b"oa".as_slice(), RV::Bool(true)),
++            (b"odel".as_slice(), RV::Bool(true)),
++        ])?
++    } else {
++        KVec::new()
++    };
++    let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
++    items.push((b"o", RV::Utf8(b"oc")), GFP_KERNEL)?;
++    items.push((b"bc", RV::Integer(protection_class)), GFP_KERNEL)?;
++    items.push((b"kt", RV::Integer(key_type)), GFP_KERNEL)?;
++    // Without `oa` the ref-key cannot produce the attestation-chained proof
++    // that device identity needs.
++    if attest_acl {
++        items.push((b"acl", RV::Der(&acl)), GFP_KERNEL)?;
++    }
++    crate::der::encode_refkey_set(&items)
++}
++
++/// The uapi error for a failed open of the machine ref-key file: `ENOKEY`
++/// only when it is missing, as `SEP_BIO_EXPORT_ATTESTATION` documents.
++fn refkey_open_error(error: Error) -> Error {
++    if error == ENOENT {
++        ENOKEY
++    } else {
++        error
++    }
++}
++
++/// The size of a machine ref-key file that may hold a reference.
++fn machine_refkey_size(size: u64) -> Result<usize> {
++    if (1..=8192).contains(&size) {
++        Ok(size as usize)
++    } else {
++        Err(EINVAL)
++    }
++}
++
++/// The uncompressed public point a persisted reference names, or `EINVAL`.
++fn existing_refkey_point(blob: &[u8]) -> Result<&[u8]> {
++    match SepData::refkey_pub(blob) {
++        Some(point) if point.first() == Some(&4) => Ok(point),
++        _ => Err(EINVAL),
++    }
++}
++
++/// What follows trying the existing key file before a create: `Ok(true)`
++/// when it loaded, `Ok(false)` when it is missing (`ENOKEY`) and a key may
++/// be created, or the error. The file is always tried first, so a key
++/// rejected earlier this boot never hides one that exists.
++fn existing_or_may_create(load: Result, session: &RefkeySession) -> Result<bool> {
++    match load {
++        Ok(()) => Ok(true),
++        Err(e) if e == ENOKEY => session.may_create().map(|()| false),
++        Err(e) => Err(e),
++    }
++}
++
++/// How a failed publish of a new key file is handled.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum PersistFailure {
++    /// A key file appeared meanwhile: keep that one and load it.
++    Appeared,
++    /// The key store went away or read-only (`/var` not mounted, remounted):
++    /// drop the new key and retry on a later request.
++    NotReady,
++    /// Anything else: drop the new key and create none again this boot.
++    Failed,
++}
++
++fn persist_failure(error: Error) -> PersistFailure {
++    if error == EEXIST {
++        PersistFailure::Appeared
++    } else if [EAGAIN, ENOENT, ENOTDIR, EROFS].contains(&error) {
++        PersistFailure::NotReady
++    } else {
++        PersistFailure::Failed
++    }
++}
++
++/// What [`load_or_create_refkey`] reports to the log.
++#[derive(Clone, Copy)]
++enum Note {
++    AclUnsupported,
++    StoreNotReady(Error),
++    RoundTripFailed,
++    Appeared,
++    PersistFailed(Error),
++    Latched,
++}
++
++/// The steps of loading or creating the machine ref-key: the key file and
++/// the enclave, behind a trait so their order is tested without either.
++trait RefkeySteps {
++    /// The key file's bytes, a validated reference; `ENOENT` when the file
++    /// is missing, any other error when it exists but cannot be used.
++    fn read_file(&self) -> Result<KVec<u8>>;
++    /// `Ok` once the key store keeps files across boots; `EAGAIN` before.
++    fn store_ready(&self) -> Result;
++    /// A new enclave ref-key, a validated reference.
++    fn create(&self) -> Result<KVec<u8>>;
++    /// Whether a new key still unseals and signs.
++    fn passes_round_trip(&self, blob: &[u8]) -> bool;
++    /// Writes `blob` as the key file atomically: `EEXIST`, replacing
++    /// nothing, when one exists; never a partial file.
++    fn publish(&self, blob: &[u8]) -> Result;
++    /// Asks the enclave to delete a new key that is not kept.
++    fn delete(&self, blob: &[u8]);
++    fn note(&self, note: Note);
++}
++
++/// Drops a new key; with `latch`, no other is created until reboot, so a
++/// key the enclave or the store keeps rejecting is not created on every
++/// request.
++fn reject_new_refkey(
++    steps: &impl RefkeySteps,
++    session: &mut RefkeySession,
++    blob: &[u8],
++    latch: bool,
++) {
++    steps.delete(blob);
++    if latch {
++        session.rejected = true;
++        steps.note(Note::Latched);
++    }
++}
++
++/// The machine ref-key: its file when one exists, otherwise a new key,
++/// created only once the key store is ready and returned only once its file
++/// is in place. The file is tried before anything else, so neither a key
++/// rejected earlier this boot nor a store that was not ready then hides one.
++fn load_or_create_refkey(
++    steps: &impl RefkeySteps,
++    session: &mut RefkeySession,
++    attest_acl: bool,
++    acl_supported: bool,
++) -> Result<KVec<u8>> {
++    match steps.read_file() {
++        Err(e) if e == ENOENT => {}
++        // An existing file, usable or not, is never replaced.
++        loaded => return loaded,
++    }
++    session.may_create()?;
++    // The ACL is fixed at creation and has only been tried on the profiles
++    // with ref-key attestation. Elsewhere create no key at all rather than
++    // one without the ACL the parameter asked for, which could never be
++    // changed.
++    if attest_acl && !acl_supported {
++        if !session.acl_refusal_logged {
++            session.acl_refusal_logged = true;
++            steps.note(Note::AclUnsupported);
++        }
++        return Err(EOPNOTSUPP);
++    }
++    // A missing file says nothing while the store is not mounted: a key
++    // created now could not be kept, or would hide the one there.
++    if let Err(e) = steps.store_ready() {
++        steps.note(Note::StoreNotReady(e));
++        return Err(e);
++    }
++    let blob = steps.create()?;
++    // A key created with an explicit ACL is persisted only once it has
++    // proved it still signs and unseals: an existing key file is never
++    // replaced, so a key the ACL locked out would end trusted-key sealing
++    // on this slot for good.
++    if !keep_new_refkey(attest_acl, || steps.passes_round_trip(&blob)) {
++        steps.note(Note::RoundTripFailed);
++        reject_new_refkey(steps, session, &blob, true);
++        return Err(EKEYREJECTED);
++    }
++    let Err(e) = steps.publish(&blob) else {
++        return Ok(blob);
++    };
++    // No file names the new key: it is deleted whatever the cause.
++    match persist_failure(e) {
++        PersistFailure::Appeared => {
++            steps.note(Note::Appeared);
++            reject_new_refkey(steps, session, &blob, false);
++            steps.read_file()
++        }
++        PersistFailure::NotReady => {
++            steps.note(Note::StoreNotReady(e));
++            reject_new_refkey(steps, session, &blob, false);
++            Err(EAGAIN)
++        }
++        PersistFailure::Failed => {
++            steps.note(Note::PersistFailed(e));
++            reject_new_refkey(steps, session, &blob, true);
++            Err(e)
++        }
++    }
++}
++
++/// The machine ref-key file's bytes once they hold a usable reference.
++/// Open errors are returned as they are (`ENOENT`: missing).
++fn read_machine_refkey_file() -> Result<KVec<u8>> {
++    let file = shim::StoreFile::open_readonly(machine_refkey_path())?;
++    let size = machine_refkey_size(file.size()?)?;
++    let mut blob = KVec::new();
++    blob.resize(size, 0u8, GFP_KERNEL)?;
++    file.read_exact(0, &mut blob)?;
++    existing_refkey_point(&blob)?;
++    Ok(blob)
++}
++
++/// [`RefkeySteps`] on the enclave, with `handle` recovered and unlocked.
++struct EnclaveRefkeySteps<'a> {
++    sep: &'a SepData,
++    handle: crate::sks::KeyBagHandle,
++    secret: &'a [u8],
++}
++
++impl RefkeySteps for EnclaveRefkeySteps<'_> {
++    fn read_file(&self) -> Result<KVec<u8>> {
++        let read = read_machine_refkey_file();
++        if let Err(e) = &read {
++            if *e != ENOENT {
++                dev_err!(
++                    self.sep.dev,
++                    "sks: the machine ref-key file exists but cannot be used ({:?}); refusing replacement\n",
++                    e
++                );
++            }
++        }
++        read
++    }
++
++    fn store_ready(&self) -> Result {
++        shim::store_dir_ready(MACHINE_REFKEY_DIR)
++    }
++
++    fn create(&self) -> Result<KVec<u8>> {
++        let Some(blob) = self.sep.sks_create_refkey(self.handle, self.secret) else {
++            dev_warn!(
++                self.sep.dev,
++                "sks: could not create the machine ref-key; trusted-key sealing is unavailable for now\n"
++            );
++            return Err(EIO);
++        };
++        if existing_refkey_point(&blob).is_err() {
++            dev_err!(self.sep.dev, "sks: the new ref-key names no usable public point\n");
++            self.sep.sks_refkey_delete(self.handle, &blob);
++            return Err(EIO);
++        }
++        Ok(blob)
++    }
++
++    fn passes_round_trip(&self, blob: &[u8]) -> bool {
++        self.sep.sks_refkey_round_trip(self.handle, blob)
++    }
++
++    fn publish(&self, blob: &[u8]) -> Result {
++        shim::store_publish(MACHINE_REFKEY_DIR, machine_refkey_name(), blob)
++    }
++
++    fn delete(&self, blob: &[u8]) {
++        self.sep.sks_refkey_delete(self.handle, blob);
++    }
++
++    fn note(&self, note: Note) {
++        let sep = self.sep;
++        match note {
++            Note::AclUnsupported => dev_err!(
++                sep.dev,
++                "sks: refkey_attest_acl=1 is only supported on profiles with ref-key attestation, not {}; not creating the machine ref-key (unset it to create one without the ACL)\n",
++                sep.profile.name
++            ),
++            Note::StoreNotReady(e) => dev_warn!(
++                sep.dev,
++                "sks: the machine ref-key store (/var/lib) is not ready ({:?}); no key is created until it is\n",
++                e
++            ),
++            Note::RoundTripFailed => dev_err!(
++                sep.dev,
++                "sks: the new ref-key with the attestation ACL failed its sign/unseal round trip; not persisting it\n"
++            ),
++            Note::Appeared => dev_warn!(
++                sep.dev,
++                "sks: a machine ref-key file appeared while creating one; loading it instead of this key\n"
++            ),
++            Note::PersistFailed(e) => {
++                dev_err!(sep.dev, "sks: could not persist the machine ref-key ({:?})\n", e)
++            }
++            Note::Latched => dev_err!(
++                sep.dev,
++                "sks: no machine ref-key will be created again this boot; while its file is missing, trusted-key sealing and SEP_BIO_ATTEST fail with EKEYREJECTED until reboot\n"
++            ),
++        }
++    }
++}
++
++// Validate only the envelope's DER framing. Its content may be encrypted and
++// must remain byte-for-byte intact for the attestation consumer.
++fn complete_attestation_der(der: &[u8]) -> bool {
++    if der.len() < 2 || der[0] != 0x30 {
++        return false;
++    }
++    let first = der[1];
++    let (header, len) = if first < 0x80 {
++        (2, usize::from(first))
++    } else {
++        let n = usize::from(first & 0x7f);
++        // The export is bounded to 4096 bytes; longer DER length fields cannot
++        // be canonical here. Also reject indefinite and overlong encodings.
++        if n == 0 || n > 2 || der.len() < 2 + n || der[2] == 0 {
++            return false;
++        }
++        let mut len = 0usize;
++        for byte in &der[2..2 + n] {
++            len = (len << 8) | usize::from(*byte);
++        }
++        if len < 128 {
++            return false;
++        }
++        (2 + n, len)
++    };
++    len != 0 && header + len == der.len()
++}
++
+ impl SepData {
++    // System-key getters use keybag -1, not the target ref-key's designated
++    // identity bag. Keep only the negotiated profile's operation envelope.
++    // Only profiles with `refkey_attestation` (J314c, envelope 3) send it;
++    // the variant-5 envelope here is unverified and unreached.
++    fn sks_req_system_public_key(&self, der_set: &[u8]) -> Result<SksRequest> {
++        let envelope = match self.profile.key_store {
++            profile::KeyStore::Sepos13 { .. } => 3,
++            profile::KeyStore::Variant5 => REFKEY_ENVELOPE_VERSION,
++        };
++        let mut body = image::Body::new();
++        body.put_u32(0)?;
++        body.put_u64(crate::sks::SKS_CLIENT_ID)?;
++        body.put_i32(-1)?;
++        body.put_u32(envelope)?;
++        body.put_blob(der_set)?;
++        let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
++        let len = self.sks_image_len(&img)?;
++        let msg = crate::sks::encode_sks_perform_operation(self.sks_next_seq(), len).ok_or(EINVAL)?;
++        Ok(SksRequest { name: crate::sks::SKS_PERFORM_OP_NAME, msg, img })
++    }
++
+     fn sks_req_refkey(&self, keybag: i32, der_set: &[u8]) -> Result<SksRequest> {
+         let (keybag, envelope) = match self.profile.key_store {
+             // The 13.5 operation envelope is 3. Use the designated identity
+@@ -88,8 +511,6 @@
+         handle: crate::sks::KeyBagHandle,
+         secret: &[u8],
+     ) -> Option<KVec<u8>> {
+-        use crate::der::RefKeyValue as RV;
+-
+         let (protection_class, key_type) = match self.profile.key_store {
+             // J313 accepted this non-class-F class and 13.5 EC key type for
+             // creation, same-boot unseal, and post-reboot unseal. The exact
+@@ -112,20 +533,8 @@
+             return None;
+         }
+ 
+-        let create_der = {
+-            let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
+-            if items.push((b"o", RV::Utf8(b"oc")), GFP_KERNEL).is_err()
+-                || items
+-                    .push((b"bc", RV::Integer(protection_class)), GFP_KERNEL)
+-                    .is_err()
+-                || items
+-                    .push((b"kt", RV::Integer(key_type)), GFP_KERNEL)
+-                    .is_err()
+-            {
+-                return None;
+-            }
+-            crate::der::encode_refkey_set(&items).ok()?
+-        };
++        let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
++        let create_der = refkey_create_request(protection_class, key_type, attest_acl).ok()?;
+         let cout = match self.sks_send(self.sks_req_refkey(handle.value(), &create_der)) {
+             Some(out) => out,
+             None => {
+@@ -157,6 +566,23 @@
+         Some(refkey_blob)
+     }
+ 
++    /// Whether a freshly created ref-key signs (`osgn`) and unseals (`oecd`)
++    /// a throwaway value, with `handle` still unlocked from its creation.
++    fn sks_refkey_round_trip(&self, handle: crate::sks::KeyBagHandle, blob: &[u8]) -> bool {
++        let Some(public_key) = Self::refkey_pub(blob) else {
++            return false;
++        };
++        let probe = [0x5au8; 32];
++        let Ok(sealed) = refkey_seal::ecies_seal(public_key, &probe) else {
++            return false;
++        };
++        let unsealed = self.sks_refkey_unseal(handle, blob, &sealed);
++        if unsealed.as_deref() != Some(&probe[..]) {
++            return false;
++        }
++        self.sks_refkey_sign(handle, blob, &[0u8; 32]).is_some()
++    }
++
+     fn refkey_pub(blob: &[u8]) -> Option<&[u8]> {
+         let rk_tlv = crate::der::refkey_find(blob, b"rk")?;
+         let pub_raw =
+@@ -164,71 +590,87 @@
+         (pub_raw.len() == refkey_seal::POINT_LEN).then_some(pub_raw)
+     }
+ 
+-    pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
+-        const MACHINE_REFKEY_PATH: &CStr = c"/var/lib/aurora-sep-refkey.bin";
+-        const MACHINE_REFKEY_V2_PATH: &CStr = c"/var/lib/aurora-sep-refkey-v2.bin";
+-        let path = if *crate::module_parameters::refkey_v2.value() != 0 {
+-            MACHINE_REFKEY_V2_PATH
+-        } else {
+-            MACHINE_REFKEY_PATH
++    /// Op `odel`: ask the enclave to delete a ref-key this boot created and
++    /// does not keep. Best effort: the key is dropped either way.
++    fn sks_refkey_delete(&self, handle: crate::sks::KeyBagHandle, blob: &[u8]) {
++        use crate::der::RefKeyValue as RV;
++        let request = crate::der::encode_refkey_set(&[
++            (b"o".as_slice(), RV::Utf8(b"odel")),
++            (b"rk".as_slice(), RV::Der(blob)),
++        ]);
++        let status = match request {
++            Ok(der) => self
++                .sks_send(self.sks_req_refkey(handle.value(), &der))
++                .map(|out| out.reply.status),
++            Err(_) => None,
+         };
+-
+-        if self.machine_refkey.lock().is_some() {
+-            return;
+-        }
+-
+-        if let Ok(f) = shim::StoreFile::open_readonly(path) {
+-            let sz = f.size().unwrap_or(0);
+-            if (1..=8192).contains(&sz) {
+-                let mut blob: KVec<u8> = KVec::new();
+-                if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
+-                    && f.read_exact(0, &mut blob).is_ok()
+-                    && self.cache_machine_refkey(blob)
+-                {
+-                    return;
+-                }
+-            }
+-            dev_err!(
++        match status {
++            Some(0) => dev_info!(self.dev, "sks: deleted the rejected ref-key\n"),
++            Some(status) => dev_warn!(
+                 self.dev,
+-                "sks: existing machine ref-key is unreadable or invalid; refusing replacement\n"
+-            );
+-            return;
++                "sks: the enclave refused to delete the rejected ref-key (status {})\n",
++                status
++            ),
++            None => dev_warn!(self.dev, "sks: deleting the rejected ref-key got no reply\n"),
+         }
++    }
+ 
+-        let Some(blob) = self.sks_create_refkey(handle, secret) else {
+-            dev_warn!(
+-                self.dev,
+-                "sks: could not create the machine ref-key; trusted-key sealing is unavailable this boot.\n"
+-            );
+-            return;
+-        };
+-        let Ok(f) = shim::StoreFile::open(path) else {
+-            dev_err!(self.dev, "sks: could not persist machine ref-key\n");
+-            return;
+-        };
+-        if f.write_all(0, &blob).is_err() || f.sync().is_err() {
+-            dev_err!(self.dev, "sks: machine ref-key persistence failed\n");
+-            return;
++    /// Load the machine ref-key, or create and persist one when its file is
++    /// missing, with `handle` recovered and unlocked by the caller.
++    pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
++        let mut session = self.refkey_session.lock();
++        let _ = self.machine_refkey_locked(&mut session, handle, secret);
++    }
++
++    fn machine_refkey_locked(
++        &self,
++        session: &mut RefkeySession,
++        handle: crate::sks::KeyBagHandle,
++        secret: &[u8],
++    ) -> Result {
++        if self.machine_refkey.lock().is_some() {
++            return Ok(());
+         }
+-        let _ = self.cache_machine_refkey(blob);
++        let steps = EnclaveRefkeySteps { sep: self, handle, secret };
++        let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
++        let blob =
++            load_or_create_refkey(&steps, session, attest_acl, self.profile.refkey_attestation)?;
++        self.cache_machine_refkey(blob)
+     }
+ 
+-    fn cache_machine_refkey(&self, blob: KVec<u8>) -> bool {
+-        let Some(pubv) = Self::refkey_pub(&blob) else {
+-            return false;
+-        };
++    /// Caches a validated reference, unless a key is cached already: a
++    /// consumer may have loaded one meanwhile, and it is never replaced.
++    fn cache_machine_refkey(&self, blob: KVec<u8>) -> Result {
+         let mut pub_raw: KVec<u8> = KVec::new();
+-        if pub_raw.extend_from_slice(pubv, GFP_KERNEL).is_err() {
+-            return false;
++        pub_raw.extend_from_slice(existing_refkey_point(&blob)?, GFP_KERNEL)?;
++        let mut cached = self.machine_refkey.lock();
++        if cached.is_none() {
++            *cached = Some(MachineRefKey { blob, pub_raw });
++        }
++        Ok(())
++    }
++
++    // Export must work after reboot without taking ensure_machine_refkey's
++    // create-on-missing path. Loading an existing wrapped reference is read-only.
++    fn load_existing_machine_refkey(&self) -> Result<()> {
++        if self.machine_refkey.lock().is_some() {
++            return Ok(());
+         }
+-        *self.machine_refkey.lock() = Some(MachineRefKey { blob, pub_raw });
+-        true
++        self.cache_machine_refkey(read_machine_refkey_file().map_err(refkey_open_error)?)
+     }
+ 
++    /// The cached machine ref-key, loaded or, when its file is missing,
++    /// created. An existing file is loaded first, always; `EKEYREJECTED`
++    /// only when it is missing and a key created this boot was rejected,
++    /// `EAGAIN` while the key store is not mounted.
+     fn ensure_machine_refkey(&self) -> Result<()> {
+         if self.machine_refkey.lock().is_some() {
+             return Ok(());
+         }
++        let mut session = self.refkey_session.lock();
++        if existing_or_may_create(self.load_existing_machine_refkey(), &session)? {
++            return Ok(());
++        }
+         if !self.sks_ready() {
+             return Err(ENODEV);
+         }
+@@ -236,13 +678,9 @@
+             return Err(ENODEV);
+         };
+         let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+-        self.sks_machine_refkey(handle, stored.secret());
++        let result = self.machine_refkey_locked(&mut session, handle, stored.secret());
+         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+-        if self.machine_refkey.lock().is_some() {
+-            Ok(())
+-        } else {
+-            Err(EIO)
+-        }
++        result
+     }
+ 
+     pub(crate) fn refkey_seal_trusted(&self, key: &[u8]) -> Result<KVec<u8>> {
+@@ -276,6 +714,7 @@
+             b.extend_from_slice(&mk.blob, GFP_KERNEL)?;
+             b
+         };
++        let _session = self.refkey_session.lock();
+         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
+             return Err(ENODEV);
+         };
+@@ -332,10 +771,24 @@
+         Some(owned)
+     }
+ 
+-    /// Attestation of key possession by signing proof; op `oa` (attestation-chained)
+-    /// needs the SEP device attestation key, absent on a Linux-attached SEP.
+-    pub(crate) fn refkey_attest_sign(&self, challenge: &[u8]) -> Result<(KVec<u8>, KVec<u8>)> {
+-        self.ensure_machine_refkey()?;
++    /// Proof of key possession: the machine ref-key signs `challenge` (`osgn`).
++    /// This is a bare signature, not an attestation chain; committed-UIK
++    /// attestation of the same key is [`Self::refkey_export_attestation`],
++    /// which needs a key created with `refkey_attest_acl=1`.
++    ///
++    /// Only with `may_create` (a CAP_SYS_ADMIN caller) is a missing key
++    /// created; otherwise an existing one is loaded, and `ENOKEY` means
++    /// there is none. Touch ID activation creates it at boot.
++    pub(crate) fn refkey_attest_sign(
++        &self,
++        challenge: &[u8],
++        may_create: bool,
++    ) -> Result<(KVec<u8>, KVec<u8>)> {
++        if may_create {
++            self.ensure_machine_refkey()?;
++        } else {
++            self.load_existing_machine_refkey()?;
++        }
+         let (blob, pubk) = {
+             let guard = self.machine_refkey.lock();
+             let mk = guard.as_ref().ok_or(ENODEV)?;
+@@ -345,23 +798,173 @@
+             p.extend_from_slice(&mk.pub_raw, GFP_KERNEL)?;
+             (b, p)
+         };
++        let _session = self.refkey_session.lock();
+         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
+             return Err(ENODEV);
+         };
+         let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
+-        if let Some(healthy) = self.sks_health_check(c"ref-key attest") {
+-            let _ = self.sks_send(self.sks_req_change_lock_state(
+-                handle,
+-                LockState::Unlocked,
+-                stored.secret(),
+-                healthy,
+-            ));
++        // As for unseal and export: on the 13.5 key store sks_req_refkey()
++        // addresses the designated identity session, not `handle`, so that
++        // session is what must be unlocked; unlocking `handle` alone does
++        // not reach it. This path matches the creation round trip, which
++        // signs after the same preparation, but a standalone attest sign
++        // on it has not been run on hardware. It fails closed (EIO) when
++        // the preparation fails.
++        if self.profile.key_store == profile::KeyStore::Variant5 {
++            if let Some(healthy) = self.sks_health_check(c"ref-key attest") {
++                let _ = self.sks_send(self.sks_req_change_lock_state(
++                    handle,
++                    LockState::Unlocked,
++                    stored.secret(),
++                    healthy,
++                ));
++            }
++        } else if !self.sks_prepare_identity_refkey(handle, stored.secret()) {
++            dev_warn!(self.dev, "sks: ref-key attest could not unlock the identity session\n");
++            let _ = self.sks_send(self.sks_req_unload_keybag(handle));
++            return Err(EIO);
+         }
+         let sig = self.sks_refkey_sign(handle, &blob, challenge);
+         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+         Ok((sig.ok_or(EIO)?, pubk))
+     }
+ 
++    /// Export committed-UIK attestation of the existing machine key.
++    /// This path never creates, replaces, or persists a key, and never logs its
++    /// reference blob, public point, or attestation payload.
++    ///
++    /// Only on J314c, the one board `oska` has run on; elsewhere
++    /// `EOPNOTSUPP` before any exchange. On J314c (the T6000 profile, the
++    /// 13.5 key store) the request goes through the envelope-3 branches
++    /// below; the variant-5 branches are unreached until another board is
++    /// verified and enabled in its profile.
++    pub(crate) fn refkey_export_attestation(&self) -> Result<(KVec<u8>, KVec<u8>)> {
++        use crate::der::RefKeyValue as RV;
++        if !self.profile.refkey_attestation {
++            return Err(EOPNOTSUPP);
++        }
++        self.wait_for_trusted_ready()?;
++        self.load_existing_machine_refkey()?;
++        let (blob, public_key) = {
++            let guard = self.machine_refkey.lock();
++            let mk = guard.as_ref().ok_or(ENOKEY)?;
++            // Take both from one cached snapshot and verify the public point
++            // is the point embedded in the exact reference passed to oska.
++            if Self::refkey_pub(&mk.blob) != Some(mk.pub_raw.as_slice())
++                || mk.pub_raw.first() != Some(&4)
++            {
++                return Err(EIO);
++            }
++            let mut blob = KVec::new();
++            blob.extend_from_slice(&mk.blob, GFP_KERNEL)?;
++            let mut public_key = KVec::new();
++            public_key.extend_from_slice(&mk.pub_raw, GFP_KERNEL)?;
++            (blob, public_key)
++        };
++        let mut session = self.refkey_session.lock();
++        let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
++            return Err(ENOKEY);
++        };
++        let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
++        // Keep every failure inside this closure so the recovered bag is
++        // unloaded on both success and failure.
++        let result = (|| {
++            if self.profile.key_store == profile::KeyStore::Variant5 {
++                let healthy = self.sks_health_check(c"system-key attestation").ok_or(EIO)?;
++                let out = self.sks_send(self.sks_req_change_lock_state(
++                    handle, LockState::Unlocked, stored.secret(), healthy,
++                )).ok_or(EIO)?;
++                if out.reply.status != 0 {
++                    return Err(EIO);
++                }
++            } else if !self.sks_prepare_identity_refkey(handle, stored.secret()) {
++                return Err(EIO);
++            }
++            let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
++            items.push((b"o", RV::Utf8(b"oska")), GFP_KERNEL)?;
++            items.push((b"rk", RV::Der(&blob)), GFP_KERNEL)?;
++            items.push((b"skt", RV::Integer(2)), GFP_KERNEL)?;
++            items.push((b"skg", RV::Integer(2)), GFP_KERNEL)?;
++            let request = crate::der::encode_refkey_set(&items)?;
++            let out = self.sks_send(self.sks_req_refkey(handle.value(), &request)).ok_or(EIO)?;
++            if out.reply.status != 0 {
++                // A ref-key created without the attestation ACL is refused;
++                // the ACL is fixed at creation. The status does not say
++                // whether that is the cause. Logged once a boot: every
++                // export of such a key is refused the same way.
++                if !session.attest_refusal_logged {
++                    session.attest_refusal_logged = true;
++                    dev_warn!(
++                        self.dev,
++                        "sks: the enclave refused to attest the machine ref-key (status {}); a key created without refkey_attest_acl=1 is refused this way, but the status does not name the cause (not logged again this boot)\n",
++                        out.reply.status
++                    );
++                }
++                return Err(EIO);
++            }
++            let body = self.sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out).ok_or(EIO)?;
++            let mut fields = proto::FieldCursor::new(body);
++            let (Some(0), Some(der)) = (fields.i32(), fields.blob()) else {
++                return Err(EIO);
++            };
++            if der.len() > crate::bio::EXPORT_ATTESTATION_MAX {
++                return Err(EOVERFLOW);
++            }
++            if !complete_attestation_der(der) {
++                return Err(EIO);
++            }
++            let mut exported = KVec::new();
++            exported.extend_from_slice(der, GFP_KERNEL)?;
++            Ok(exported)
++        })();
++        let _ = self.sks_send(self.sks_req_unload_keybag(handle));
++        Ok((result?, public_key))
++    }
++
++    /// Read SIK (1,1) or committed UIK (2,2) public data, without creating a key.
++    /// The returned bytes are opaque; callers must not assume a point encoding.
++    pub(crate) fn refkey_system_public_key(
++        &self,
++        system_key_type: u32,
++        generation: u32,
++    ) -> Result<KVec<u8>> {
++        use crate::der::RefKeyValue as RV;
++        if !system_key_selector_ok(system_key_type, generation) {
++            return Err(EINVAL);
++        }
++        // As the export: only on J314c, where `oskgp` has run.
++        if !self.profile.refkey_attestation {
++            return Err(EOPNOTSUPP);
++        }
++        self.wait_for_trusted_ready()?;
++        let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
++        items.push((b"o", RV::Utf8(b"oskgp")), GFP_KERNEL)?;
++        items.push((b"skt", RV::Integer(system_key_type)), GFP_KERNEL)?;
++        items.push((b"skg", RV::Integer(generation)), GFP_KERNEL)?;
++        let request = crate::der::encode_refkey_set(&items)?;
++        let out = self.sks_send(self.sks_req_system_public_key(&request)).ok_or(EIO)?;
++        if out.reply.status != 0 {
++            return Err(EIO);
++        }
++        // As for other SKS operations, strip the IPC image, then require a
++        // successful status and one bounded length-delimited blob. Reject an
++        // unexpected layout instead of returning framed bytes.
++        let body = self.sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out).ok_or(EIO)?;
++        let mut fields = proto::FieldCursor::new(body);
++        let (Some(0), Some(data)) = (fields.i32(), fields.blob()) else {
++            return Err(EIO);
++        };
++        if data.is_empty() {
++            return Err(EIO);
++        }
++        if data.len() > crate::bio::EXPORT_ATTESTATION_MAX {
++            return Err(EOVERFLOW);
++        }
++        let mut exported = KVec::new();
++        exported.extend_from_slice(data, GFP_KERNEL)?;
++        Ok(exported)
++    }
++
+     /// Enclave ECIES-decrypt (o = "oecd"); takes the ephemeral from the front of `d`.
+     fn sks_refkey_unseal(
+         &self,
+@@ -396,3 +999,373 @@
+         }
+     }
+ }
++
++#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
++#[::kernel::macros::kunit_tests(apple_sep_refkey_der)]
++mod tests {
++    use super::*;
++
++    fn sequence(header: &[u8], body_len: usize) -> Result<KVec<u8>> {
++        let mut der = KVec::new();
++        der.extend_from_slice(header, GFP_KERNEL)?;
++        der.resize(header.len() + body_len, 0x5a, GFP_KERNEL)?;
++        Ok(der)
++    }
++
++    #[test]
++    fn attestation_der_accepts_canonical_lengths() -> Result<()> {
++        assert!(complete_attestation_der(&sequence(&[0x30, 0x02], 2)?));
++        assert!(complete_attestation_der(&sequence(&[0x30, 0x7f], 127)?));
++        assert!(complete_attestation_der(&sequence(&[0x30, 0x81, 0x80], 128)?));
++        assert!(complete_attestation_der(&sequence(&[0x30, 0x82, 0x01, 0x00], 256)?));
++        assert!(complete_attestation_der(&sequence(&[0x30, 0x82, 0x0f, 0xfc], 4092)?));
++        Ok(())
++    }
++
++    #[test]
++    fn attestation_der_rejects_bad_framing() -> Result<()> {
++        assert!(!complete_attestation_der(&[]));
++        assert!(!complete_attestation_der(&[0x30]));
++        // Not a SEQUENCE, empty, truncated, trailing bytes.
++        assert!(!complete_attestation_der(&sequence(&[0x31, 0x02], 2)?));
++        assert!(!complete_attestation_der(&[0x30, 0x00]));
++        assert!(!complete_attestation_der(&sequence(&[0x30, 0x03], 2)?));
++        assert!(!complete_attestation_der(&sequence(&[0x30, 0x02], 3)?));
++        // Indefinite, non-minimal, leading zero, length field too long.
++        assert!(!complete_attestation_der(&sequence(&[0x30, 0x80], 2)?));
++        assert!(!complete_attestation_der(&sequence(&[0x30, 0x81, 0x7f], 127)?));
++        assert!(!complete_attestation_der(&sequence(&[0x30, 0x82, 0x00, 0x80], 128)?));
++        assert!(!complete_attestation_der(&sequence(&[0x30, 0x83, 0x00, 0x01, 0x00], 256)?));
++        // Long form with the length bytes cut off.
++        assert!(!complete_attestation_der(&[0x30, 0x82, 0x01]));
++        Ok(())
++    }
++
++    /// A reference as the enclave returns it: `rk` holding `pub`.
++    fn reference(point: &[u8]) -> Result<KVec<u8>> {
++        use crate::der::RefKeyValue as RV;
++        let rk = crate::der::encode_refkey_set(&[(b"pub".as_slice(), RV::Octets(point))])?;
++        crate::der::encode_refkey_set(&[(b"rk".as_slice(), RV::Der(&rk))])
++    }
++
++    #[test]
++    fn the_create_request_carries_the_acl_only_when_asked() -> Result<()> {
++        use crate::der::refkey_find;
++        let plain = refkey_create_request(9, 4, false)?;
++        assert!(refkey_find(&plain, b"o") == Some(&[0x0c, 0x02, b'o', b'c'][..]));
++        assert!(refkey_find(&plain, b"bc") == Some(&[0x02, 0x01, 9][..]));
++        assert!(refkey_find(&plain, b"kt") == Some(&[0x02, 0x01, 4][..]));
++        assert!(refkey_find(&plain, b"acl").is_none());
++
++        let attest = refkey_create_request(9, 5, true)?;
++        assert!(refkey_find(&attest, b"o") == Some(&[0x0c, 0x02, b'o', b'c'][..]));
++        assert!(refkey_find(&attest, b"kt") == Some(&[0x02, 0x01, 5][..]));
++        let acl = refkey_find(&attest, b"acl").ok_or(EINVAL)?;
++        // Exactly oa and odel, both true, as a canonical SET.
++        let expected: &[u8] = &[
++            0x31, 0x14, //
++            0x30, 0x07, 0x0c, 0x02, b'o', b'a', 0x01, 0x01, 0xff, //
++            0x30, 0x09, 0x0c, 0x04, b'o', b'd', b'e', b'l', 0x01, 0x01, 0xff,
++        ];
++        assert_eq!(acl, expected);
++        Ok(())
++    }
++
++    #[test]
++    fn only_an_acl_key_must_pass_the_round_trip() {
++        let mut ran = false;
++        assert!(keep_new_refkey(false, || {
++            ran = true;
++            false
++        }));
++        assert!(!ran);
++        assert!(keep_new_refkey(true, || true));
++        assert!(!keep_new_refkey(true, || false));
++    }
++
++    use core::cell::Cell;
++
++    /// The key file and enclave as [`load_or_create_refkey`] sees them.
++    /// `file` is `None` while missing, `Some(Ok(byte))` holding a one-byte
++    /// reference, `Some(Err(e))` existing but unusable.
++    struct FakeSteps {
++        file: Cell<Option<core::result::Result<u8, Error>>>,
++        ready: Cell<Result>,
++        round_trip: bool,
++        publish: Cell<Result>,
++        /// A key file holding this byte appears while publishing (`EEXIST`).
++        appears: Option<u8>,
++        created: Cell<u32>,
++        deleted: Cell<u32>,
++        published: Cell<u32>,
++    }
++
++    /// The byte of a reference this fake's enclave creates.
++    const NEW: u8 = 0x20;
++
++    impl FakeSteps {
++        fn new() -> Self {
++            Self {
++                file: Cell::new(None),
++                ready: Cell::new(Ok(())),
++                round_trip: true,
++                publish: Cell::new(Ok(())),
++                appears: None,
++                created: Cell::new(0),
++                deleted: Cell::new(0),
++                published: Cell::new(0),
++            }
++        }
++    }
++
++    fn one_byte(byte: u8) -> Result<KVec<u8>> {
++        let mut blob = KVec::new();
++        blob.push(byte, GFP_KERNEL)?;
++        Ok(blob)
++    }
++
++    impl RefkeySteps for FakeSteps {
++        fn read_file(&self) -> Result<KVec<u8>> {
++            match self.file.get() {
++                None => Err(ENOENT),
++                Some(Ok(byte)) => one_byte(byte),
++                Some(Err(e)) => Err(e),
++            }
++        }
++
++        fn store_ready(&self) -> Result {
++            self.ready.get()
++        }
++
++        fn create(&self) -> Result<KVec<u8>> {
++            self.created.set(self.created.get() + 1);
++            one_byte(NEW)
++        }
++
++        fn passes_round_trip(&self, _blob: &[u8]) -> bool {
++            self.round_trip
++        }
++
++        fn publish(&self, blob: &[u8]) -> Result {
++            if let Some(byte) = self.appears {
++                self.file.set(Some(Ok(byte)));
++                return Err(EEXIST);
++            }
++            self.publish.get()?;
++            self.published.set(self.published.get() + 1);
++            self.file.set(Some(Ok(blob[0])));
++            Ok(())
++        }
++
++        fn delete(&self, _blob: &[u8]) {
++            self.deleted.set(self.deleted.get() + 1);
++        }
++
++        fn note(&self, _note: Note) {}
++    }
++
++    fn obtain(steps: &FakeSteps, session: &mut RefkeySession) -> Result<u8> {
++        load_or_create_refkey(steps, session, false, true).map(|blob| blob[0])
++    }
++
++    #[test]
++    fn a_missing_file_gets_a_new_persisted_key() {
++        let steps = FakeSteps::new();
++        let mut session = RefkeySession::new();
++        assert_eq!(obtain(&steps, &mut session), Ok(NEW));
++        assert_eq!((steps.created.get(), steps.published.get()), (1, 1));
++        assert_eq!(steps.deleted.get(), 0);
++        // The next request loads the file rather than creating again.
++        assert_eq!(obtain(&steps, &mut session), Ok(NEW));
++        assert_eq!(steps.created.get(), 1);
++    }
++
++    #[test]
++    fn the_latch_never_hides_an_existing_file() {
++        let steps = FakeSteps::new();
++        steps.file.set(Some(Ok(7)));
++        let mut session = RefkeySession::new();
++        session.rejected = true;
++        assert_eq!(obtain(&steps, &mut session), Ok(7));
++        assert_eq!(steps.created.get(), 0);
++
++        // ensure_machine_refkey: the file is tried before the latch.
++        assert_eq!(existing_or_may_create(Ok(()), &session), Ok(true));
++        assert_eq!(existing_or_may_create(Err(ENOKEY), &session), Err(EKEYREJECTED));
++        assert_eq!(existing_or_may_create(Err(EIO), &session), Err(EIO));
++        session.rejected = false;
++        assert_eq!(existing_or_may_create(Err(ENOKEY), &session), Ok(false));
++        assert_eq!(existing_or_may_create(Err(EACCES), &session), Err(EACCES));
++    }
++
++    #[test]
++    fn an_unusable_file_is_never_replaced() {
++        let steps = FakeSteps::new();
++        let mut session = RefkeySession::new();
++        for error in [EINVAL, EACCES, EIO] {
++            steps.file.set(Some(Err(error)));
++            assert_eq!(obtain(&steps, &mut session), Err(error));
++        }
++        assert_eq!(steps.created.get(), 0);
++        assert!(!session.rejected);
++    }
++
++    #[test]
++    fn nothing_is_created_or_latched_before_the_store_is_ready() {
++        let steps = FakeSteps::new();
++        steps.ready.set(Err(EAGAIN));
++        let mut session = RefkeySession::new();
++        assert_eq!(obtain(&steps, &mut session), Err(EAGAIN));
++        assert_eq!(obtain(&steps, &mut session), Err(EAGAIN));
++        assert_eq!((steps.created.get(), steps.deleted.get()), (0, 0));
++        assert!(!session.rejected);
++
++        // /var is mounted later, holding a key: it loads.
++        steps.ready.set(Ok(()));
++        steps.file.set(Some(Ok(9)));
++        assert_eq!(obtain(&steps, &mut session), Ok(9));
++        assert_eq!(steps.created.get(), 0);
++    }
++
++    #[test]
++    fn a_store_lost_while_persisting_is_retried_not_latched() {
++        let mut session = RefkeySession::new();
++        for error in [ENOENT, EROFS, ENOTDIR, EAGAIN] {
++            let steps = FakeSteps::new();
++            steps.publish.set(Err(error));
++            assert_eq!(obtain(&steps, &mut session), Err(EAGAIN));
++            // The new key is deleted, no file is left, nothing latched.
++            assert_eq!(steps.deleted.get(), 1);
++            assert!(steps.file.get().is_none());
++            assert!(!session.rejected);
++        }
++    }
++
++    #[test]
++    fn a_failed_persist_deletes_the_key_and_latches() {
++        let steps = FakeSteps::new();
++        steps.publish.set(Err(EIO));
++        let mut session = RefkeySession::new();
++        assert_eq!(obtain(&steps, &mut session), Err(EIO));
++        assert_eq!((steps.created.get(), steps.deleted.get()), (1, 1));
++        // No partial file is left to block later boots.
++        assert!(steps.file.get().is_none());
++        assert!(session.rejected);
++        assert_eq!(obtain(&steps, &mut session), Err(EKEYREJECTED));
++        assert_eq!(steps.created.get(), 1);
++        // A key file that shows up later still loads.
++        steps.file.set(Some(Ok(3)));
++        assert_eq!(obtain(&steps, &mut session), Ok(3));
++    }
++
++    #[test]
++    fn a_file_that_appears_while_creating_is_loaded() {
++        let mut steps = FakeSteps::new();
++        steps.appears = Some(5);
++        let mut session = RefkeySession::new();
++        assert_eq!(obtain(&steps, &mut session), Ok(5));
++        assert_eq!((steps.created.get(), steps.deleted.get()), (1, 1));
++        assert_eq!(steps.published.get(), 0);
++        assert!(!session.rejected);
++    }
++
++    #[test]
++    fn a_key_failing_its_round_trip_is_deleted_and_latched() {
++        let mut steps = FakeSteps::new();
++        steps.round_trip = false;
++        let mut session = RefkeySession::new();
++        assert_eq!(
++            load_or_create_refkey(&steps, &mut session, true, true).map(|b| b[0]),
++            Err(EKEYREJECTED)
++        );
++        assert_eq!((steps.deleted.get(), steps.published.get()), (1, 0));
++        assert!(session.rejected);
++    }
++
++    #[test]
++    fn the_acl_is_refused_without_ref_key_attestation() {
++        let steps = FakeSteps::new();
++        let mut session = RefkeySession::new();
++        let result = load_or_create_refkey(&steps, &mut session, true, false);
++        assert_eq!(result.err(), Some(EOPNOTSUPP));
++        assert!(session.acl_refusal_logged);
++        assert_eq!(steps.created.get(), 0);
++        // Without the ACL nothing needs the round trip.
++        assert_eq!(obtain(&steps, &mut session), Ok(NEW));
++    }
++
++    #[test]
++    fn persist_failures_are_sorted() {
++        assert_eq!(persist_failure(EEXIST), PersistFailure::Appeared);
++        for error in [EAGAIN, ENOENT, ENOTDIR, EROFS] {
++            assert_eq!(persist_failure(error), PersistFailure::NotReady);
++        }
++        for error in [EIO, ENOSPC, EDQUOT, EOPNOTSUPP, EACCES, EXDEV] {
++            assert_eq!(persist_failure(error), PersistFailure::Failed);
++        }
++    }
++
++    #[test]
++    fn a_rejected_key_stops_creation_for_the_boot() {
++        let mut session = RefkeySession::new();
++        assert_eq!(session.may_create(), Ok(()));
++        session.rejected = true;
++        assert_eq!(session.may_create(), Err(EKEYREJECTED));
++        assert_eq!(session.may_create(), Err(EKEYREJECTED));
++    }
++
++    #[test]
++    fn only_a_missing_key_file_is_enokey() {
++        assert_eq!(refkey_open_error(ENOENT), ENOKEY);
++        for error in [EACCES, EIO, EPERM, ENOTDIR, ELOOP, ENOMEM] {
++            assert_eq!(refkey_open_error(error), error);
++        }
++    }
++
++    #[test]
++    fn key_file_sizes_are_bounded() {
++        assert_eq!(machine_refkey_size(0), Err(EINVAL));
++        assert_eq!(machine_refkey_size(1), Ok(1));
++        assert_eq!(machine_refkey_size(8192), Ok(8192));
++        assert_eq!(machine_refkey_size(8193), Err(EINVAL));
++        assert_eq!(machine_refkey_size(u64::MAX), Err(EINVAL));
++    }
++
++    #[test]
++    fn an_existing_key_needs_an_uncompressed_point() -> Result<()> {
++        let mut point = [0x11u8; refkey_seal::POINT_LEN];
++        point[0] = 4;
++        let blob = reference(&point)?;
++        assert!(existing_refkey_point(&blob) == Ok(&point[..]));
++
++        // Compressed or otherwise prefixed, short, long, no rk, no pub.
++        point[0] = 2;
++        assert_eq!(existing_refkey_point(&reference(&point)?).err(), Some(EINVAL));
++        point[0] = 4;
++        let short = reference(&point[..point.len() - 1])?;
++        assert_eq!(existing_refkey_point(&short).err(), Some(EINVAL));
++        let mut long = KVec::new();
++        long.extend_from_slice(&point, GFP_KERNEL)?;
++        long.push(0, GFP_KERNEL)?;
++        assert_eq!(existing_refkey_point(&reference(&long)?).err(), Some(EINVAL));
++        use crate::der::RefKeyValue as RV;
++        let no_rk = crate::der::encode_refkey_set(&[(b"pub".as_slice(), RV::Octets(&point))])?;
++        assert_eq!(existing_refkey_point(&no_rk).err(), Some(EINVAL));
++        let empty_rk = crate::der::encode_refkey_set(&[])?;
++        let no_pub = crate::der::encode_refkey_set(&[(b"rk".as_slice(), RV::Der(&empty_rk))])?;
++        assert_eq!(existing_refkey_point(&no_pub).err(), Some(EINVAL));
++        assert_eq!(existing_refkey_point(&[]).err(), Some(EINVAL));
++        assert_eq!(existing_refkey_point(&[0x31, 0x00]).err(), Some(EINVAL));
++        Ok(())
++    }
++
++    #[test]
++    fn only_sik_and_committed_uik_are_exported() {
++        assert!(system_key_selector_ok(1, 1));
++        assert!(system_key_selector_ok(2, 2));
++        for (system_key_type, generation) in [(0, 0), (1, 2), (2, 1), (1, 0), (3, 3), (u32::MAX, 2)]
++        {
++            assert!(!system_key_selector_ok(system_key_type, generation));
++        }
++    }
++}
+diff --git a/drivers/soc/apple/sbio.rs b/drivers/soc/apple/sbio.rs
+--- a/drivers/soc/apple/sbio.rs
++++ b/drivers/soc/apple/sbio.rs
+@@ -3232,7 +3232,8 @@
+     }
+ 
+     /// Called by the enrol and verify work items before they touch the sensor,
+-    /// and by a deletion before it touches the enclave. Returns false if the
++    /// and by a deletion or a ref-key ioctl before it touches the enclave
++    /// ([`Self::while_awake`]). Returns false if the
+     /// system is going to sleep; the session has then been ended and the
+     /// capture or deletion must not start. A true return must be paired with
+     /// [`Self::capture_end`].
+@@ -3410,6 +3411,12 @@
+         if cmd == bio::IOC_ATTEST {
+             return self.bio_attest(arg);
+         }
++        if cmd == bio::IOC_EXPORT_ATTESTATION {
++            return self.bio_export_attestation(arg);
++        }
++        if cmd == bio::IOC_SYSTEM_PUBLIC_KEY {
++            return self.bio_system_public_key(arg);
++        }
+         // With xART writes off the enclave cannot persist what an enrolment or
+         // a match changes. It saves anti-replay state after every match, and a
+         // refused save has left it unresponsive until reboot. Refuse the
+@@ -3497,7 +3504,11 @@
+             kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::Attest>())
+                 .reader()
+                 .read()?;
+-        let (sig, pubk) = self.refkey_attest_sign(&req.challenge)?;
++        // Any opener may sign with the existing key; only CAP_SYS_ADMIN may
++        // have a missing one created.
++        let may_create = shim::capable_admin();
++        let (sig, pubk) =
++            self.while_awake(|| self.refkey_attest_sign(&req.challenge, may_create))?;
+         if sig.len() > bio::ATTEST_SIG_MAX || pubk.len() != bio::ATTEST_PUB_LEN {
+             return Err(EIO);
+         }
+@@ -3523,6 +3534,93 @@
+         })
+     }
+ 
++    /// Runs `f`, which talks to the enclave, with the system awake: it waits
++    /// out a suspend in progress, and one that starts meanwhile waits for `f`
++    /// as for a capture ([`Self::sleep_prepare`]).
++    fn while_awake<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
++        loop {
++            self.wait_until_awake()?;
++            if self.capture_begin() {
++                break;
++            }
++        }
++        let result = f();
++        self.capture_end();
++        result
++    }
++
++    fn bio_export_attestation(&self, arg: usize) -> Result<bio::Handled> {
++        if !shim::capable_admin() {
++            return Err(EPERM);
++        }
++        // The export recovers, unlocks and unloads the identity keybag in
++        // separate exchanges. Enrol and verify work items hold
++        // `catacomb_writer` for their whole run, and a deletion while it
++        // saves, so holding it keeps the export out of a match in progress,
++        // in either order. Refuse instead of waiting on a capture, as
++        // DELETE does while one is active. As a deletion does, it also waits
++        // out a suspend and holds the next one off until it is done.
++        let (der, public_key) = loop {
++            self.wait_until_awake()?;
++            let Some(_writer) = self.catacomb_writer.try_lock() else {
++                return Err(EBUSY);
++            };
++            // A suspend began after the wait: wait it out.
++            if !self.capture_begin() {
++                continue;
++            }
++            let exported = self.refkey_export_attestation();
++            self.capture_end();
++            break exported?;
++        };
++        let reply = bio::export_attestation_reply(&der, &public_key)?;
++        let user = kernel::uaccess::UserPtr::from_addr(arg);
++        kernel::uaccess::UserSlice::new(user, reply.len())
++            .writer()
++            .write_slice(&reply)?;
++        Ok(bio::Handled {
++            ret: 0,
++            wake: false,
++            start_enrol: false,
++            start_verify: false,
++            delete_identity: None,
++            delete_identities: KVec::new(),
++        })
++    }
++
++    fn bio_system_public_key(&self, arg: usize) -> Result<bio::Handled> {
++        if !shim::capable_admin() {
++            return Err(EPERM);
++        }
++        let user = kernel::uaccess::UserPtr::from_addr(arg);
++        let mut reader = kernel::uaccess::UserSlice::new(
++            user,
++            core::mem::size_of::<bio::SystemPublicKey>(),
++        )
++        .reader();
++        let header: bio::SystemPublicKeyHeader = reader.read()?;
++        let mut input = KVec::new();
++        input.resize(bio::EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
++        reader.read_slice(&mut input)?;
++        bio::system_public_key_request(&header, &input)?;
++        // refkey_system_public_key() never returns empty data (EIO).
++        let data = self.while_awake(|| {
++            self.refkey_system_public_key(header.system_key_type, header.generation)
++        })?;
++        let reply = bio::system_public_key_reply(&header, &data)?;
++        kernel::uaccess::UserSlice::new(user, reply.len())
++            .writer()
++            .write_slice(&reply)?;
++        Ok(bio::Handled {
++            ret: 0,
++            wake: false,
++            start_enrol: false,
++            start_verify: false,
++            delete_identity: None,
++            delete_identities: KVec::new(),
++        })
++    }
++
+     fn ensure_restored_after(&self, prepared: bool) {
+         // Probe credential ordering without assuming it fixes cold restore.
+         // J414s still answered 0x8002 and listed zero identities with this
+diff --git a/include/uapi/linux/apple-sep.h b/include/uapi/linux/apple-sep.h
+--- a/include/uapi/linux/apple-sep.h
++++ b/include/uapi/linux/apple-sep.h
+@@ -109,6 +109,14 @@
+  * returns the DER signature and public point. The private key never leaves the
+  * enclave.
+  */
++/*
++ * Signs challenge with the machine ref-key. Any opener may use an existing
++ * key; a missing one is created only for a CAP_SYS_ADMIN caller (ENOKEY
++ * otherwise). An existing key file is always used. EKEYREJECTED: the file is
++ * missing and a key created this boot was rejected; none is created again
++ * until reboot. EAGAIN: the file is missing and its store (/var/lib) is not
++ * mounted or writable yet; retry once it is.
++ */
+ struct sep_bio_attest {
+ 	__u32 sig_len;                              /* out: DER signature length */
+ 	__u8  challenge[SEP_BIO_CHALLENGE_LEN];  /* in */
+@@ -117,6 +125,46 @@
+ 	__u8  reserved[3];
+ };
+ 
++/*
++ * Committed-UIK (system type 2, generation 2) attestation of the existing
++ * machine ref-key. Requires CAP_SYS_ADMIN in addition to device permissions.
++ * No key is created or replaced: an existing persisted reference is loaded
++ * read-only if needed; ENOKEY means it is absent (any other failure to open
++ * it is returned as it is). The 65-byte public point
++ * belongs to the exact target key
++ * passed to the enclave. DER is returned verbatim, without SEP IPC framing;
++ * encrypted attestation envelopes are valid results. No private key is exported.
++ * version is 1; all reserved bytes and unused DER bytes are zero on success.
++ * EOVERFLOW means the complete DER exceeds this API's fixed bound. EBUSY means
++ * an enrol, a verify or a deletion is running; retry once it has finished.
++ * EOPNOTSUPP: this Mac is not one the request has been verified on (only the
++ * 14-inch M1 Max MacBook Pro, J314c); SEP_BIO_SYSTEM_PUBLIC_KEY likewise.
++ */
++#define SEP_BIO_EXPORT_ATTESTATION_MAX 4096
++struct sep_bio_export_attestation {
++	__u32 version;
++	__u32 der_len;
++	__u8 public_key[SEP_BIO_ATTEST_PUB_LEN];
++	__u8 reserved[7];
++	__u8 der[SEP_BIO_EXPORT_ATTESTATION_MAX];
++};
++
++/*
++ * Read-only system public data, requiring CAP_SYS_ADMIN. Input version=1,
++ * key_len=0, data all zero (EINVAL otherwise), and only
++ * (system_key_type,generation)=(1,1) for SIK or (2,2) for committed UIK.
++ * Output key_len bytes are verbatim oskgp public data, stripped of SKS
++ * status/blob framing; no EC-point/DER encoding is implied.
++ * Unused data bytes are zero. This operation never creates or commits a key.
++ */
++struct sep_bio_system_public_key {
++	__u32 version;
++	__u32 system_key_type;
++	__u32 generation;
++	__u32 key_len;
++	__u8 data[SEP_BIO_EXPORT_ATTESTATION_MAX];
++};
++
+ #define SEP_BIO_IOC_MAGIC 0xB1
+ 
+ #define SEP_BIO_GET_INFO     _IOR(SEP_BIO_IOC_MAGIC, 0x01, struct sep_bio_info)
+@@ -129,5 +177,8 @@
+ #define SEP_BIO_DELETE       _IOW(SEP_BIO_IOC_MAGIC, 0x08, struct sep_bio_delete)
+ #define SEP_BIO_DELETE_ALL   _IO(SEP_BIO_IOC_MAGIC, 0x09)
+ #define SEP_BIO_ATTEST       _IOWR(SEP_BIO_IOC_MAGIC, 0x0a, struct sep_bio_attest)
++/* 0x0b is reserved by newer SEP_BIO_LIST_ENCLAVE interfaces. */
++#define SEP_BIO_EXPORT_ATTESTATION _IOR(SEP_BIO_IOC_MAGIC, 0x0c, struct sep_bio_export_attestation)
++#define SEP_BIO_SYSTEM_PUBLIC_KEY _IOWR(SEP_BIO_IOC_MAGIC, 0x0d, struct sep_bio_system_public_key)
+ 
+ #endif /* _UAPI_LINUX_APPLE_SEP_H */
+diff --git a/tools/aurora-sep/README.md b/tools/aurora-sep/README.md
+--- a/tools/aurora-sep/README.md
++++ b/tools/aurora-sep/README.md
+@@ -3,6 +3,65 @@
+ These files connect the Apple SEP kernel driver to the shared APFS xART
+ gigalocker and the desktop fingerprint stack.
+ 
++`aurora-sep-export-attestation --output-dir /tmp/sep-attestation` exports
++committed-UIK attestation of the driver's existing machine ref-key and
++the corresponding public point. It needs the matching
++`SEP_BIO_EXPORT_ATTESTATION` ioctl, CAP_SYS_ADMIN, and permission to open
++`/dev/sep-bio`.
++The output directory must be new; it is created with mode 0700 and its files
++with mode 0600. The command never exports a private key, requests certificate
++issuance, or replaces an existing output. The DER may be an encrypted
++envelope: it is preserved verbatim after removing SEP transport framing.
++
++The first open of `/dev/sep-bio` in a boot activates Touch ID, and that
++activation creates the machine ref-key if its file is missing, with whatever
++`refkey_attest_acl` is set to then; the ACL cannot be changed afterwards. A
++failed activation keeps the device failing with `EIO` until the next boot.
++So the tool refuses to be the first opener: it opens the device only when
++the driver's `diag/touchid` attribute reads `ready` or `not-ready`, which
++means an open of the currently bound driver (normally
++`aurora-sep-ready.service` at boot) has already activated Touch ID. Any other
++state, including one the tool does not recognise, is refused. The export
++ioctl only reads the existing ref-key and never creates one. The tool does
++not check for the ref-key file itself: the driver reads
++`/var/lib/aurora-sep-refkey.bin`, or `/var/lib/aurora-sep-refkey-v2.bin` when
++loaded with `refkey_v2=1`, and that parameter is not visible in sysfs, so a
++missing key is reported by the ioctl as `ENOKEY`.
++`/dev/sep-bio` also takes one opener at a time: stop `fprintd` first, or the
++export fails with `EBUSY`.
++
++Errors from the ioctls:
++
++- `EPERM`: the caller lacks CAP_SYS_ADMIN.
++- `ENOTTY`: the device is not `sep-bio`, or the running module predates this
++  interface (building a new module does not activate the ioctl; do not reload
++  an attached SEP to try it).
++- `ENOKEY`: the ref-key file the driver uses, or the identity keybag, is
++  missing. A ref-key file that exists but cannot be opened gives the open's
++  own error instead (for example `EACCES` or `EIO`).
++- `EINVAL`: the ref-key file is corrupt or has an unexpected size.
++- `EOVERFLOW`: the enclave returned more than 4096 bytes.
++- `EBUSY` (export only): an enrol, a verify or a fingerprint deletion is
++  running on the device; retry once it has finished.
++- `EOPNOTSUPP`: the driver allows these requests only on the 14-inch M1
++  Max MacBook Pro (J314c), the one Mac they have been verified on.
++- `ENODEV` or `ETIMEDOUT`: the enclave key store did not come up.
++- `EIO`: any other enclave failure, such as a key store that failed to
++  initialise, a refused attestation or a malformed reply.
++  The most common cause is a ref-key created without `refkey_attest_acl=1`,
++  as on every install made before that parameter, which cannot be attested;
++  the kernel log says so. A public point that does not match the reference
++  also gives `EIO`.
++
++If writing the bundle fails at any point, including the final directory
++`fsync`, the partial bundle is removed so the command can simply be run again.
++Add `--include-system-public-keys` to also retrieve SIK `(1,1)` and committed
++UIK `(2,2)` via `SEP_BIO_SYSTEM_PUBLIC_KEY`, saving `SIKPub.bin` and `UIKPub.bin`.
++These outputs are opaque `oskgp` public data; the exporter makes no assumption
++about their encoding and preserves their bytes. The getter requires the standard
++SKS success-status/blob framing and fails on an unexpected response. Its live
++framing must still be verified when this driver build is activated.
++
+ The current release installer and matched packages are published in
+ [omacom/linux-aurora](https://github.com/omacom/linux-aurora/releases/latest):
+ 
+diff --git a/tools/aurora-sep/aurora-sep-export-attestation b/tools/aurora-sep/aurora-sep-export-attestation
+new file mode 100755
+--- /dev/null
++++ b/tools/aurora-sep/aurora-sep-export-attestation
+@@ -0,0 +1,267 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only OR MIT
++"""Export committed-UIK attestation and its existing target key's public point.
++
++Requires the matching SEP_BIO_EXPORT_ATTESTATION kernel ioctl. This does not
++request certificate issuance or export private key material. The first open of
++/dev/sep-bio in a boot activates Touch ID, which creates the machine ref-key if
++none exists, so the tool refuses to be that first opener: the driver must show
++that Touch ID was already activated. The export itself never creates a key; a
++missing one fails with ENOKEY.
++"""
++
++import argparse
++import contextlib
++import errno
++import fcntl
++import glob
++import json
++import os
++import struct
++import sys
++from pathlib import Path
++
++DER_MAX = 4096
++HEADER = struct.Struct("=II65s7s")
++RESPONSE_SIZE = HEADER.size + DER_MAX
++# Linux generic _IOR: direction 2, sizeof(struct)=4176, magic 0xb1, nr 0x0c.
++EXPORT_ATTESTATION = (2 << 30) | (RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x0C
++SYSTEM_HEADER = struct.Struct("=IIII")
++SYSTEM_RESPONSE_SIZE = SYSTEM_HEADER.size + DER_MAX
++SYSTEM_PUBLIC_KEY = (3 << 30) | (SYSTEM_RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x0D
++SYSTEM_KEYS = (("SIKPub", 1, 1), ("UIKPub", 2, 2))
++TOUCHID_DIAG_GLOB = "/sys/bus/platform/devices/*.sep/diag/touchid"
++# diag/touchid states that mean an open of this driver instance already
++# activated Touch ID. Anything else, including a state this tool does not
++# know, is refused.
++ACTIVATED = ("ready", "not-ready")
++# The driver's ref-key slots. Which one it uses depends on its refkey_v2
++# parameter, which Rust modules do not expose in sysfs, so the tool does not
++# check for the file itself and reports the ioctl's ENOKEY instead.
++REFKEY_HINT = ("/var/lib/aurora-sep-refkey.bin, or /var/lib/aurora-sep-refkey-v2.bin "
++               "when apple_sep has refkey_v2=1")
++
++
++class NotActivated(Exception):
++    """Opening the device now could create a ref-key or latch a failure."""
++
++
++def _read_text(path):
++    try:
++        with open(path, encoding="ascii") as handle:
++            return handle.read().strip()
++    except OSError:
++        return None
++
++
++def check_activated(diag_glob=None):
++    """Refuse unless opening sep-bio cannot activate Touch ID or create a key.
++
++    The driver activates Touch ID, and creates the machine ref-key when its
++    file is missing, on the first open after it binds (aurora-sep-ready.service
++    does that open at boot). Its diag/touchid attribute reads "unknown" until
++    then. Fail closed: only a state in ACTIVATED lets the tool open the device.
++    """
++    diag_glob = TOUCHID_DIAG_GLOB if diag_glob is None else diag_glob
++    states = [_read_text(path) for path in sorted(glob.glob(diag_glob))]
++    if not states or None in states:
++        raise NotActivated("the SEP driver reports no readable diag/touchid "
++                           "attribute; is apple_sep loaded?")
++    if "unknown" in states:
++        raise NotActivated("Touch ID has not been activated this boot; run this "
++                           "after aurora-sep-ready.service, not as the first opener")
++    if "failed" in states:
++        raise NotActivated("Touch ID activation failed this boot; the device "
++                           "fails with EIO until the next boot")
++    unknown = sorted(set(states) - set(ACTIVATED))
++    if unknown:
++        raise NotActivated(f"unrecognised diag/touchid state {unknown[0]!r}; "
++                           "refusing to open the device")
++
++
++class MissingIoctl(OSError):
++    """The device rejected one of this tool's ioctls with ENOTTY."""
++
++    def __init__(self, name):
++        super().__init__(errno.ENOTTY, f"the device does not implement {name}")
++        self.ioctl_name = name
++
++
++def _ioctl(fd, request, buffer, name):
++    try:
++        fcntl.ioctl(fd, request, buffer, True)
++    except OSError as error:
++        if error.errno == errno.ENOTTY:
++            raise MissingIoctl(name) from error
++        raise
++
++
++def complete_der(data):
++    """Check complete canonical SEQUENCE framing without interpreting its body."""
++    if len(data) < 2 or data[0] != 0x30:
++        return False
++    first = data[1]
++    if first < 0x80:
++        header, length = 2, first
++    else:
++        count = first & 0x7F
++        if not 1 <= count <= 2 or len(data) < 2 + count or data[2] == 0:
++            return False
++        header = 2 + count
++        length = int.from_bytes(data[2:header], "big")
++        if length < 128:
++            return False
++    return length > 0 and header + length == len(data)
++
++
++def decode_response(response):
++    if len(response) != RESPONSE_SIZE:
++        raise ValueError("incorrect ioctl response size")
++    version, length, point, reserved = HEADER.unpack_from(response)
++    if version != 1 or reserved != bytes(7):
++        raise ValueError("unsupported response version or nonzero reserved bytes")
++    if not 0 < length <= DER_MAX:
++        raise ValueError("invalid attestation length")
++    if point[0] != 4:
++        raise ValueError("target public key is not an uncompressed P-256 point")
++    der = bytes(response[HEADER.size:HEADER.size + length])
++    if not complete_der(der):
++        raise ValueError("attestation is not a complete DER SEQUENCE")
++    if any(response[HEADER.size + length:]):
++        raise ValueError("nonzero unused response bytes")
++    return der, point
++
++
++def decode_system_key_response(response, system_key_type, generation):
++    if len(response) != SYSTEM_RESPONSE_SIZE:
++        raise ValueError("incorrect system public-key response size")
++    version, actual_type, actual_generation, length = SYSTEM_HEADER.unpack_from(response)
++    # The driver echoes the request's selector, so this only catches a
++    # buffer the ioctl did not fill in as this tool expects.
++    if (version, actual_type, actual_generation) != (1, system_key_type, generation):
++        raise ValueError("incorrect system public-key selector or response version")
++    if not 0 < length <= DER_MAX:
++        raise ValueError("invalid system public-key length")
++    if any(response[SYSTEM_HEADER.size + length:]):
++        raise ValueError("nonzero unused system public-key bytes")
++    return bytes(response[SYSTEM_HEADER.size:SYSTEM_HEADER.size + length])
++
++
++def export(device, include_system_public_keys=False):
++    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
++    try:
++        response = bytearray(RESPONSE_SIZE)
++        _ioctl(fd, EXPORT_ATTESTATION, response, "SEP_BIO_EXPORT_ATTESTATION")
++        der, point = decode_response(response)
++        system_keys = {}
++        if include_system_public_keys:
++            for name, system_key_type, generation in SYSTEM_KEYS:
++                public_response = bytearray(SYSTEM_RESPONSE_SIZE)
++                SYSTEM_HEADER.pack_into(public_response, 0, 1, system_key_type, generation, 0)
++                _ioctl(fd, SYSTEM_PUBLIC_KEY, public_response, "SEP_BIO_SYSTEM_PUBLIC_KEY")
++                system_keys[name] = decode_system_key_response(
++                    public_response, system_key_type, generation)
++    finally:
++        os.close(fd)
++    return der, point, system_keys
++
++
++def save_bundle(directory, der, point, system_keys=None):
++    # Refuse every existing destination, including symlinks. All artifacts are
++    # private by default even though no private key is present.
++    directory.mkdir(mode=0o700, parents=False, exist_ok=False)
++    created = []
++    try:
++        metadata = {
++            "format_version": 1,
++            "system_key_type": 2,
++            "system_key_generation": 2,
++            "attestation_bytes": len(der),
++            "public_key_format": "uncompressed-P256-X9.63",
++            "public_key_bytes": len(point),
++            "private_key_exported": False,
++        }
++        contents = {
++            "attestation.der": der,
++            "public-key.x963": point,
++        }
++        if system_keys:
++            if set(system_keys) != {"SIKPub", "UIKPub"}:
++                raise ValueError("both SIKPub and UIKPub are required")
++            for name, data in system_keys.items():
++                contents[f"{name}.bin"] = data
++            metadata["system_public_keys"] = {
++                name: {"bytes": len(data), "format": "opaque-oskgp-public-data"}
++                for name, data in system_keys.items()
++            }
++        contents["metadata.json"] = (json.dumps(metadata, indent=2) + "\n").encode()
++        for name, data in contents.items():
++            path = directory / name
++            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
++            created.append(path)
++            with os.fdopen(fd, "wb") as output:
++                output.write(data)
++                output.flush()
++                os.fsync(output.fileno())
++        # Make the new names durable too, not only the file contents. A
++        # failure here removes the bundle like any other, so a retry does not
++        # stop at "output path already exists".
++        for path in (directory, directory.absolute().parent):
++            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
++            try:
++                os.fsync(fd)
++            finally:
++                os.close(fd)
++    except BaseException:
++        # Best effort: a cleanup failure must not hide the original error.
++        for path in reversed(created):
++            with contextlib.suppress(OSError):
++                path.unlink()
++        with contextlib.suppress(OSError):
++            directory.rmdir()
++        raise
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--device", default="/dev/sep-bio")
++    parser.add_argument("--include-system-public-keys", action="store_true",
++                        help="also export opaque SIKPub (1,1) and committed UIKPub (2,2)")
++    parser.add_argument("--output-dir", required=True, type=Path,
++                        help="new private directory; an existing path is never overwritten")
++    args = parser.parse_args()
++    try:
++        if args.output_dir.exists() or args.output_dir.is_symlink():
++            raise FileExistsError(errno.EEXIST, "output path already exists", str(args.output_dir))
++        # Check before the export: it unlocks the SEP identity keybag, and a
++        # missing parent would only fail after that work.
++        parent = args.output_dir.absolute().parent
++        if not parent.is_dir():
++            raise FileNotFoundError(errno.ENOENT, "output parent directory does not exist", str(parent))
++        check_activated()
++        der, point, system_keys = export(args.device, args.include_system_public_keys)
++        save_bundle(args.output_dir, der, point, system_keys)
++    except MissingIoctl as error:
++        print(f"export failed: {args.device} does not implement {error.ioctl_name} "
++              "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
++        return 1
++    except OSError as error:
++        if error.errno == errno.EOPNOTSUPP:
++            print(f"export failed: {error.strerror}: the SEP driver allows attestation "
++                  "export only on the 14-inch M1 Max MacBook Pro (J314c)", file=sys.stderr)
++            return 1
++        if error.errno != errno.ENOKEY:
++            print(f"export failed: {error}", file=sys.stderr)
++            return 1
++        print(f"export failed: {error.strerror}: no identity keybag or no machine "
++              f"ref-key ({REFKEY_HINT})", file=sys.stderr)
++        return 1
++    except (ValueError, NotActivated) as error:
++        print(f"export failed: {error}", file=sys.stderr)
++        return 1
++    print(f"Exported {len(der)} attestation bytes and {len(point)} public-key bytes to {args.output_dir}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/aurora-sep/tests/test_export_attestation.py b/tools/aurora-sep/tests/test_export_attestation.py
+new file mode 100644
+--- /dev/null
++++ b/tools/aurora-sep/tests/test_export_attestation.py
+@@ -0,0 +1,645 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only OR MIT
++"""Exercise the attestation ABI boundary without touching a SEP or key store."""
++
++import contextlib
++import errno
++import importlib.machinery
++import importlib.util
++import io
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import stat
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++SCRIPT = Path(__file__).resolve().parents[1] / "aurora-sep-export-attestation"
++UAPI = Path(__file__).resolve().parents[3] / "include/uapi/linux/apple-sep.h"
++BIO_RS = Path(__file__).resolve().parents[3] / "drivers/soc/apple/bio.rs"
++LOADER = importlib.machinery.SourceFileLoader("export_attestation", str(SCRIPT))
++SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
++EXPORT = importlib.util.module_from_spec(SPEC)
++LOADER.exec_module(EXPORT)
++
++# Public NIST P-256 generator; no private key or device identity is used.
++POINT = bytes.fromhex(
++    "04"
++    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
++    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
++)
++# A version-2 envelope is deliberately accepted as opaque DER, not decoded as
++# a supposed plaintext X.509 certificate.
++ENVELOPE = bytes.fromhex("300a02010230050403616263")
++# Real attestations exceed 127 bytes and use the long-form DER length.
++LONG_ENVELOPE = b"\x30\x81\x80" + bytes(range(128))
++LONGER_ENVELOPE = b"\x30\x82\x01\x00" + bytes(256)
++SIK = b"opaque SIK public data"
++UIK = b"opaque committed UIK public data"
++
++
++def response(der=ENVELOPE, length=None):
++    if length is None:
++        length = len(der)
++    return bytearray(EXPORT.HEADER.pack(1, length, POINT, bytes(7))
++                     + der.ljust(EXPORT.DER_MAX, b"\0"))
++
++
++REAL_OPEN = os.open
++REAL_CLOSE = os.close
++FAKE_FD = 1000003
++
++
++def system_reply(request, data, version=1):
++    """What the driver writes back: the request's selector, then the data."""
++    _, system_key_type, generation, key_len = EXPORT.SYSTEM_HEADER.unpack_from(request)
++    assert key_len == 0
++    return (EXPORT.SYSTEM_HEADER.pack(version, system_key_type, generation, len(data))
++            + data.ljust(EXPORT.DER_MAX, b"\0"))
++
++
++class FakeDevice:
++    """Stands in for /dev/sep-bio: records every ioctl and answers it."""
++
++    def __init__(self, attestation=None, system=None, device="/dev/sep-bio"):
++        self.attestation = response() if attestation is None else attestation
++        self.system = system or {(1, 1): SIK, (2, 2): UIK}
++        self.device = device
++        self.calls = []
++        self.closed = []
++
++    def open(self, path, flags, *args, **kwargs):
++        if path != self.device:
++            return REAL_OPEN(path, flags, *args, **kwargs)
++        self.path, self.flags = path, flags
++        return FAKE_FD
++
++    def close(self, fd):
++        if fd != FAKE_FD:
++            return REAL_CLOSE(fd)
++        self.closed.append(fd)
++        return None
++
++    def ioctl(self, fd, request, buffer, mutate):
++        self.assert_fd = fd
++        self.calls.append((request, bytes(buffer[:EXPORT.SYSTEM_HEADER.size]), mutate))
++        if request == EXPORT.EXPORT_ATTESTATION:
++            if isinstance(self.attestation, OSError):
++                raise self.attestation
++            buffer[:] = self.attestation
++        elif request == EXPORT.SYSTEM_PUBLIC_KEY:
++            # As the driver: the input data area must be all zero.
++            if any(buffer[EXPORT.SYSTEM_HEADER.size:]):
++                raise OSError(errno.EINVAL, "nonzero input data")
++            selector = EXPORT.SYSTEM_HEADER.unpack_from(buffer)[1:3]
++            data = self.system[selector]
++            if isinstance(data, OSError):
++                raise data
++            buffer[:] = system_reply(buffer, data)
++        else:
++            raise OSError(errno.ENOTTY, "unknown ioctl")
++        return 0
++
++    @contextlib.contextmanager
++    def installed(self):
++        with mock.patch.object(EXPORT.os, "open", self.open), \
++                mock.patch.object(EXPORT.os, "close", self.close), \
++                mock.patch.object(EXPORT.fcntl, "ioctl", self.ioctl):
++            yield self
++
++
++class FakeSysfs:
++    """The SEP driver's diag/touchid attribute, as on hardware.
++
++    There is deliberately no /sys/module/apple_sep/parameters/refkey_v2 and
++    no ref-key file: Rust module parameters are registered with permission 0
++    and never appear in sysfs, and the tool must not depend on either.
++    """
++
++    def __init__(self, root, touchid="ready", diag=True):
++        self.root = Path(root)
++        device = self.root / "devices" / "sep.sep"
++        device.mkdir(parents=True)
++        if diag:
++            (device / "diag").mkdir()
++            if touchid is not None:
++                (device / "diag" / "touchid").write_text(touchid + "\n")
++        self.glob = str(self.root / "devices" / "*.sep" / "diag" / "touchid")
++
++    def check(self):
++        EXPORT.check_activated(self.glob)
++
++    @contextlib.contextmanager
++    def installed(self):
++        with mock.patch.object(EXPORT, "TOUCHID_DIAG_GLOB", self.glob):
++            yield self
++
++
++@contextlib.contextmanager
++def activated():
++    with tempfile.TemporaryDirectory() as root, FakeSysfs(root).installed() as sysfs:
++        yield sysfs
++
++
++def run_main(*argv):
++    stdout, stderr = io.StringIO(), io.StringIO()
++    with mock.patch.object(sys, "argv", ["aurora-sep-export-attestation", *argv]), \
++            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
++        code = EXPORT.main()
++    return code, stdout.getvalue(), stderr.getvalue()
++
++
++class ExportBoundaryTest(unittest.TestCase):
++    def test_preserves_encrypted_der_and_matching_public_point(self):
++        der, point = EXPORT.decode_response(response())
++        self.assertEqual(der, ENVELOPE)
++        self.assertEqual(point, POINT)
++        self.assertEqual(EXPORT.RESPONSE_SIZE, 4176)
++        self.assertEqual(EXPORT.EXPORT_ATTESTATION, 0x9050B10C)
++
++    def test_ioctl_numbers_and_sizes_are_pinned(self):
++        # Checked against the UAPI header below when a compiler is present;
++        # pinned here so a machine without one still checks them.
++        self.assertEqual((EXPORT.RESPONSE_SIZE, EXPORT.SYSTEM_RESPONSE_SIZE), (4176, 4112))
++        self.assertEqual(EXPORT.EXPORT_ATTESTATION, (2 << 30) | (4176 << 16) | (0xB1 << 8) | 0x0C)
++        self.assertEqual(EXPORT.SYSTEM_PUBLIC_KEY, (3 << 30) | (4112 << 16) | (0xB1 << 8) | 0x0D)
++
++    def test_rejects_transport_framing_instead_of_silently_exporting_it(self):
++        framed = (0).to_bytes(4, "little") + len(ENVELOPE).to_bytes(4, "little") + ENVELOPE
++        with self.assertRaisesRegex(ValueError, "complete DER"):
++            EXPORT.decode_response(response(framed))
++
++    def test_system_public_data_rejects_bad_length_size_and_version(self):
++        def reply(length, version=1, data=b"x"):
++            return bytearray(EXPORT.SYSTEM_HEADER.pack(version, 2, 2, length)
++                             + data.ljust(EXPORT.DER_MAX, b"\0"))
++        cases = [
++            (reply(0, data=b""), "invalid system public-key length"),
++            (reply(EXPORT.DER_MAX + 1), "invalid system public-key length"),
++            (reply(1)[:-1], "response size"),
++            (reply(1) + b"\0", "response size"),
++            (reply(1, version=2), "response version"),
++        ]
++        for data, message in cases:
++            with self.subTest(message=message):
++                with self.assertRaisesRegex(ValueError, message):
++                    EXPORT.decode_system_key_response(data, 2, 2)
++        full = bytes(range(256)) * (EXPORT.DER_MAX // 256)
++        self.assertEqual(EXPORT.decode_system_key_response(
++            reply(EXPORT.DER_MAX, data=full), 2, 2), full)
++
++    def test_system_public_data_is_opaque_but_selector_and_bounds_are_checked(self):
++        data = b"opaque public data, no point or DER assumption"
++        reply = bytearray(EXPORT.SYSTEM_HEADER.pack(1, 2, 2, len(data))
++                          + data.ljust(EXPORT.DER_MAX, b"\0"))
++        self.assertEqual(EXPORT.decode_system_key_response(reply, 2, 2), data)
++        self.assertEqual(EXPORT.SYSTEM_PUBLIC_KEY, 0xD010B10D)
++        with self.assertRaisesRegex(ValueError, "selector"):
++            EXPORT.decode_system_key_response(reply, 1, 1)
++        reply[-1] = 1
++        with self.assertRaisesRegex(ValueError, "unused"):
++            EXPORT.decode_system_key_response(reply, 2, 2)
++
++    def test_rejects_length_and_initialisation_failures(self):
++        reserved = response()
++        reserved[73] = 1
++        tail = response()
++        tail[-1] = 1
++        version = response()
++        version[0] = 2
++        point = response()
++        point[8] = 2
++        invalid = [
++            (response(length=0), "invalid attestation length"),
++            (response(length=4097), "invalid attestation length"),
++            (response()[:-1], "response size"),
++            (reserved, "reserved"),
++            (version, "version"),
++            (point, "uncompressed P-256"),
++            (tail, "unused response bytes"),
++        ]
++        for data, message in invalid:
++            with self.subTest(message=message):
++                with self.assertRaisesRegex(ValueError, message):
++                    EXPORT.decode_response(data)
++
++    def test_accepts_long_form_der_lengths(self):
++        for envelope in [LONG_ENVELOPE, LONGER_ENVELOPE]:
++            with self.subTest(length=len(envelope)):
++                der, point = EXPORT.decode_response(response(envelope))
++                self.assertEqual(der, envelope)
++                self.assertEqual(point, POINT)
++        # The largest DER the fixed buffer holds.
++        largest = b"\x30\x82\x0f\xfc" + bytes(EXPORT.DER_MAX - 4)
++        self.assertEqual(EXPORT.decode_response(response(largest))[0], largest)
++
++    def test_ioctl_numbers_match_the_uapi_header(self):
++        compiler = shutil.which("cc") or shutil.which("gcc")
++        if compiler is None or not UAPI.exists():
++            self.skipTest("needs a C compiler and the kernel source tree")
++        source = f"""
++#include <stdio.h>
++#include "{UAPI}"
++int main(void)
++{{
++	printf("%lu %lu %zu %zu\\n",
++	       (unsigned long)SEP_BIO_EXPORT_ATTESTATION,
++	       (unsigned long)SEP_BIO_SYSTEM_PUBLIC_KEY,
++	       sizeof(struct sep_bio_export_attestation),
++	       sizeof(struct sep_bio_system_public_key));
++	return 0;
++}}
++"""
++        with tempfile.TemporaryDirectory() as root:
++            program = Path(root) / "ioctls"
++            built = subprocess.run(
++                [compiler, "-x", "c", "-", "-o", str(program)],
++                input=source, text=True, capture_output=True)
++            # Only a missing compiler or tree skips; a header that does not
++            # build is a failure.
++            self.assertEqual(built.returncode, 0,
++                             f"uapi header does not build: {built.stderr.strip()}")
++            output = subprocess.run([str(program)], text=True, capture_output=True,
++                                    check=True).stdout.split()
++        export, system, export_size, system_size = map(int, output)
++        self.assertEqual(export, EXPORT.EXPORT_ATTESTATION)
++        self.assertEqual(system, EXPORT.SYSTEM_PUBLIC_KEY)
++        self.assertEqual(export_size, EXPORT.RESPONSE_SIZE)
++        self.assertEqual(system_size, EXPORT.SYSTEM_RESPONSE_SIZE)
++
++    def test_ioctl_numbers_match_the_driver(self):
++        # bio.rs pins the numbers it decodes with static_assert!, so the
++        # hand-computed values here, the uapi header (above) and the
++        # driver cannot drift apart unnoticed.
++        if not BIO_RS.exists():
++            self.skipTest("needs the kernel source tree")
++        source = BIO_RS.read_text()
++        pinned = {}
++        for name in ("IOC_EXPORT_ATTESTATION", "IOC_SYSTEM_PUBLIC_KEY"):
++            match = re.search(
++                r"static_assert!\(" + name + r" == (0x[0-9a-f_]+)\);", source)
++            self.assertIsNotNone(match, f"bio.rs does not pin {name}")
++            pinned[name] = int(match.group(1).replace("_", ""), 16)
++        self.assertEqual(pinned["IOC_EXPORT_ATTESTATION"], EXPORT.EXPORT_ATTESTATION)
++        self.assertEqual(pinned["IOC_SYSTEM_PUBLIC_KEY"], EXPORT.SYSTEM_PUBLIC_KEY)
++
++    def test_rejects_truncation_padding_and_noncanonical_der(self):
++        for data in [ENVELOPE[:-1], ENVELOPE + b"\0", b"\x30\x80\0\0",
++                     b"\x30\x81\x01\0", b"\x30\x82\0\x80" + bytes(128)]:
++            with self.subTest(data_length=len(data)):
++                with self.assertRaisesRegex(ValueError, "complete DER"):
++                    EXPORT.decode_response(response(data))
++
++    def test_der_length_boundaries_match_the_kernel(self):
++        # The same boundaries as the driver's KUnit attestation_der cases.
++        self.assertTrue(EXPORT.complete_der(b"\x30\x7f" + bytes(127)))
++        self.assertTrue(EXPORT.complete_der(b"\x30\x81\x80" + bytes(128)))
++        self.assertTrue(EXPORT.complete_der(b"\x30\x82\x0f\xfc" + bytes(4092)))
++        for data in [b"\x30\x81\x7f" + bytes(127),             # long form under 128
++                     b"\x30\x83\x00\x01\x00" + bytes(256),     # 3-byte length
++                     b"\x30\x82\x00\x80" + bytes(128),         # leading zero
++                     b"\x30\x82\x01",                          # length cut off
++                     b"\x30\x00", b"\x31\x02\0\0", b"\x30"]:
++            with self.subTest(data=data[:5].hex()):
++                self.assertFalse(EXPORT.complete_der(data))
++
++    def test_saves_privately_and_never_overwrites_an_existing_bundle(self):
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            EXPORT.save_bundle(directory, ENVELOPE, POINT)
++            self.assertEqual((directory / "attestation.der").read_bytes(), ENVELOPE)
++            self.assertEqual((directory / "public-key.x963").read_bytes(), POINT)
++            self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)
++            for path in directory.iterdir():
++                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
++            with self.assertRaises(FileExistsError):
++                EXPORT.save_bundle(directory, b"replacement", POINT)
++            self.assertEqual((directory / "attestation.der").read_bytes(), ENVELOPE)
++            metadata = json.loads((directory / "metadata.json").read_text())
++            self.assertEqual(metadata["attestation_bytes"], len(ENVELOPE))
++            self.assertEqual(metadata["public_key_bytes"], 65)
++            self.assertIs(metadata["private_key_exported"], False)
++            self.assertNotIn("system_public_keys", metadata)
++
++    def test_saves_system_keys_under_their_own_names(self):
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            EXPORT.save_bundle(directory, ENVELOPE, POINT, {"SIKPub": SIK, "UIKPub": UIK})
++            self.assertEqual((directory / "SIKPub.bin").read_bytes(), SIK)
++            self.assertEqual((directory / "UIKPub.bin").read_bytes(), UIK)
++            metadata = json.loads((directory / "metadata.json").read_text())
++            self.assertEqual(metadata["system_public_keys"]["SIKPub"]["bytes"], len(SIK))
++            self.assertEqual(metadata["system_public_keys"]["UIKPub"]["bytes"], len(UIK))
++
++    def test_a_failed_save_leaves_nothing(self):
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            with self.assertRaisesRegex(ValueError, "both SIKPub and UIKPub"):
++                EXPORT.save_bundle(directory, ENVELOPE, POINT, {"SIKPub": SIK})
++            self.assertFalse(directory.exists())
++            self.assertEqual(os.listdir(root), [])
++
++    def test_a_failed_cleanup_keeps_the_original_error(self):
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            # A write fails after one file landed, and so does its cleanup:
++            # the write error is the one reported, and the partial bundle
++            # the cleanup could not remove is still there.
++            real_fdopen = os.fdopen
++            opened = []
++
++            def fdopen(fd, *args, **kwargs):
++                opened.append(fd)
++                if len(opened) == 2:
++                    os.close(fd)
++                    raise OSError(errno.ENOSPC, "disk full")
++                return real_fdopen(fd, *args, **kwargs)
++
++            with mock.patch.object(EXPORT.os, "fdopen", fdopen), \
++                    mock.patch.object(Path, "unlink", side_effect=OSError(errno.EIO, "unlink")):
++                with self.assertRaisesRegex(OSError, "disk full"):
++                    EXPORT.save_bundle(directory, ENVELOPE, POINT)
++            self.assertEqual(sorted(os.listdir(directory)),
++                             ["attestation.der", "public-key.x963"])
++
++    def test_a_write_failure_after_one_file_really_removes_the_bundle(self):
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            real_fdopen = os.fdopen
++            opened = []
++
++            def fdopen(fd, *args, **kwargs):
++                opened.append(fd)
++                if len(opened) == 2:
++                    os.close(fd)
++                    raise OSError(errno.ENOSPC, "disk full")
++                return real_fdopen(fd, *args, **kwargs)
++
++            with mock.patch.object(EXPORT.os, "fdopen", fdopen):
++                with self.assertRaisesRegex(OSError, "disk full"):
++                    EXPORT.save_bundle(directory, ENVELOPE, POINT)
++            self.assertEqual(len(opened), 2)
++            self.assertFalse(directory.exists())
++            self.assertEqual(os.listdir(root), [])
++
++    def test_a_failed_directory_sync_removes_the_bundle(self):
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            real_fsync = os.fsync
++
++            def fsync(fd):
++                if stat.S_ISDIR(os.fstat(fd).st_mode):
++                    raise OSError(errno.EIO, "directory fsync")
++                return real_fsync(fd)
++
++            with mock.patch.object(EXPORT.os, "fsync", fsync):
++                with self.assertRaisesRegex(OSError, "directory fsync"):
++                    EXPORT.save_bundle(directory, ENVELOPE, POINT)
++            self.assertFalse(directory.exists())
++            # So a retry is not refused as an existing output.
++            EXPORT.save_bundle(directory, ENVELOPE, POINT)
++            self.assertEqual((directory / "attestation.der").read_bytes(), ENVELOPE)
++
++    def test_save_syncs_the_bundle_and_its_parent_directory(self):
++        if not os.path.isdir("/proc/self/fd"):
++            self.skipTest("needs /proc/self/fd")
++        with tempfile.TemporaryDirectory() as root:
++            directory = Path(root) / "bundle"
++            synced = []
++            real_fsync = os.fsync
++
++            def fsync(fd):
++                synced.append(os.path.realpath(f"/proc/self/fd/{fd}"))
++                return real_fsync(fd)
++
++            with mock.patch.object(EXPORT.os, "fsync", fsync):
++                EXPORT.save_bundle(directory, ENVELOPE, POINT)
++            self.assertIn(os.path.realpath(directory), synced)
++            self.assertIn(os.path.realpath(root), synced)
++
++
++class ExportIoctlTest(unittest.TestCase):
++    def test_export_reads_the_attestation_only_by_default(self):
++        with FakeDevice().installed() as device:
++            der, point, system = EXPORT.export("/dev/sep-bio")
++        self.assertEqual((der, point, system), (ENVELOPE, POINT, {}))
++        self.assertEqual(device.path, "/dev/sep-bio")
++        self.assertEqual(device.flags & os.O_ACCMODE, os.O_RDONLY)
++        self.assertEqual([call[0] for call in device.calls], [EXPORT.EXPORT_ATTESTATION])
++        self.assertTrue(all(call[2] for call in device.calls))
++        self.assertEqual(device.closed, [FAKE_FD])
++
++    def test_export_requests_sik_and_uik_with_their_selectors(self):
++        with FakeDevice().installed() as device:
++            der, point, system = EXPORT.export("/dev/sep-bio", True)
++        self.assertEqual(system, {"SIKPub": SIK, "UIKPub": UIK})
++        requests = [(call[0], EXPORT.SYSTEM_HEADER.unpack(call[1]))
++                    for call in device.calls[1:]]
++        self.assertEqual(requests, [
++            (EXPORT.SYSTEM_PUBLIC_KEY, (1, 1, 1, 0)),
++            (EXPORT.SYSTEM_PUBLIC_KEY, (1, 2, 2, 0)),
++        ])
++
++    def test_export_closes_the_device_on_failure(self):
++        device = FakeDevice(attestation=response(length=0))
++        with device.installed(), self.assertRaises(ValueError):
++            EXPORT.export("/dev/sep-bio")
++        self.assertEqual(device.closed, [FAKE_FD])
++
++    def test_export_closes_the_device_when_the_second_system_key_fails(self):
++        device = FakeDevice(system={(1, 1): SIK, (2, 2): OSError(errno.EIO, "uik failed")})
++        with device.installed(), self.assertRaisesRegex(OSError, "uik failed"):
++            EXPORT.export("/dev/sep-bio", True)
++        self.assertEqual(len(device.calls), 3)
++        self.assertEqual(device.closed, [FAKE_FD])
++
++    def test_enotty_names_the_ioctl_that_is_missing(self):
++        device = FakeDevice(attestation=OSError(errno.ENOTTY, "ENOTTY"))
++        with device.installed(), self.assertRaises(EXPORT.MissingIoctl) as caught:
++            EXPORT.export("/dev/sep-bio", True)
++        self.assertEqual(caught.exception.ioctl_name, "SEP_BIO_EXPORT_ATTESTATION")
++        device = FakeDevice(system={(1, 1): OSError(errno.ENOTTY, "ENOTTY")})
++        with device.installed(), self.assertRaises(EXPORT.MissingIoctl) as caught:
++            EXPORT.export("/dev/sep-bio", True)
++        self.assertEqual(caught.exception.ioctl_name, "SEP_BIO_SYSTEM_PUBLIC_KEY")
++
++
++class ActivationTest(unittest.TestCase):
++    def check(self, **kwargs):
++        with tempfile.TemporaryDirectory() as root:
++            FakeSysfs(root, **kwargs).check()
++
++    def test_accepts_an_activated_touch_id(self):
++        # No refkey_v2 parameter file and no ref-key file, as on hardware.
++        self.check(touchid="ready")
++        self.check(touchid="not-ready")
++
++    def test_refuses_to_be_the_first_opener(self):
++        cases = [
++            (dict(touchid="unknown"), "not been activated"),
++            (dict(touchid="failed"), "activation failed"),
++            (dict(touchid=None), "no readable diag/touchid"),
++        ]
++        for kwargs, message in cases:
++            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
++                with self.assertRaisesRegex(EXPORT.NotActivated, message):
++                    self.check(**kwargs)
++
++    def test_refuses_after_an_unbind(self):
++        # Once an instance has reached the SEP, the driver cannot bind again
++        # until reboot (probe stops at the registration marker), so after an
++        # unbind the device can remain with no diag directory at all, as
++        # Documentation/ABI/testing/sysfs-driver-apple-sep describes.
++        with self.assertRaisesRegex(EXPORT.NotActivated, "no readable diag/touchid"):
++            self.check(diag=False)
++        # And with no SEP device at all.
++        with tempfile.TemporaryDirectory() as root:
++            glob_ = str(Path(root) / "devices" / "*.sep" / "diag" / "touchid")
++            with self.assertRaisesRegex(EXPORT.NotActivated, "no readable diag/touchid"):
++                EXPORT.check_activated(glob_)
++
++    def test_refuses_an_empty_or_unrecognised_state(self):
++        for state in ["", "published", "READY", "ready-ish"]:
++            with self.subTest(state=state):
++                with self.assertRaisesRegex(EXPORT.NotActivated, "unrecognised"):
++                    self.check(touchid=state)
++
++    def test_never_reads_a_ref_key_slot_or_module_parameter(self):
++        opened = []
++        real_open = open
++
++        def recording_open(path, *args, **kwargs):
++            opened.append(str(path))
++            return real_open(path, *args, **kwargs)
++
++        with mock.patch("builtins.open", recording_open):
++            self.check(touchid="ready")
++        self.assertTrue(opened)
++        self.assertTrue(all(path.endswith("/diag/touchid") for path in opened), opened)
++
++    def test_main_never_opens_the_device_before_activation(self):
++        with tempfile.TemporaryDirectory() as root, \
++                FakeSysfs(root, touchid="unknown").installed(), \
++                FakeDevice().installed() as device:
++            directory = Path(root) / "bundle"
++            code, _, err = run_main("--output-dir", str(directory))
++        self.assertEqual(code, 1)
++        self.assertIn("aurora-sep-ready.service", err)
++        self.assertFalse(hasattr(device, "path"))
++        self.assertEqual(device.calls, [])
++
++
++class MainTest(unittest.TestCase):
++    def setUp(self):
++        context = activated()
++        context.__enter__()
++        self.addCleanup(context.__exit__, None, None, None)
++
++    def test_main_refuses_a_dangling_symlink_output(self):
++        with tempfile.TemporaryDirectory() as root, FakeDevice().installed() as device:
++            link = Path(root) / "bundle"
++            target = Path(root) / "elsewhere"
++            link.symlink_to(target)
++            code, _, err = run_main("--output-dir", str(link))
++            self.assertEqual(code, 1)
++            self.assertIn("already exists", err)
++            self.assertFalse(target.exists())
++            self.assertTrue(link.is_symlink())
++            self.assertFalse(hasattr(device, "path"))
++
++    def test_main_saves_a_bundle_and_reports_it(self):
++        with tempfile.TemporaryDirectory() as root, FakeDevice().installed():
++            directory = Path(root) / "bundle"
++            code, out, err = run_main("--output-dir", str(directory),
++                                      "--include-system-public-keys")
++            self.assertEqual(code, 0, err)
++            self.assertIn(f"Exported {len(ENVELOPE)} attestation bytes", out)
++            self.assertEqual((directory / "UIKPub.bin").read_bytes(), UIK)
++
++    def test_main_refuses_an_existing_or_parentless_output_before_export(self):
++        with tempfile.TemporaryDirectory() as root, FakeDevice().installed() as device:
++            code, _, err = run_main("--output-dir", root)
++            self.assertEqual(code, 1)
++            self.assertIn("already exists", err)
++            code, _, err = run_main("--output-dir", str(Path(root) / "missing" / "bundle"))
++            self.assertEqual(code, 1)
++            self.assertIn("parent directory does not exist", err)
++            self.assertEqual(device.calls, [])
++
++    def test_main_names_both_ref_key_slots_on_enokey(self):
++        with tempfile.TemporaryDirectory() as root, \
++                FakeDevice(attestation=OSError(errno.ENOKEY, "Required key not available"))\
++                .installed():
++            directory = Path(root) / "bundle"
++            code, _, err = run_main("--output-dir", str(directory))
++            self.assertEqual(code, 1)
++            self.assertIn("Required key not available", err)
++            self.assertIn("/var/lib/aurora-sep-refkey.bin", err)
++            self.assertIn("/var/lib/aurora-sep-refkey-v2.bin", err)
++            self.assertIn("refkey_v2=1", err)
++            self.assertFalse(directory.exists())
++
++    def test_main_names_j314c_on_eopnotsupp(self):
++        for answers in ({"attestation": OSError(errno.EOPNOTSUPP, "Operation not supported")},
++                        {"system": {(1, 1): OSError(errno.EOPNOTSUPP, "Operation not supported")}}):
++            with self.subTest(answers=answers), tempfile.TemporaryDirectory() as root, \
++                    FakeDevice(**answers).installed():
++                directory = Path(root) / "bundle"
++                code, _, err = run_main("--output-dir", str(directory),
++                                        "--include-system-public-keys")
++                self.assertEqual(code, 1)
++                self.assertIn("Operation not supported", err)
++                self.assertIn("J314c", err)
++                self.assertFalse(directory.exists())
++
++    def test_main_uses_the_device_option(self):
++        with tempfile.TemporaryDirectory() as root, \
++                FakeDevice(device="/dev/other-sep").installed() as device:
++            directory = Path(root) / "bundle"
++            code, _, err = run_main("--device", "/dev/other-sep", "--output-dir", str(directory))
++            self.assertEqual(code, 0, err)
++            self.assertEqual(device.path, "/dev/other-sep")
++        with tempfile.TemporaryDirectory() as root, \
++                FakeDevice(device="/dev/other-sep",
++                           attestation=OSError(errno.ENOTTY, "ENOTTY")).installed():
++            code, _, err = run_main("--device", "/dev/other-sep",
++                                    "--output-dir", str(Path(root) / "bundle"))
++            self.assertEqual(code, 1)
++            self.assertIn("/dev/other-sep does not implement SEP_BIO_EXPORT_ATTESTATION", err)
++
++    def test_main_writes_no_bundle_when_a_system_key_fails(self):
++        with tempfile.TemporaryDirectory() as root, \
++                FakeDevice(system={(1, 1): SIK, (2, 2): OSError(errno.EIO, "uik failed")})\
++                .installed() as device:
++            directory = Path(root) / "bundle"
++            code, _, err = run_main("--output-dir", str(directory),
++                                    "--include-system-public-keys")
++            self.assertEqual(code, 1)
++            self.assertIn("uik failed", err)
++            self.assertFalse(directory.exists())
++            self.assertEqual(device.closed, [FAKE_FD])
++
++    def test_main_reports_device_errors(self):
++        cases = [
++            (OSError(errno.ENOTTY, "ENOTTY"), "does not implement SEP_BIO_EXPORT_ATTESTATION"),
++            (OSError(errno.EPERM, "Operation not permitted"), "Operation not permitted"),
++            (OSError(errno.EIO, "Input/output error"), "Input/output error"),
++            (response(length=0), "invalid attestation length"),
++        ]
++        for answer, message in cases:
++            with self.subTest(message=message), tempfile.TemporaryDirectory() as root, \
++                    FakeDevice(attestation=answer).installed():
++                directory = Path(root) / "bundle"
++                code, _, err = run_main("--output-dir", str(directory))
++                self.assertEqual(code, 1)
++                self.assertIn(message, err)
++                self.assertFalse(directory.exists())
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -36,6 +36,7 @@ def main():
     p.add_argument('manifest',type=Path)
     a=p.parse_args()
     helpers.require(os.geteuid()==0,'run installer as root')
+    helpers.require_supported_board()
     data=helpers.secure_file(a.manifest,1024*1024)
     cfg=helpers.validate(json.loads(data))
     helpers.require(Path('/etc/systemd/system/omvm-sep-identity.service').is_file(),

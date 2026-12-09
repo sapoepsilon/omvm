@@ -28,7 +28,8 @@ account/device identifiers, screenshots and logs remain private.
 Validation passes 105 root offline Python tests, all eight Go SAP/library and
 tool packages, focused device/client race checks, shell syntax and whitespace
 checks. Both Linux ARM64 binaries built with Go1.26.5; a fresh public-base
-reconstruction matched all 12 changed adapter files. The process-binding tests
+reconstruction matched all 14 changed adapter files recorded in the
+incremental provenance. The process-binding tests
 cover reparenting, real Omvm machine-option layout, PID-file validation, process
 reuse, hook migration and bound/unbound release behavior.
 
@@ -55,9 +56,23 @@ kernel driver and its UAPI remain unchanged.
 Each Go device session holds its mutex and an exclusive `flock` on its
 independently opened device descriptor for a complete synchronous transaction.
 This includes readiness, controller operations, and the status/work/status
-sequence for AES and DSB operations. Contention on `flock` waits at most two
-seconds before submitting an ioctl. Unsupported locking and other lock errors
-fail closed. Work ioctls are never retried, including after `EBUSY` or `EINTR`.
+sequence for AES and DSB operations. Contention on `flock` is waited out, before
+any ioctl is submitted, until 3 seconds (one transaction's ioctl budget) before
+the backend's request deadline (`-timeout`, 1–12 seconds): at most 9 seconds
+with the default 12-second timeout. With less time left the wait is still up to
+1 second, ending at least 250 ms before the deadline (750 ms with
+`-timeout 1s`); only inside those last 250 ms is the lock a single non-blocking
+attempt. Another client's transaction normally holds the lock for milliseconds,
+so ordinary two-VM contention is waited out instead of failing the request: a
+busy error inside a native call still makes the backend exit (it does not retry
+the call, whose emulator state may already have changed). A lock granted late
+in the short window can leave the ioctls less than their 3-second budget; if
+they overrun, the request watchdog stops the helper, the same outcome a busy
+error would have had. The backend clears the deadline when each request ends.
+The busy error does not match `ETIMEDOUT`, which the kernel returns for its own
+poisoning request timeout. Without a request deadline (the diagnostic tool,
+shutdown) the wait is at most ten seconds. Unsupported
+locking and other lock errors fail closed. Work ioctls are never retried, including after `EBUSY` or `EINTR`.
 There is no timeout that releases the lock while a synchronous ioctl is still
 running. Unlock failure discards the result and prevents further session work.
 Process exit releases the advisory lock but does not establish hardware safety:
