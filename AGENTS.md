@@ -45,7 +45,8 @@ guests on Omarchy with omvm, follow this.
 2. `omvm qemu build` (or install the packaged `qemu-vmapple`).
 3. `omvm macos-step`. Hand the printed steps to the user, who must do them in
    macOS. You cannot do this step. Afterwards, ask the user to start you again
-   in Omarchy.
+   in Omarchy on the patched kernel (Limine defaults to the stock one unless
+   `BOOT_ORDER` was changed; `uname -r` says which one is running).
 4. `omvm ingest`, then `omvm setup --xcode`.
 5. Verify with `omvm run -- 'sw_vers; xcodebuild -version'`.
 

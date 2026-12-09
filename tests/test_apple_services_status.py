@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from omvm_harness import omvm_lib  # noqa: E402  bin/omvm's definitions, for `source`
 SHARE = ROOT / "share"
 SCRIPT = SHARE / "apple-services-status.py"
 
@@ -59,6 +62,7 @@ class StatusScriptTests(unittest.TestCase):
             "uid1_dev": dev / "omvm-uid1-provider",
         }
         self.services_active = True
+        self.unit_replies = {}   # unit -> (rc, out, err), overriding services_active
         self.helpers = None   # (rc, out, err) for `omvm helpers status`, None: must not be called
         self.calls = []
 
@@ -85,6 +89,8 @@ class StatusScriptTests(unittest.TestCase):
         self.calls.append(list(argv))
         if argv[:2] == ["systemctl", "is-active"] and argv[2] in (
                 "omvm-sep-identity.service", "omvm-uid1-provider.service") and len(argv) == 3:
+            if argv[2] in self.unit_replies:
+                return self.unit_replies[argv[2]]
             return (0, "active", "") if self.services_active else (3, "inactive", "")
         if argv == [OMVM, "helpers", "status", self.vm]:
             if self.helpers is None:
@@ -120,6 +126,50 @@ class StatusScriptTests(unittest.TestCase):
         self.assertIsNone(res["provider"])
         self.assertEqual(res["action"], "import")
         self.assertIn("identity cert", res["missing"])
+
+    # ---------------------------------------------------------------- one piece missing
+    def test_each_missing_piece_blocks_readiness_on_its_own(self):
+        """Readiness needs every piece: take away one at a time from a ready, enrolled basic VM
+        and the card stops offering "Enable SEP" and names exactly that piece."""
+        sep, uid1 = "omvm-sep-identity.service", "omvm-uid1-provider.service"
+        cases = (
+            ("SEP conf", lambda: self.paths["sep_conf"].unlink(), "import", "SEP identity"),
+            ("helpers template", lambda: self.paths["template_json"].unlink(), "import", "helpers template"),
+            ("identity QEMU", lambda: self.qemu.chmod(0o644), "import", "identity QEMU"),
+            ("SEP socket", lambda: self.paths["sep_sock"].unlink(), "enable_blocked", "SEP signer"),
+            ("SEP service", lambda: self.unit_replies.update({sep: (3, "inactive", "")}),
+             "enable_blocked", "SEP signer"),
+            ("SEP service activating", lambda: self.unit_replies.update({sep: (0, "activating", "")}),
+             "enable_blocked", "SEP signer"),
+            ("UID1 device", lambda: self.paths["uid1_dev"].unlink(), "enable_blocked", "UID1 provider"),
+            ("UID1 service", lambda: self.unit_replies.update({uid1: (3, "inactive", "")}),
+             "enable_blocked", "UID1 provider"),
+        )
+        for label, take_away, action, piece in cases:
+            with self.subTest(missing=label):
+                self.unit_replies = {}
+                self.imported()
+                self.runtime()
+                self.manifest([self.vm])
+                self.assertEqual(self.status()["action"], "enable")
+                take_away()
+                res = self.status()
+                self.assertEqual(res["action"], action)
+                self.assertEqual(res["missing"], [piece])
+                self.assertEqual(res["imported_ready"], action != "import")
+                self.assertFalse(res["runtime_ready"] and res["imported_ready"])
+
+    def test_enroll_and_import_are_actionable(self):
+        self.imported()
+        self.runtime()
+        self.manifest([])
+        res = self.status()
+        self.assertEqual(res["action"], "enroll")
+        self.assertIs(res["actionable"], True)
+        self.paths["sep_conf"].unlink()
+        res = self.status()
+        self.assertEqual(res["action"], "import")
+        self.assertIs(res["actionable"], True)
 
     # ---------------------------------------------------------------- tier precedence
     def test_tier_follows_omvm_virt_order(self):
@@ -443,7 +493,7 @@ class OmvmAppleServicesCliTests(unittest.TestCase):
                 #!/usr/bin/env bash
                 while [ $# -gt 0 ]; do case "$1" in -q) shift ;; -c) shift 2 ;; *) break ;; esac; done
                 [ "$1 $2 $3" = "dumpxml --inactive vm1" ] || exit 1
-                printf '%s' {xml!r}
+                printf '%s' {shlex.quote(xml)}
             """))
             (stub / "systemctl").write_text("#!/usr/bin/env bash\necho inactive; exit 3\n")
             (stub / "sudo").write_text(f'#!/usr/bin/env bash\necho "sudo $*" >>{str(log)!r}\nexit 1\n')
@@ -464,12 +514,10 @@ class OmvmAppleServicesCliTests(unittest.TestCase):
             if manifest is not None:
                 (etc / "apple-helpers.json").write_text(manifest[0])
                 (etc / "apple-helpers.json").chmod(manifest[1])
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from omvm_harness import omvm_lib  # bin/omvm's definitions, for `source`
             lib = omvm_lib(base)
             fake = f"printf '%s ' {board}" if board else "return 1"
             probe = f'source "{lib}"\nboard_compatible() {{ {fake}; }}\ncmd_apple_services "$@"\n'
-            env = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": td, "XDG_CONFIG_HOME": str(base / "config"),
+            env = {"PATH": f"{stub}:{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": td, "XDG_CONFIG_HOME": str(base / "config"),
                    "OMVM_DATA": str(base / "data"), "OMVM_SHARE": str(SHARE),
                    "OMVM_APPLE_STATUS_ROOT": str(root),
                    "OMVM_APPLE_QEMU": str(base / "no-apple-qemu")}

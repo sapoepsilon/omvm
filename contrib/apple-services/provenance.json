@@ -74,9 +74,9 @@
       "path": "patches/identity-20261110/linux-sep-export/README.md",
       "git_mode": "100644",
       "source_sha256": "49489af98265a0223e1eaada700b5bdf2411dfe180cdbf24dc83d07c07f3fd40",
-      "published_sha256": "0c19791c6bb16f97b1fa583ef84c12282e3e3d59f65cfa6e9f4137d32491a784",
+      "published_sha256": "70f713d4269f1973efdef52e8a19f3da2c513ef7b7d8f0962efe7dab069b1225",
       "source_bytes_preserved": false,
-      "change": "Documentation generalized to omit personal operational history; 2026-12-09: describes the regenerated export patch (J314c-only, EOPNOTSUPP elsewhere, zero input data) and the 392bb3fa ref-key behaviour (existing file loaded before the latch, EAGAIN until /var/lib is ready, O_TMPFILE+link publication, 13.5 attest-sign unlock). 2026-12-09 review notes: each audit point on the regenerated refkey.rs/sbio.rs (attest sign without catacomb_writer, capture nesting, self-deadlock, the Variant5 sign branch, the CAP_SYS_ADMIN create gate, EIO/EBUSY meanings, the tool's not-ready state, test coverage) checked against 392bb3fa and answered there with file:line evidence; the patch is unchanged."
+      "change": "Documentation generalized to omit personal operational history; 2026-12-09: describes the regenerated export patch (J314c-only, EOPNOTSUPP elsewhere, zero input data) and the 392bb3fa ref-key behaviour (existing file loaded before the latch, EAGAIN until /var/lib is ready, O_TMPFILE+link publication, 13.5 attest-sign unlock). 2026-12-09 review notes: each audit point on the regenerated refkey.rs/sbio.rs (attest sign without catacomb_writer, capture nesting, self-deadlock, the Variant5 sign branch, the CAP_SYS_ADMIN create gate, EIO/EBUSY meanings, the tool's not-ready state, test coverage) checked against 392bb3fa and answered there with file:line evidence; the patch is unchanged. Later: the input-hash check command, ENOKEY for a missing identity keybag, the single heap reply buffer, the tool's fprintd and activation preconditions, the 13.5 attest-sign rule on every 13.5 board, the catacomb_writer point stated as open, and the not-ready check's dependency on a diag_shim.c change outside both patches."
     },
     {
       "path": "patches/identity-20261110/linux-sep-export/baseline-sha256.json",

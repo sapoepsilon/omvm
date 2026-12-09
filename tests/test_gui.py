@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Unit tests for bin/omvm-gui (theme contrast, SEP readiness probe, no legacy streaming)."""
+import atexit
 from contextlib import ExitStack
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -8,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -24,6 +26,7 @@ def _load_gui():
     a throwaway HOME/XDG_CONFIG_HOME (no real gui.env, theme or launcher) and OMVM_VM (no
     virsh call). Whatever the module captured stays; os.environ is restored."""
     home = tempfile.mkdtemp(prefix="omvm-gui-test-")
+    atexit.register(shutil.rmtree, home, True)
     fake = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(home, ".config"),
             "XDG_DATA_HOME": os.path.join(home, ".local/share"),
             "XDG_RUNTIME_DIR": os.path.join(home, "run"), "OMVM_VM": "macos"}
@@ -778,6 +781,19 @@ class SepStatusTests(unittest.TestCase):
 
 
 class MiscAndLegacyRemovalTests(unittest.TestCase):
+    def test_redact_hides_credential_lines_only(self):
+        """The on-screen log shows command output through redact(): a line that may carry a
+        credential is replaced whole, every other line is kept as it is."""
+        hidden = "[line hidden: may contain credentials]"
+        for line in ("Password: hunter2", "export PASSWD=x", "creds.json written",
+                     "running omvm-webui-login", "Saved credentials to ~/.netrc",
+                     "curl -u admin:s3cret https://host/", "PASSWORD reset"):
+            with self.subTest(line=line):
+                self.assertEqual(gui.redact(f"before\n{line}\nafter"), f"before\n{hidden}\nafter")
+        plain = "==> starting macos\n  ✓ macos: basic tier\ncurl -u-flag-less https://host/"
+        self.assertEqual(gui.redact(plain), plain)
+        self.assertEqual(gui.redact(""), "")
+
     def test_watchdog_parser_and_selftest_accept_local_mode_rc4(self):
         self.assertEqual(gui.parse_watchdog(0, "active", ""), (True, "active"))
         self.assertEqual(gui.parse_watchdog(3, "inactive", ""), (True, "inactive"))
@@ -1184,6 +1200,39 @@ class GuiWindowRegressionTests(unittest.TestCase):
             win.on_power("start")
             drain()
             self.assertEqual(mutations(), [[omvm, "start", "macos"]])
+
+    def test_pause_from_paused_resumes(self):
+        omvm = gui.omvm_bin()
+        win, calls, mutations, drain, ctx = self.strict_window(
+            state="paused", results={(omvm, "resume", "macos"): (0, "", "")})
+        with ctx:
+            win.state = "paused"
+            win.on_power("pause")
+            drain()
+            self.assertEqual(mutations(), [[omvm, "resume", "macos"]])
+
+    def test_no_second_action_while_one_runs(self):
+        """While a power, mode or tier action runs, every other one is ignored: no dialog, no command."""
+        omvm = gui.omvm_bin()
+        win, calls, mutations, drain, ctx = self.strict_window()
+        with ctx:
+            win.mode = "local"
+            win.render_state()
+            win.begin_action("restart", win.btn["restart"], "Restarting…")
+            calls.clear()
+            n = len(self.created.get("dialogs", []))
+            for label, trigger in (("start", lambda: win.on_power("start")),
+                                   ("pause", lambda: win.on_power("pause")),
+                                   ("stop", lambda: win.on_power("stop")),
+                                   ("restart", lambda: win.on_power("restart")),
+                                   ("mode", lambda: win.on_mode_toggled("remote")),
+                                   ("sep", win.on_sep_action)):
+                with self.subTest(trigger=label):
+                    trigger()
+                    drain()
+                    self.assertEqual(len(self.created.get("dialogs", [])), n, f"{label} asked while busy")
+                    self.assertEqual(mutations(), [], f"{label} ran while busy")
+            self.assertEqual(win.action, "restart")
 
     def test_force_off_is_virsh_destroy_after_confirmation(self):
         win, calls, mutations, drain, ctx = self.strict_window(results={
