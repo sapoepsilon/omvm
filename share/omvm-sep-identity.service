@@ -9,7 +9,7 @@ Type=exec
 User=root
 Group=root
 EnvironmentFile=/etc/omvm/sep-identity.conf
-ExecStartPre=/usr/bin/modprobe apple_sep provision_keybag=0
+ExecStartPre=/usr/bin/modprobe apple_sep
 # apple_sep creates /dev/sep-bio only once the enclave has booted, seconds after
 # the module loads: wait up to 60 s for the node instead of failing once per
 # boot. A plain poll: udevadm wait would need netlink, which

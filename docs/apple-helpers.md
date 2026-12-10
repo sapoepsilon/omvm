@@ -109,7 +109,7 @@ with verified paths/hashes; it contains no credentials or raw state):
 ```
 
 The current provider implementation is deliberately restricted to the reviewed
-J314c board. The UID1 diagnostic and the seed bundle are pinned in
+J314c board (T6001 AES resources), whatever the support table says. The UID1 diagnostic and the seed bundle are pinned in
 `share/apple-helpers.py` itself; the module is pinned by the root-owned
 manifest: its file must match the manifest's `sha256`, its vermagic must match
 the running kernel, and a loaded module's build ID must match that file.
@@ -152,7 +152,7 @@ fields of `/etc/omvm/apple-helpers.template.json`, which omarchy-mac-pkgs'
 
 Anything else fails closed and leaves both files as they were; the replaced
 manifest is kept under `/var/lib/omvm/apple-helpers/install-backups`. The
-J314c gate comes first, as everywhere else. The kernel pin becomes the exact
+support-table board gate comes first, as everywhere else. The kernel pin becomes the exact
 new release, so until the next boot the provider (already loaded from the old
 kernel) keeps running and `omvm doctor` says a restart is pending.
 

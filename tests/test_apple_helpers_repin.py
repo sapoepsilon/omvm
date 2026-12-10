@@ -755,7 +755,7 @@ class PackagingTests(unittest.TestCase):
     def test_sep_signer_waits_for_its_device(self):
         text = (SHARE / 'omvm-sep-identity.service').read_text()
         pre = re.findall(r'^ExecStartPre=(.*)$', text, re.M)
-        self.assertEqual(pre[0], '/usr/bin/modprobe apple_sep provision_keybag=0')
+        self.assertEqual(pre[0], '/usr/bin/modprobe apple_sep')
         wait = pre[1]
         self.assertTrue(wait.startswith("/bin/sh -c '"), wait)
         self.assertIn('/dev/sep-bio', wait)

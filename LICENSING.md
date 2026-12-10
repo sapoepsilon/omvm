@@ -22,14 +22,13 @@ changes are needed to boot macOS guests on Apple M1/M2:
    2026-11-11 he placed it in the public domain in
    [steelbrain#1](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64/issues/1).
 
-Both are aquarat's GPL-2.0-only commits for `linux-aurora`. They are carried
-in [`sapoepsilon/linux-aurora`](https://github.com/sapoepsilon/linux-aurora)
-(branch `vmapple/kvm-macos-guest`) and proposed for Omarchy's own
-`linux-aurora`; omvm needs a `linux-aurora` built with them (`omvm doctor`
-checks both switches, `kvm.emulate_nisv_ldst` and `kvm.apple_pauth`, and
-accepts a kernel from before the PAuth switch existed), and no longer builds or
-ships a side kernel itself
-(README "Kernel" says how to build one until stock `linux-aurora` has them).
+Both are aquarat's GPL-2.0-only commits for `linux-aurora`, carried unchanged
+on the `omacom/linux-aurora` 7.3 branches `feat/kvm-nisv-emulation` and
+`feat/kvm-apple-pauth` with follow-up commits that put each behind a per-VM
+capability (`KVM_CAP_ARM_NISV_LDST`, `KVM_CAP_ARM_APPLE_PAUTH`), and proposed
+for Omarchy's own `linux-aurora`. omvm needs a `linux-aurora` built with them
+(`omvm doctor` asks `/dev/kvm` for both capabilities) and no longer builds or
+ships a side kernel itself (README "Kernel").
 
 | Patch / commit | Licence |
 | --- | --- |
@@ -81,11 +80,6 @@ and excluded material"):
 
 | Path (under `contrib/apple-services/`) | Upstream | Licence |
 | --- | --- | --- |
-| `prerequisites/linux-sep-prerequisites.patch` | Linux (`linux-aurora`) | GPL-2.0-only OR MIT (per-file SPDX); the `tools/aurora-sep/XART-SAFETY.md` hunk has no SPDX line: GPL-2.0-only, as the kernel tree |
-| `patches/standalone-fairplay/aes-snapshot/0001` (DT binding) | Linux | GPL-2.0-only OR BSD-2-Clause |
-| `patches/standalone-fairplay/aes-snapshot/0002` | Linux | GPL-2.0-only |
-| `patches/standalone-fairplay/aes-snapshot/0003`, `0004` (device trees `t600x-dieX.dtsi`, `t6001-j314c.dts`) | Linux (Asahi device trees) | GPL-2.0+ OR MIT (the patched files' upstream SPDX) |
-| `patches/standalone-fairplay/uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch` | Linux | `t6001-j314c.dts` hunk: GPL-2.0+ OR MIT; `apple,t6000-aes.yaml` hunk (the binding from `aes-snapshot/0001`): GPL-2.0-only OR BSD-2-Clause |
 | `patches/standalone-fairplay/uid1-provider/omvm-uid1-provider.c` (out-of-tree module) | Linux | GPL-2.0-only |
 | `patches/standalone-fairplay/uid1-provider/omvm_uid1_uapi.h` | Linux UAPI | GPL-2.0 WITH Linux-syscall-note |
 | `patches/identity-20261110/linux-sep-export/export-attestation.patch` | Linux | GPL-2.0-only OR MIT |

@@ -35,10 +35,10 @@ DEVICE = Path('/dev/omvm-uid1-provider')
 BOARD = Path('/sys/bus/platform/devices/39b060000.crypto')
 DEVICE_TREE = Path('/proc/device-tree')
 MODULE = Path('/sys/module/omvm_uid1_provider')
-SNAPSHOT_MODULE = Path('/sys/module/apple_sio_aes_snapshot')
+IN_TREE_AES = Path('/sys/bus/platform/drivers/apple-sio-aes-crypto')
+PROVIDER_DRIVER = 'omvm-uid1-provider'
 KEXEC_LOADED = Path('/sys/kernel/kexec_loaded')
 KEXEC_DISABLE = Path('/proc/sys/kernel/kexec_load_disabled')
-SYS_IRQ = Path('/sys/kernel/irq')
 PID_RUN = Path('/run/user')
 KERNEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]*\Z')
 REVIEWED_DIAGNOSTIC_SHA256 = {
@@ -343,6 +343,23 @@ def require_supported_board():
                   '(SEP/UID1/FairPlay) are not available on this Mac yet; use the basic tier (OMVM_TIER=basic)')
 
 
+def claim_aes_device():
+    """Reserve the AES device for the UID1 provider: the in-tree software-key
+    driver (apple-sio-aes-crypto) binds it by default and is let go of; any
+    other owner is refused."""
+    if os.path.lexists(BOARD/'driver'):
+        owner = (BOARD/'driver').resolve().name
+        require(owner == IN_TREE_AES.name, 'AES device is owned by ' + owner)
+    (BOARD/'driver_override').write_text(PROVIDER_DRIVER + '\n')
+    if os.path.lexists(BOARD/'driver'):
+        unbind_in_tree_aes()
+        require(not os.path.lexists(BOARD/'driver'), 'the in-tree AES driver did not release the device')
+
+
+def unbind_in_tree_aes():
+    (IN_TREE_AES/'unbind').write_text(BOARD.name + '\n')
+
+
 def ensure_provider(cfg):
     require_supported_board()
     validate(cfg)
@@ -352,20 +369,18 @@ def ensure_provider(cfg):
     module = cfg['provider']['module']
     module_path = module['path']
     with locked(RUN / 'provider.lock'):
-        require(not SNAPSHOT_MODULE.exists(), 'another AES provider is loaded')
         require(KEXEC_LOADED.read_text().strip() == '0', 'kexec image is loaded')
         require(sha256_file(module_path) == module['sha256'], 'UID1 module digest mismatch')
         vermagic = command(['/usr/bin/modinfo', '-F', 'vermagic', module_path]).decode('utf-8', 'replace').strip()
         require(vermagic.startswith(f'{release} '), 'UID1 module vermagic does not match running kernel')
         if MODULE.exists():
-            require((BOARD/'driver').resolve().name == 'omvm-uid1-provider', 'unexpected AES owner')
+            require((BOARD/'driver').resolve().name == PROVIDER_DRIVER, 'unexpected AES owner')
         else:
-            require(BOARD.is_dir() and not os.path.lexists(BOARD/'driver'), 'AES device is owned or missing')
-            for irq in SYS_IRQ.glob('*/hwirq'):
-                require(int(irq.read_text()) != 0x1045d, 'AES IRQ already mapped; normal reboot required')
+            require(BOARD.is_dir(), 'AES device is missing')
+            claim_aes_device()
             KEXEC_DISABLE.write_text('1\n')
-            command(['/usr/bin/insmod', module_path, 'j314c_irq_diagnostic=1'])
-            require((BOARD/'driver').resolve().name == 'omvm-uid1-provider', 'UID1 bind failed')
+            command(['/usr/bin/insmod', module_path])
+            require((BOARD/'driver').resolve().name == PROVIDER_DRIVER, 'UID1 bind failed')
         expected_note=command(['/usr/bin/objcopy','--dump-section','.note.gnu.build-id=/dev/stdout',
                                module_path,'/dev/null'])
         require(expected_note and (MODULE/'notes/.note.gnu.build-id').read_bytes()==expected_note,

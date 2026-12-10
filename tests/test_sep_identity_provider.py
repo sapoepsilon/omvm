@@ -239,9 +239,9 @@ class ProviderTest(unittest.TestCase):
         with self.startup_patches(ioctl), patch.object(PROVIDER, "verify_signature"):
             signer = PROVIDER.SepSigner("/fake/device", "/fake/pinned-point")
             try:
-                self.assertEqual(commands, [0x9050B10C])
+                self.assertEqual(commands, [0x9050B111])
                 self.assertEqual(signer.sign(b"first allowed challenge"), SIGNATURE)
-                self.assertEqual(commands, [0x9050B10C, 0xC0B0B10A])
+                self.assertEqual(commands, [0x9050B111, 0xC0B0B10A])
             finally:
                 signer.close()
 

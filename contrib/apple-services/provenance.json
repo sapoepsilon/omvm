@@ -74,25 +74,25 @@
       "path": "patches/identity-20261110/linux-sep-export/README.md",
       "git_mode": "100644",
       "source_sha256": "49489af98265a0223e1eaada700b5bdf2411dfe180cdbf24dc83d07c07f3fd40",
-      "published_sha256": "70f713d4269f1973efdef52e8a19f3da2c513ef7b7d8f0962efe7dab069b1225",
+      "published_sha256": "c3d50cbd5ca0cd470183a072c9ef834b26982c7e79c87432c231936da19411ba",
       "source_bytes_preserved": false,
-      "change": "Documentation generalized to omit personal operational history; 2026-12-09: describes the regenerated export patch (J314c-only, EOPNOTSUPP elsewhere, zero input data) and the 392bb3fa ref-key behaviour (existing file loaded before the latch, EAGAIN until /var/lib is ready, O_TMPFILE+link publication, 13.5 attest-sign unlock). 2026-12-09 review notes: each audit point on the regenerated refkey.rs/sbio.rs (attest sign without catacomb_writer, capture nesting, self-deadlock, the Variant5 sign branch, the CAP_SYS_ADMIN create gate, EIO/EBUSY meanings, the tool's not-ready state, test coverage) checked against 392bb3fa and answered there with file:line evidence; the patch is unchanged. Later: the input-hash check command, ENOKEY for a missing identity keybag, the single heap reply buffer, the tool's fprintd and activation preconditions, the 13.5 attest-sign rule on every 13.5 board, the catacomb_writer point stated as open, and the not-ready check's dependency on a diag_shim.c change outside both patches."
+      "change": "Documentation generalized to omit personal operational history; 2026-12-09: describes the regenerated export patch (J314c-only, EOPNOTSUPP elsewhere, zero input data) and the 392bb3fa ref-key behaviour (existing file loaded before the latch, EAGAIN until /var/lib is ready, O_TMPFILE+link publication, 13.5 attest-sign unlock). 2026-12-09 review notes: each audit point on the regenerated refkey.rs/sbio.rs (attest sign without catacomb_writer, capture nesting, self-deadlock, the Variant5 sign branch, the CAP_SYS_ADMIN create gate, EIO/EBUSY meanings, the tool's not-ready state, test coverage) checked against 392bb3fa and answered there with file:line evidence; the patch is unchanged. Later: the input-hash check command, ENOKEY for a missing identity keybag, the single heap reply buffer, the tool's fprintd and activation preconditions, the 13.5 attest-sign rule on every 13.5 board, the catacomb_writer point stated as open, and the not-ready check's dependency on a diag_shim.c change outside both patches. 2026-12-10 kernel 7.3 resync: rewritten for the export patch on linux-aurora integration/aurora-7.3 13297cb4 (source a0e14f37): no prerequisite, no J314c gate or EOPNOTSUPP, ioctls 0x11/0x12, ENOKEY when no machine ref-key is loaded (the export never loads the key file), ACL-less attestation unverified (EIO on refusal); the 392bb3fa review notes no longer apply and were removed."
     },
     {
       "path": "patches/identity-20261110/linux-sep-export/baseline-sha256.json",
       "git_mode": "100644",
       "source_sha256": "b3e3aa3ade23411a9c2b00e4e3cc73ce2445c22e0dc7912bb6f120e42cb4d41a",
-      "published_sha256": "d435217544780c24d924cab4c59e7808aa077efffd7ecc2faf2811eea226b7cd",
+      "published_sha256": "29856f290709855ba1f74b6a38d710a041646a65cce5329a71c040c2fb8dd160",
       "source_bytes_preserved": false,
-      "change": "2026-12-09: the export patch's five modified inputs are the base kernel's bytes after the regenerated prerequisite."
+      "change": "2026-12-09: the export patch's five modified inputs are the base kernel's bytes after the regenerated prerequisite. 2026-12-10 kernel 7.3 resync: the five modified inputs are the 7.3 base 13297cb4's bytes."
     },
     {
       "path": "patches/identity-20261110/linux-sep-export/export-attestation.patch",
       "git_mode": "100644",
       "source_sha256": "2b333102f09e9c6cd1be611b9f7f88c0351ee4163d44df033d20b97e9c1d129a",
-      "published_sha256": "d8c78bb7a71193eabd6b0f1ebf7ef36304fcfea1129a07d7e13172a126b88f44",
+      "published_sha256": "a9f4d04eef83c9117b2b5274a9bb284658845b10593d4d123bc5be39144769c3",
       "source_bytes_preserved": false,
-      "change": "2026-12-09: regenerated from linux-aurora source_commit (see prerequisites/provenance.json) with the prerequisite; the result is that commit's bytes."
+      "change": "2026-12-09: regenerated from linux-aurora source_commit (see prerequisites/provenance.json) with the prerequisite; the result is that commit's bytes. 2026-12-10 kernel 7.3 resync: now exactly `git diff` from the 7.3 base 13297cb4 to linux-aurora a0e14f37 (feat/apple-sep-attestation); see prerequisites/provenance.json linux_sep_export."
     },
     {
       "path": "patches/identity-20261110/qemu-aes-command-context.patch",
@@ -126,43 +126,6 @@
       "source_bytes_preserved": true
     },
     {
-      "path": "patches/standalone-fairplay/aes-snapshot/0001-dt-bindings-apple-t6000-aes.patch",
-      "git_mode": "100644",
-      "source_sha256": "937354c759f3a00f001f4007a00417ad82ebb05517cbc1cc1ab3d4a40cf4048c",
-      "published_sha256": "937354c759f3a00f001f4007a00417ad82ebb05517cbc1cc1ab3d4a40cf4048c",
-      "source_bytes_preserved": true
-    },
-    {
-      "path": "patches/standalone-fairplay/aes-snapshot/0002-soc-apple-add-powered-aes-snapshot.patch",
-      "git_mode": "100644",
-      "source_sha256": "30a17bda003a05487242babf16b7d0805af68e32e632c4cb0ae6688cec155f4a",
-      "published_sha256": "5f2a35f46586498338e3513d8aa8679ba4a86c37792d50eff44e4ff6cedc23b8",
-      "source_bytes_preserved": false,
-      "change": "Makefile integration context rebased to the clean pinned kernel; 2026-12-08: Kconfig dependency fixed to `depends on !APPLE_SIO_AES`."
-    },
-    {
-      "path": "patches/standalone-fairplay/aes-snapshot/0003-arm64-dts-apple-describe-disabled-t6000-aes.patch",
-      "git_mode": "100644",
-      "source_sha256": "0367b9d6a5da681a4af10c653be60caaf1a742244b5fe563e03b5906e2739010",
-      "published_sha256": "0367b9d6a5da681a4af10c653be60caaf1a742244b5fe563e03b5906e2739010",
-      "source_bytes_preserved": true
-    },
-    {
-      "path": "patches/standalone-fairplay/aes-snapshot/0004-OPTIONAL-enable-j314c-powered-snapshot.patch",
-      "git_mode": "100644",
-      "source_sha256": "55be3d6c12f6a415cbe8fa7674ace21daf8913e9ce58d1e8225e7d84cdcd3107",
-      "published_sha256": "55be3d6c12f6a415cbe8fa7674ace21daf8913e9ce58d1e8225e7d84cdcd3107",
-      "source_bytes_preserved": true
-    },
-    {
-      "path": "patches/standalone-fairplay/aes-snapshot/README.md",
-      "git_mode": "100644",
-      "source_sha256": "24c62fdc0276025b716da35253725bde81c70e90dad181cfd6ba5497202f49f9",
-      "published_sha256": "492fd529a940b70afc19e7e6af305a2f16a87c092cfc9c4d4a78ce16e1910516",
-      "source_bytes_preserved": false,
-      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved; 2026-12-08 audit documentation updates."
-    },
-    {
       "path": "patches/standalone-fairplay/ipatool-linux-experiment.patch",
       "git_mode": "100644",
       "source_sha256": "1a43f786af3e78792bcbba7794cee5af1023e9e324a25854ae6ae05c1306ea0f",
@@ -178,13 +141,6 @@
       "source_bytes_preserved": true
     },
     {
-      "path": "patches/standalone-fairplay/uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch",
-      "git_mode": "100644",
-      "source_sha256": "9da1d00bbf6dc5ba43f81697b2bac72b22aa771a33676c2e77e4cbaba8109891",
-      "published_sha256": "9da1d00bbf6dc5ba43f81697b2bac72b22aa771a33676c2e77e4cbaba8109891",
-      "source_bytes_preserved": true
-    },
-    {
       "path": "patches/standalone-fairplay/uid1-provider/Makefile",
       "git_mode": "100644",
       "source_sha256": "5a9b14001513548a4efc83aa847edef113fc786bd445bee1f34e7b70d6e853c3",
@@ -195,9 +151,9 @@
       "path": "patches/standalone-fairplay/uid1-provider/README.md",
       "git_mode": "100644",
       "source_sha256": "41d253ae7b222820155bb55ca48c40e14eb340050a828f9a69763d3ab0f10f77",
-      "published_sha256": "03cae5cfb2ae3b224caf810c86aa14d445a5d807789e9acf0b15f609948719e5",
+      "published_sha256": "8b5942b801e5003ee2618bcea2c524a6efd02693ac81a9e4660b524ffe8a0a91",
       "source_bytes_preserved": false,
-      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved."
+      "change": "Documentation generalized to omit personal operational history; implementation and tests preserved. 2026-12-10 kernel 7.3 resync: the target is linux-aurora 7.3, whose enabled crypto@39b060000 node carries the IRQ, so the DT IRQ patch is removed; the in-tree apple-sio-aes-crypto driver must be unbound first (or apple-aes blacklisted); j314c_irq_diagnostic is unused on 7.3."
     },
     {
       "path": "patches/standalone-fairplay/uid1-provider/omvm-uid1-provider.c",
@@ -279,22 +235,22 @@
     },
     {
       "name": "Linux SEP and AES integration",
-      "base_commit": "b798f2b0c767e3d780896cff2f57e19e412bf954",
-      "license": "GPL-2.0-only; export-attestation.patch files are GPL-2.0-only OR MIT; binding/UAPI SPDX exceptions retained",
-      "limitation": "SEP prerequisite delta is included; kernel platform/KVM patches remain a separate build dependency. AES snapshot Makefile context is rebased to the pinned base.",
-      "repository": "https://github.com/omacom/linux-aurora.git"
+      "base_commit": "13297cb490f2f46f67ad17c74886578ffd456371",
+      "license": "GPL-2.0-only; export-attestation.patch files are GPL-2.0-only OR MIT; UAPI SPDX exceptions retained",
+      "limitation": "2026-12-10 kernel 7.3 resync: the 7.3 base carries the SEP stack and the in-tree SIO AES driver and device-tree node, so the SEP prerequisite, the AES snapshot series and the UID1 DT IRQ patch are removed. Only the SEP export patch is included; the out-of-tree UID1 provider binds the in-tree AES node after apple-sio-aes-crypto is unbound. The KVM features (linux-aurora feat/kvm-nisv-emulation, feat/kvm-apple-pauth: per-VM KVM_CAP_ARM_NISV_LDST 252 and KVM_CAP_ARM_APPLE_PAUTH 253) remain a separate build dependency.",
+      "repository": "https://github.com/omacom/linux-aurora.git",
+      "base_branch": "integration/aurora-7.3"
     }
   ],
   "validation": [
     {
       "check": "upstream_overlay_reconstruction",
       "passed": true,
-      "byte_identical_files": 13,
+      "byte_identical_files": 9,
       "documentation_only_variants": [
         "patches/identity-20261110/README.md",
         "patches/identity-20261110/hostcfg-contract.md",
         "patches/identity-20261110/linux-sep-export/README.md",
-        "patches/standalone-fairplay/aes-snapshot/README.md",
         "patches/standalone-fairplay/uid1-provider/README.md"
       ],
       "integration_context_variants": [],
@@ -310,10 +266,9 @@
         "patches/identity-20261110/qemu-aes-command-context.patch",
         "patches/identity-20261110/virtio-qmp-backend-features.patch",
         "patches/identity-20261110/vmapple.c",
-        "patches/standalone-fairplay/aes-snapshot/0002-soc-apple-add-powered-aes-snapshot.patch",
         "patches/standalone-fairplay/ipatool-linux-experiment.patch"
       ],
-      "variant_categories_note": "The three variant lists are disjoint and together name every added_files entry with source_bytes_preserved false. documentation_only_variants: only prose differs (publication generalization and later documentation updates). integration_context_variants: only patch context differs. post_publication_fix_variants: code, data or patch text changed by the audit rounds of 2026-12-08 (rounds 1-3) and 2026-12-09 (rounds 4-6; the export patch by the 2026-12-09 regeneration from the kernel); 0002 also carries its Makefile context rebase, and the ipatool patch also carries the generalized README paragraph."
+      "variant_categories_note": "The three variant lists are disjoint and together name every added_files entry with source_bytes_preserved false. documentation_only_variants: only prose differs (publication generalization and later documentation updates). integration_context_variants: only patch context differs. post_publication_fix_variants: code, data or patch text changed by the audit rounds of 2026-12-08 (rounds 1-3) and 2026-12-09 (rounds 4-6; the export patch by the 2026-12-09 regeneration from the kernel) and, for the export patch, baseline and README, the 2026-12-10 kernel 7.3 resync); the ipatool patch also carries the generalized README paragraph."
     },
     {
       "check": "restored_shell_syntax_and_python_ast",
@@ -349,8 +304,9 @@
     "No relay, guest, hardware provider, service, kernel install or host reboot was run for packaging.",
     "End-to-end account/helper/host restart recovery is not established by source reconstruction.",
     "Darwin relay compilation was not repeated.",
-    "2026-12-08: kernel patches (SEP prerequisites, AES snapshot 0001-0004, UID1 DT) re-applied to the pinned base and the changed drivers compiled for arm64 with LLVM=1; the QEMU identity files of that date compiled with -Werror against the reconstructed tree; the ipatool patches built and tested (amd64, arm64 under qemu-user). No guest boot, hardware run or sign-in was repeated. The SEP part of that compile covered the superseded prototype only: the SEP patches regenerated on 2026-12-09 were checked byte for byte against the kernel source commit and not compiled (prerequisites/provenance.json kernel_rust_compile).",
-    "2026-12-09: the Round 5 revisions of apple-identity.c and dma-mailbox.c were published without a compile (docs/log.md). The Round 6 revisions now published (apple-identity.c, apple-identity.h, vmapple.c, and dma-mailbox.c and dma-mailbox.h unchanged since Round 5) and cfg-host-identity.patch applied to the tree's cfg.c were compiled on 2026-12-09 with -Werror and with -Wall -Wextra against the reconstructed tree, with the published headers taking precedence over the tree's copies (-iquote). identity_swpka_derive_key was also built against GnuTLS 3.8.3 (refuses, no crash) and 3.8.13 (key equals an independent reimplementation of its scalar and public point). qemu-aes-command-context.patch and apple-fairplay.c were not recompiled. No guest was booted."
+    "2026-12-08: the kernel patches of that date (SEP prerequisites, AES snapshot 0001-0004, UID1 DT; all removed on 2026-12-10) were re-applied to the then-pinned base b798f2b0c767e3d780896cff2f57e19e412bf954 and the changed drivers compiled for arm64 with LLVM=1; the QEMU identity files of that date compiled with -Werror against the reconstructed tree; the ipatool patches built and tested (amd64, arm64 under qemu-user). No guest boot, hardware run or sign-in was repeated. The SEP part of that compile covered a superseded prototype only: the SEP patches regenerated on 2026-12-09 were checked byte for byte against the kernel source commit and not compiled.",
+    "2026-12-09: the Round 5 revisions of apple-identity.c and dma-mailbox.c were published without a compile (docs/log.md). The Round 6 revisions now published (apple-identity.c, apple-identity.h, vmapple.c, and dma-mailbox.c and dma-mailbox.h unchanged since Round 5) and cfg-host-identity.patch applied to the tree's cfg.c were compiled on 2026-12-09 with -Werror and with -Wall -Wextra against the reconstructed tree, with the published headers taking precedence over the tree's copies (-iquote). identity_swpka_derive_key was also built against GnuTLS 3.8.3 (refuses, no crash) and 3.8.13 (key equals an independent reimplementation of its scalar and public point). qemu-aes-command-context.patch and apple-fairplay.c were not recompiled. No guest was booted.",
+    "2026-12-10 kernel 7.3 resync: the kernel base moved to linux-aurora integration/aurora-7.3 13297cb490f2f46f67ad17c74886578ffd456371. aes-snapshot/ (0001-0004 and README), uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch and prerequisites/linux-sep-prerequisites.patch were removed as superseded by that base; export-attestation.patch was regenerated as `git diff` from that base to the unpublished a0e14f3750e9cf1c563eb3e16d5d4a75d570dba8 and checked byte for byte against it, and not compiled (prerequisites/provenance.json kernel_rust_compile). omvm-uid1-provider.c, omvm_uid1_uapi.h and the Makefile are unchanged."
   ],
   "privacy_review": {
     "scope": "All publication overlay files, including documentation embedded in patches.",
@@ -366,15 +322,15 @@
       "Asahi Linux public maintainer mailing list",
       "Existing project copyright and license notices"
     ],
-    "note": "Source-only review excludes captured private values. Since 2026-12-08 the QEMU identity device no longer writes debug logs or certificates to fixed /tmp paths, and the SEP attestation probes and their debug logs are removed; published source still does not guarantee private runtime logs. linux-sep-prerequisites.patch keeps the base kernel's xart_guard default of 1 on every T6000/T6001 board except J314c: a new T6000_J314C profile, selected by the board compatible apple,j314c, defaults to 0, so the xART guard is off on J314c unless xart_guard=1 is passed. See prerequisites/README.md before deployment."
+    "note": "Source-only review excludes captured private values. Since 2026-12-08 the QEMU identity device no longer writes debug logs or certificates to fixed /tmp paths, and the SEP attestation probes and their debug logs are removed; published source still does not guarantee private runtime logs. Since the 2026-12-10 kernel 7.3 resync this overlay no longer changes the SEP driver's xart_guard policy: it is the 7.3 base kernel's own. See prerequisites/README.md before deployment."
   },
   "prerequisites": {
     "path": "prerequisites/provenance.json",
-    "description": "Additional source deltas needed beneath the incremental QEMU and Linux SEP patches."
+    "description": "QEMU source delta needed beneath the incremental QEMU identity patches, and the kernel base, source commit and result hashes of the Linux SEP export patch."
   },
   "source_commit_note": "source_commit is in a private repository: readers cannot fetch it, so source_sha256 and source_bytes_preserved are the packager's record, not independently verifiable.",
   "hash_coverage": {
-    "note": "This manifest hashes added_files, upstream-source-changes.patch and anchored_files (the ipatool license notice and the two sub-manifests). prerequisites/provenance.json hashes the two prerequisite patches and patches/standalone-fairplay/multi-client-provenance.json hashes multi-client-serialization.patch, so every patch hash is reachable from this file. Every other file in this directory is listed in not_hashed; an edit to an anchored sub-manifest must update its hash here.",
+    "note": "This manifest hashes added_files, upstream-source-changes.patch and anchored_files (the ipatool license notice and the two sub-manifests). prerequisites/provenance.json hashes the QEMU prerequisite patch and the SEP export patch (linux_sep_export) and patches/standalone-fairplay/multi-client-provenance.json hashes multi-client-serialization.patch, so every patch hash is reachable from this file. Every other file in this directory is listed in not_hashed; an edit to an anchored sub-manifest must update its hash here.",
     "not_hashed": [
       ".gitattributes",
       "README.md",
@@ -392,7 +348,7 @@
       },
       {
         "path": "prerequisites/provenance.json",
-        "sha256": "6d9ff097641944d3e191b9c276e52bb765992936d7b734169a71e8b0abe048a0"
+        "sha256": "eaab0d52e052b50f9d43768c3f6332c725a25b3ec03a4d23a83df51c525dd168"
       }
     ]
   }

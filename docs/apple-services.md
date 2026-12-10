@@ -41,15 +41,27 @@ and `start NAME IMAGE`, which have no VM directory. It never changes an existing
 VM's tier, and an invalid value stops every command instead of falling back.
 `omvm gui` always runs the basic tier and says so.
 
-**J314c only.** The SEP signer, the UID1 AES provider and the FairPlay helpers
-use board-specific AES/SEP resources and IRQs, and have only been verified on
-the 14-inch MacBook Pro with M1 Max (J314c, device tree `apple,j314c`). On any
-other board `omvm virt --tier apple-services`, `omvm setup --tier
-apple-services`, `omvm tier NAME apple-services`, `omvm start NAME` of a VM
-whose definition has `identity=on` (also one defined before the gate existed),
-the root helpers (`omvm-apple-helpers provider`, the installer) and the GUI's
-SEP card refuse with "only verified on J314c" and point back to the basic tier.
-There is no override. The helpers' other actions (`serve`, `ready`, `gate`,
+**Per model.** Which Macs may use the tier is in
+`share/apple-services-support.json`, keyed by the device tree's first
+`compatible` entry: `supported`, `experimental` or `unsupported` (the default).
+Today only the 14-inch MacBook Pro with M1 Max (J314c, `apple,j314c`) is
+listed, as `experimental`: the UID1 AES provider is written for its T6001 AES
+resources, and the SEP signer and FairPlay helpers have only been verified
+there. On an unsupported board `omvm virt --tier apple-services`, `omvm setup
+--tier apple-services`, `omvm tier NAME apple-services`, `omvm start NAME` of a
+VM whose definition has `identity=on` (also one defined before the gate
+existed), the root helpers (`omvm-apple-helpers provider`, the installer) and
+the GUI's SEP card refuse with "not available on this Mac yet" and point back
+to the basic tier. There is no override.
+
+On linux-aurora 7.3 the kernel side is: the in-tree SEP driver plus the
+`SEP_BIO_EXPORT_ATTESTATION` (0x11) and `SEP_BIO_SYSTEM_PUBLIC_KEY` (0x12)
+ioctls (`feat/apple-sep-attestation`), and the in-tree AES device node with its
+interrupt. 7.3's own AES driver (`apple-sio-aes-crypto`) does software keys
+only and binds that node by default; `omvm-apple-helpers provider` reserves the
+device for `omvm-uid1-provider` (`driver_override`), unbinds the in-tree driver
+and then loads the provider, which still supplies the UID1-derived key that 7.3
+does not. The helpers' other actions (`serve`, `ready`, `gate`,
 `enroll`) don't check the board themselves; they exist only where the installer,
 which does, put them.
 
@@ -117,9 +129,9 @@ but a fake `@example.com` sign-in still gets HTTP 403 at fetchAuthMode
 model and the serial are therefore not the cause of the 403.
 
 A VM whose libvirt definition already has `identity=on` (defined before this
-was opt-in) keeps it: on J314c its next `omvm virt NAME` writes the flag file
-for it; on any other board that redefine (and `omvm start NAME`) stops with the
-J314c error, and `omvm virt NAME --tier basic` turns it into a basic VM. The
+was opt-in) keeps it: on a board the support table lists, its next `omvm virt
+NAME` writes the flag file for it; on any other board that redefine (and `omvm
+start NAME`) stops with the unsupported-board error, and `omvm virt NAME --tier basic` turns it into a basic VM. The
 root admission gate of the [Linux helpers](apple-helpers.md) runs only once those
 helpers are installed; it sees every vmapple guest, so the guest limit also
 covers VMs outside `$OMVM_IMAGES`.
@@ -189,14 +201,13 @@ identity signing and FairPlay service execution on Linux.
   contention and latency remain untested, as does full two-VM reboot recovery.
   Install only through the [all-guests-off migration](apple-services-concurrency.md#upgrade-and-rollback)
   with preserved identities and matching checkpoints; do not reenroll guests.
-- **Kernel policy and diagnostics:** review the J314c xART guard default (off
-  unless `xart_guard=1`; every other board keeps the base kernel's 1) and QEMU
-  identity dump logging before general deployment. The machine ref-key is
-  loaded from its file when one exists; a new one is created only once
-  `/var/lib` is writable (`EAGAIN` before), is published atomically, and a
-  rejected one latches creation off until reboot (`EKEYREJECTED`). Its
-  creation round trip and the 13.5 `SEP_BIO_ATTEST` sign path have not run on
-  hardware.
+- **Kernel policy and diagnostics:** on 7.3 the machine ref-key is the
+  kernel's own (`/var/lib/aurora-sep-refkey.bin`, loaded or created when Touch
+  ID activates on the first `/dev/sep-bio` open) and has no attestation ACL;
+  the export returns `ENOKEY` while no key is loaded, and whether the enclave
+  attests an ACL-less key is unverified (a refusal is `EIO`, and the SEP signer
+  then does not start). Review QEMU identity dump logging before general
+  deployment.
   Published source contains no captured values, but prototype runtime logs may
   contain private material. See the [prerequisite caveats](../contrib/apple-services/prerequisites/README.md).
 - **Host integration:** the provider retains hardware ownership until a normal

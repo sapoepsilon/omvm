@@ -600,7 +600,7 @@ class NativeAesNodeTests(unittest.TestCase):
 class ProviderRuntimeContractTests(unittest.TestCase):
     @contextlib.contextmanager
     def provider_env(self, root: Path, *, running_release='7.2.11-15-4-ARCH', manifest_kernel='7.2.11-15-4-ARCH',
-                     vermagic=None, loaded=False, snapshot=False, kexec='0', hwirqs=(42,),
+                     vermagic=None, loaded=False, in_tree=False, kexec='0',
                      loaded_note=b'BUILDID', insmod_note=b'BUILDID', pinned_note=b'BUILDID',
                      compatible=b'apple,j314c\0apple,t6001\0', real_secure_file=False):
         """compatible: the device tree's compatible property, None for no file.
@@ -622,9 +622,15 @@ class ProviderRuntimeContractTests(unittest.TestCase):
             (module_sysfs / 'notes/.note.gnu.build-id').write_bytes(loaded_note)
             (board / 'driver').symlink_to(root / 'sys/bus/platform/drivers/omvm-uid1-provider')
 
-        snapshot_mod = root / 'sys/module/apple_sio_aes_snapshot'
-        if snapshot:
-            snapshot_mod.mkdir(parents=True)
+        in_tree_aes = root / 'sys/bus/platform/drivers/apple-sio-aes-crypto'
+        in_tree_aes.mkdir(parents=True)
+        if in_tree:
+            (board / 'driver').symlink_to(in_tree_aes)
+        unbinds = []
+
+        def fake_unbind():
+            unbinds.append((board / 'driver_override').read_text())
+            (board / 'driver').unlink()
 
         kexec_loaded = root / 'sys/kernel/kexec_loaded'
         kexec_loaded.parent.mkdir(parents=True, exist_ok=True)
@@ -632,10 +638,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
         kexec_disable = root / 'proc/sys/kernel/kexec_load_disabled'
         kexec_disable.parent.mkdir(parents=True, exist_ok=True)
         kexec_disable.write_text('0\n')
-        sys_irq = root / 'sys/kernel/irq'
-        for n, hwirq in enumerate(hwirqs, start=10):
-            (sys_irq / str(n)).mkdir(parents=True)
-            (sys_irq / str(n) / 'hwirq').write_text(f'{hwirq}\n')
 
         pkg = root / 'usr/lib/omvm-apple-services'
         pkg.mkdir(parents=True)
@@ -692,14 +694,14 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 raise h.Failure('artifact exceeds size limit')
             return data
 
-        self.module_sysfs, self.board, self.sys_irq = module_sysfs, board, sys_irq
+        self.module_sysfs, self.board, self.unbinds = module_sysfs, board, unbinds
         with patch.object(h, 'DEVICE_TREE', dt), \
              patch.object(h, 'BOARD', board), \
              patch.object(h, 'MODULE', module_sysfs), \
-             patch.object(h, 'SNAPSHOT_MODULE', snapshot_mod), \
+             patch.object(h, 'IN_TREE_AES', in_tree_aes), \
+             patch.object(h, 'unbind_in_tree_aes', side_effect=fake_unbind), \
              patch.object(h, 'KEXEC_LOADED', kexec_loaded), \
              patch.object(h, 'KEXEC_DISABLE', kexec_disable), \
-             patch.object(h, 'SYS_IRQ', sys_irq), \
              patch.object(h, 'RUN', root / 'run'), \
              patch.object(h, 'REVIEWED_DIAGNOSTIC_SHA256', {diag_sha}), \
              patch.object(h, 'SEEDS_SHA256', seeds_sha), \
@@ -734,7 +736,7 @@ class ProviderRuntimeContractTests(unittest.TestCase):
             with self.subTest(compatible=compatible), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
                 with self.provider_env(Path(d), compatible=compatible) as (cfg, ko, calls, init_prov, kexec_disable):
                     h.ensure_provider(cfg)
-                    self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                    self.assertIn(['/usr/bin/insmod', str(ko)], calls)
                     init_prov.assert_called_once_with(cfg)
 
     def trusted_base(self):
@@ -778,7 +780,7 @@ class ProviderRuntimeContractTests(unittest.TestCase):
             with self.provider_env(root, real_secure_file=True) as (cfg, ko, calls, init_prov, kexec_disable):
                 self.assertEqual(h.sha256_file(ko), cfg['provider']['module']['sha256'])
                 h.ensure_provider(cfg)
-                self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                self.assertIn(['/usr/bin/insmod', str(ko)], calls)
                 init_prov.assert_called_once_with(cfg)
             for label, tamper, error in (
                 ('different bytes', lambda ko: ko.write_bytes(b'tampered-ko'), 'digest mismatch'),
@@ -834,7 +836,7 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                     h.ensure_provider(cfg)
                     self.assertEqual(kexec_disable.read_text(), '1\n')
                     self.assertIn(['/usr/bin/modinfo', '-F', 'vermagic', str(ko)], calls)
-                    self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                    self.assertIn(['/usr/bin/insmod', str(ko)], calls)
                     init_prov.assert_called_once_with(cfg)
 
     def test_kernel_release_mismatch_rejects_before_insmod(self):
@@ -874,20 +876,38 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 self.assertEqual(kexec_disable.read_text(), '0\n')
                 init_prov.assert_not_called()
 
-    def test_snapshot_module_or_bound_driver_still_blocks_provider(self):
+    def test_in_tree_aes_driver_is_unbound_and_another_owner_refused(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
-            with self.provider_env(Path(d), snapshot=True) as (cfg, _ko, calls, _init, _kd):
-                with self.assertRaisesRegex(h.Failure, 'another AES provider'):
-                    h.ensure_provider(cfg)
-                self.assertEqual(calls, [])
+            with self.provider_env(Path(d), in_tree=True) as (cfg, ko, calls, init_prov, _kd):
+                h.ensure_provider(cfg)
+                self.assertEqual(self.unbinds, ['omvm-uid1-provider\n'])
+                self.assertIn(['/usr/bin/insmod', str(ko)], calls)
+                init_prov.assert_called_once_with(cfg)
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d)) as (cfg, _ko, calls, _init, _kd):
+                h.ensure_provider(cfg)
+                self.assertEqual(self.unbinds, [])
+                self.assertEqual((self.board / 'driver_override').read_text(), 'omvm-uid1-provider\n')
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             root = Path(d)
-            with self.provider_env(root, loaded=False) as (cfg, _ko, calls, _init, _kd):
+            with self.provider_env(root, loaded=False) as (cfg, _ko, calls, _init, kexec_disable):
                 (root / 'sys/bus/platform/devices/39b060000.crypto/driver').symlink_to(
                     root / 'sys/bus/platform/drivers/wrong-driver')
-                with self.assertRaisesRegex(h.Failure, 'owned or missing'):
+                with self.assertRaisesRegex(h.Failure, 'AES device is owned by wrong-driver'):
                     h.ensure_provider(cfg)
                 self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
+                self.assertEqual(self.unbinds, [])
+                self.assertFalse((self.board / 'driver_override').exists())
+                self.assertEqual(kexec_disable.read_text(), '0\n')
+
+    def test_an_in_tree_driver_that_keeps_the_device_blocks_insmod(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            with self.provider_env(Path(d), in_tree=True) as (cfg, _ko, calls, init_prov, _kd):
+                with patch.object(h, 'unbind_in_tree_aes'):
+                    with self.assertRaisesRegex(h.Failure, 'did not release the device'):
+                        h.ensure_provider(cfg)
+                self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
+                init_prov.assert_not_called()
 
     def test_uname_patch_stays_inside_the_helpers_module(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
@@ -899,8 +919,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
     def test_already_loaded_matching_provider_is_reused_without_insmod(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             with self.provider_env(Path(d), loaded=True) as (cfg, ko, calls, init_prov, kexec_disable):
-                (self.sys_irq / '11').mkdir()
-                (self.sys_irq / '11/hwirq').write_text(f'{0x1045d}\n')
                 h.ensure_provider(cfg)
                 self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls), calls)
                 self.assertIn(['/usr/bin/objcopy', '--dump-section', '.note.gnu.build-id=/dev/stdout',
@@ -937,7 +955,7 @@ class ProviderRuntimeContractTests(unittest.TestCase):
             with self.provider_env(Path(d), insmod_note=b'SOMETHING-ELSE') as (cfg, ko, calls, init_prov, kexec_disable):
                 with self.assertRaisesRegex(h.Failure, 'does not match the manifest-pinned module'):
                     h.ensure_provider(cfg)
-                self.assertIn(['/usr/bin/insmod', str(ko), 'j314c_irq_diagnostic=1'], calls)
+                self.assertIn(['/usr/bin/insmod', str(ko)], calls)
                 self.assertEqual(kexec_disable.read_text(), '1\n')
                 init_prov.assert_not_called()
 
@@ -949,20 +967,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(kexec_disable.read_text(), '0\n')
                 init_prov.assert_not_called()
-
-    def test_already_mapped_aes_irq_blocks_insmod(self):
-        for hwirqs in ((0x1045d,), (42, 0x1045d, 7)):
-            with self.subTest(hwirqs=hwirqs), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
-                with self.provider_env(Path(d), hwirqs=hwirqs) as (cfg, _ko, calls, init_prov, kexec_disable):
-                    with self.assertRaisesRegex(h.Failure, 'AES IRQ already mapped; normal reboot required'):
-                        h.ensure_provider(cfg)
-                    self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
-                    self.assertEqual(kexec_disable.read_text(), '0\n')
-                    init_prov.assert_not_called()
-        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
-            with self.provider_env(Path(d), hwirqs=(0x1045c, 0x1045e)) as (cfg, _ko, calls, init_prov, _kd):
-                h.ensure_provider(cfg)
-                init_prov.assert_called_once_with(cfg)
 
     @unittest.skipUnless(os.geteuid() == 0 and sys.platform == 'linux', 'Linux root manifest/ko ownership contract')
     def test_root_manifest_pins_dynamic_ko_sha256_with_real_secure_file(self):

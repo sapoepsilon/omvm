@@ -8,9 +8,10 @@
   the patch itself, and the incremental patch is applied to them here.
 - Hashes of files that live only in the upstream kernel/QEMU trees are checked
   for form and for agreement with each other where the chain fixes them (a
-  file a later patch does not touch keeps its earlier hash). With
-  OMVM_LINUX_AURORA_TREE or OMVM_QEMU_RECONSTRUCTED_TREE set, the patch
-  chains are applied to (copies of) those trees and the base, prerequisite and
+  file a later patch does not touch keeps its earlier hash); files the SEP
+  export patch creates are rebuilt from the patch and hashed offline. With
+  OMVM_LINUX_AURORA_TREE or OMVM_QEMU_RECONSTRUCTED_TREE set, the patches are
+  applied to (copies of) those trees and the base, prerequisite and
   reconstruction hashes are checked against the results.
 - The QEMU patches are inspected offline: hunk counts, GnuTLS gating of the
   identity device, and the AES patch's opt-in, consistent IV-context decoding.
@@ -301,11 +302,28 @@ class PatchHelperTest(unittest.TestCase):
                 apply_hunks(b"a\nx\n", hunks)
 
 
+def prereq_patch(data, name):
+    found = [p for p in data["patches"] if p["path"] == name]
+    if len(found) != 1:
+        raise AssertionError(f"one {name} entry in prerequisites/provenance.json")
+    return found[0]
+
+
+def ioc(direction, size, number, magic=0xB1):
+    return (direction << 30) | (size << 16) | (magic << 8) | number
+
+
 class PrerequisitesProvenanceTest(ProvenanceTestCase):
     MANIFEST = PREREQ / "provenance.json"
 
     def readme(self):
         return (PREREQ / "README.md").read_text(encoding="utf-8")
+
+    def qemu(self):
+        return prereq_patch(self.data, "qemu-identity-prerequisites.patch")
+
+    def export(self):
+        return self.data["linux_sep_export"]
 
     def test_patch_hashes(self):
         self.assertTrue(self.data["patches"])
@@ -324,64 +342,140 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
                     self.assertHex64(f["prerequisite_sha256"], f["path"])
                     self.assertNotEqual(f["base_sha256"], f["prerequisite_sha256"], f["path"])
 
-    def test_linux_prerequisite_is_the_sep_driver_outside_the_ioctl_layer(self):
-        """Regenerated from a named linux-aurora commit: SEP driver sources and
-        the xART guard notes, never the export ioctl files."""
-        linux = self.data["patches"][0]
-        self.assertEqual(linux["path"], "linux-sep-prerequisites.patch")
-        self.assertRegex(linux["source_commit"], r"^[0-9a-f]{40}$")
-        self.assertNotEqual(linux["source_commit"], linux["base_commit"])
-        paths = [f["path"] for f in linux["files"]]
-        self.assertEqual(len(paths), 10)
-        for path in paths:
-            self.assertTrue(path.startswith("drivers/soc/apple/")
-                            or path == "tools/aurora-sep/XART-SAFETY.md", path)
-        self.assertEqual(set(paths) & set(touched(EXPORT / "export-attestation.patch")), set())
+    def test_linux_prerequisite_patch_is_gone(self):
+        """The 7.3 kernel base carries the SEP stack: no Linux prerequisite patch."""
+        self.assertEqual([p["path"] for p in self.data["patches"]],
+                         ["qemu-identity-prerequisites.patch"])
+        self.assertFalse((PREREQ / "linux-sep-prerequisites.patch").exists())
 
-    def test_export_baseline_manifest_matches_the_prerequisite(self):
+    def test_linux_sep_export_record_matches_the_patch(self):
+        """The export patch is one `git diff base_commit source_commit`: its hash,
+        file list, created files and modes match the record."""
+        export = self.export()
+        patch = (PREREQ / export["path"]).resolve()
+        self.assertEqual(patch, (EXPORT / "export-attestation.patch").resolve())
+        self.assertHashOf(patch, export["sha256"])
+        self.assertEqual(export["base_branch"], "integration/aurora-7.3")
+        self.assertIs(export["base_commit_public"], True)
+        for commit in (export["base_commit"], export["source_commit"]):
+            self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(export["base_commit"], export["source_commit"])
+        parsed = parse_patch(patch)
+        listed = [f["path"] for f in export["files"]]
+        self.assertEqual(len(listed), len(set(listed)), "duplicate entries")
+        self.assertEqual(listed, touched(patch))
+        self.assertEqual(len(listed), 7)
+        text = patch.read_text(encoding="utf-8")
+        for f in export["files"]:
+            with self.subTest(path=f["path"]):
+                self.assertHex64(f["sha256"], f["path"])
+                is_new = parsed[f["path"]][0]
+                self.assertEqual(f["base_sha256"] is None, is_new, "null base hash iff the patch creates the file")
+                if is_new:
+                    self.assertEqual(hashlib.sha256(new_file_bytes(parsed, f["path"])).hexdigest(),
+                                     f["sha256"])
+                    self.assertIn(f"diff --git a/{f['path']} b/{f['path']}\nnew file mode {f['git_mode']}\n",
+                                  text)
+                else:
+                    self.assertHex64(f["base_sha256"], f["path"])
+                    self.assertNotEqual(f["base_sha256"], f["sha256"])
+                    self.assertEqual(f["git_mode"], "100644")
+        self.assertEqual({f["path"]: f["git_mode"] for f in export["files"]}[
+            "tools/aurora-sep/aurora-sep-export-attestation"], "100755")
+        self.assertEqual(hunk_count_errors(patch), [])
+
+    def test_export_baseline_manifest_is_the_base_kernel(self):
         """The baseline names exactly the files the export patch modifies (not
-        the ones it creates). The prerequisite leaves those files alone, so
-        their baseline is the base kernel's bytes, which the export patch
-        changes: no digest may equal the reconstruction's. The digests
-        themselves are checked against a kernel tree by
+        the ones it creates), with the 7.3 base's bytes recorded for them. The
+        digests themselves are checked against a kernel tree by
         test_linux_base_hashes_and_application (OMVM_LINUX_AURORA_TREE)."""
         baseline = json.loads((EXPORT / "baseline-sha256.json").read_text(encoding="utf-8"))
         modified = [p for p, (is_new, _) in parse_patch(EXPORT / "export-attestation.patch").items()
                     if not is_new]
         self.assertEqual(sorted(baseline), sorted(modified))
         self.assertEqual(len(baseline), 5)
-        prereq = {f["path"] for f in self.data["patches"][0]["files"]}
-        final = {f["path"]: f["sha256"] for f in
-                 self.validation("linux_prerequisite_then_export_reconstruction")["files"]}
+        base = {f["path"]: f["base_sha256"] for f in self.export()["files"]}
         for path, digest in baseline.items():
             with self.subTest(path=path):
                 self.assertHex64(digest, path)
-                self.assertNotIn(path, prereq)
-                self.assertNotEqual(digest, final[path])
+                self.assertEqual(digest, base[path])
 
-    def test_reconstruction_hashes_follow_the_chain(self):
-        check = self.validation("linux_prerequisite_then_export_reconstruction")
-        files = {f["path"]: f["sha256"] for f in check["files"]}
-        self.assertEqual(len(check["files"]), 17)
-        self.assertEqual(len(files), 17)
-        self.assertEqual(check["source_commit"], self.data["patches"][0]["source_commit"])
-        exported = set(touched(EXPORT / "export-attestation.patch"))
-        prereq = self.data["patches"][0]["files"]
-        self.assertEqual(set(files), exported | {f["path"] for f in prereq})
-        for f in prereq:
-            with self.subTest(path=f["path"]):
-                if f["path"] not in exported:
-                    self.assertEqual(files[f["path"]], f["prerequisite_sha256"])
-                else:
-                    self.assertNotEqual(files[f["path"]], f["prerequisite_sha256"])
-        for path, digest in files.items():
-            self.assertHex64(digest, path)
+    def test_linux_export_reconstruction_record(self):
+        check = self.validation("linux_export_reconstruction")
+        export = self.export()
+        self.assertIs(check["passed"], True)
+        self.assertIs(check["pre_export_baseline_manifest_matches"], True)
+        self.assertEqual(check["source_commit"], export["source_commit"])
+        self.assertNotIn("files", check, "result hashes live in linux_sep_export only")
+        names = {v["check"] for v in self.data["validation"]}
+        for gone in ("linux_prerequisite_then_export_reconstruction",
+                     "kernel_aes_and_optional_irq_series_application", "rust_parser_only"):
+            self.assertNotIn(gone, names)
+
+    def test_export_ioctls_are_0x11_and_0x12_on_every_board(self):
+        """The renumbered ioctls appear in the uapi header, the driver and the
+        tool with the recorded sizes; nothing in the patch gates them on a board
+        or carries the dropped attestation ACL parameter, and the READMEs say so."""
+        parsed = parse_patch(EXPORT / "export-attestation.patch")
+
+        def added(path):
+            return "".join(text.decode() for _, _, body in parsed[path][1]
+                           for tag, text in body if tag == b"+")
+
+        uapi = added("include/uapi/linux/apple-sep.h")
+        self.assertIn("#define SEP_BIO_EXPORT_ATTESTATION _IOR(SEP_BIO_IOC_MAGIC, 0x11, "
+                      "struct sep_bio_export_attestation)", uapi)
+        self.assertIn("#define SEP_BIO_SYSTEM_PUBLIC_KEY _IOWR(SEP_BIO_IOC_MAGIC, 0x12, "
+                      "struct sep_bio_system_public_key)", uapi)
+        bio = added("drivers/soc/apple/bio.rs")
+        self.assertIn("IOC_EXPORT_ATTESTATION: u32 = _IOR::<ExportAttestation>(MAGIC, 0x11);", bio)
+        self.assertIn("IOC_SYSTEM_PUBLIC_KEY: u32 = _IOWR::<SystemPublicKey>(MAGIC, 0x12);", bio)
+        tool = added("tools/aurora-sep/aurora-sep-export-attestation")
+        self.assertRegex(tool, r"EXPORT_ATTESTATION = \(2 << 30\) \| \(RESPONSE_SIZE << 16\) \| \(0xB1 << 8\) \| 0x11")
+        self.assertRegex(tool, r"SYSTEM_PUBLIC_KEY = \(3 << 30\) \| \(SYSTEM_RESPONSE_SIZE << 16\) \| \(0xB1 << 8\) \| 0x12")
+        self.assertEqual(ioc(2, 4176, 0x11), 0x9050B111)
+        self.assertEqual(ioc(3, 4112, 0x12), 0xD010B112)
+        everything = "".join(added(path) for path in parsed)
+        for stale in ("EOPNOTSUPP", "refkey_attest_acl", "j314c", "J314C"):
+            self.assertNotIn(stale, everything)
+        self.assertIn(".ok_or(ENOKEY)", added("drivers/soc/apple/refkey.rs"))
+        export_readme = " ".join((EXPORT / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn("`0x9050b111`", export_readme)
+        self.assertIn("`0xd010b112`", export_readme)
+        caveats = " ".join(self.data["privacy_review"]["runtime_caveats"])
+        overlay = json.loads((APPLE / "provenance.json").read_text(encoding="utf-8"))
+        for where, text in (("prerequisites/README.md", self.readme()),
+                            ("linux-sep-export/README.md", export_readme),
+                            ("../README.md", (APPLE / "README.md").read_text(encoding="utf-8")),
+                            ("runtime_caveats", caveats),
+                            ("../provenance.json privacy_review.note", overlay["privacy_review"]["note"])):
+            with self.subTest(where=where):
+                flat = " ".join(text.split())
+                self.assertNotIn("EOPNOTSUPP", flat)
+                self.assertNotIn("refkey_attest_acl", flat)
+                self.assertNotIn("0x9050b10c", flat.lower())
+                self.assertNotIn("0xd010b10d", flat.lower())
+                self.assertNotRegex(flat, r"J314c[- ]only|on J314c only|xart_guard=1")
+                if where != "../provenance.json privacy_review.note":
+                    self.assertIn("every Mac the SEP driver binds to", flat)
+                    self.assertIn("ENOKEY", flat)
+                    self.assertIn("unverified", flat)
+
+    def test_kvm_support_is_per_vm_capabilities(self):
+        """The README names the per-VM KVM capabilities, not boot parameters."""
+        flat = " ".join(self.readme().split())
+        self.assertIn("`KVM_CAP_ARM_NISV_LDST`, 252", flat)
+        self.assertIn("`KVM_CAP_ARM_APPLE_PAUTH`, 253", flat)
+        self.assertIn("`feat/kvm-nisv-emulation`", flat)
+        self.assertIn("`feat/kvm-apple-pauth`", flat)
+        for stale in ("kvm.emulate_nisv_ldst", "kvm.apple_pauth", "kvm-params"):
+            self.assertNotIn(stale, flat)
 
     def test_qemu_reconstruction_hashes_follow_the_chain(self):
         """cfg-host-identity.patch changes only cfg.c; Kconfig and meson.build
         keep their prerequisite hashes."""
         check = self.validation("qemu_prerequisite_then_cfg_reconstruction")
-        qemu = self.data["patches"][1]
+        qemu = self.qemu()
         files = {f["path"]: f["sha256"] for f in check["files"]}
         self.assertEqual(sorted(files), sorted(f["path"] for f in qemu["files"]))
         cfg = set(touched(IDENTITY / "cfg-host-identity.patch"))
@@ -395,7 +489,7 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
                     self.assertEqual(files[f["path"]], f["prerequisite_sha256"])
 
     def test_qemu_base_is_the_public_commit_and_series(self):
-        qemu = self.data["patches"][1]
+        qemu = self.qemu()
         public = self.data["qemu_public_base"]
         self.assertEqual(qemu["repository"], public["repository"])
         self.assertEqual(qemu["base_commit"], public["base_commit"])
@@ -406,27 +500,23 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
 
     def test_series_paths_exist(self):
         """Each patch list names the root its paths are relative to, and they exist there."""
-        roots = {"contrib/apple-services": APPLE, "repository root": ROOT}
-        aes = self.validation("kernel_aes_and_optional_irq_series_application")
         public = self.data["qemu_public_base"]
-        self.assertEqual(aes["patches_root"], "contrib/apple-services")
         self.assertEqual(public["patches_root"], "repository root")
-        for entry in (aes, public):
-            for rel in entry["patches"]:
-                with self.subTest(patch=rel):
-                    self.assertTrue((roots[entry["patches_root"]] / rel).is_file(), rel)
+        for rel in public["patches"]:
+            with self.subTest(patch=rel):
+                self.assertTrue((ROOT / rel).is_file(), rel)
         flat = " ".join(self.readme().split())
         self.assertIn("relative to the omvm repository root", flat)
         self.assertIn("paths below are relative to this directory", flat)
 
     def test_linux_source_commit_is_marked_unpublished(self):
-        """392bb3fa is not on the recorded repository: the manifest says so the
+        """a0e14f37 is not on the recorded repository: the manifest says so the
         way the QEMU entry does, and the README does not imply it can be fetched."""
-        linux = self.data["patches"][0]
-        self.assertIs(linux["source_commit_public"], False)
-        self.assertIn("unpublished", linux["source_kind"])
-        self.assertIn("cannot be fetched", linux["source_kind"])
-        self.assertIn("not on the public repository", self.data["patches"][1]["base_kind"])
+        export = self.export()
+        self.assertIs(export["source_commit_public"], False)
+        self.assertIn("unpublished", export["source_kind"])
+        self.assertIn("cannot be fetched", export["source_kind"])
+        self.assertIn("not on the public repository", self.qemu()["base_kind"])
         flat = " ".join(self.readme().split())
         self.assertIn("That commit is local and unpublished", flat)
         self.assertIn("cannot be fetched from the recorded repository", flat)
@@ -435,12 +525,11 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         self.assertNotIn("whose own build is that branch's record", compile_["scope"])
 
     def test_checks_that_do_not_cover_the_published_bytes_say_so(self):
-        """A pass recorded for superseded bytes is marked as such, and a check
-        that never ran names no toolchain it ran with."""
-        parser = self.validation("rust_parser_only")
-        self.assertIs(parser["covers_published_bytes"], False)
-        self.assertNotIn("Superseded by kernel_rust_compile", parser["limitation"])
-        self.assertIn("does not cover the published bytes", parser["limitation"])
+        """No Rust check covers the published export patch, and a check that
+        never ran names no toolchain it ran with."""
+        compile_ = self.validation("kernel_rust_compile")
+        self.assertIs(compile_["performed"], False)
+        self.assertIn("no Rust check covers the published bytes", compile_["limitation"])
         for check in self.data["validation"]:
             with self.subTest(check=check["check"]):
                 if check.get("performed") is False:
@@ -475,11 +564,9 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         text = self.readme()
         files = self.validation("qemu_configured_compiler_syntax")["files"]
         self.assertEqual(number_in(text, "relevant source/tool files"),
-                         len(self.validation("linux_prerequisite_then_export_reconstruction")["files"]))
+                         len(self.export()["files"]))
         self.assertEqual(number_in(text, "touched files were checked"),
                          self.data["qemu_public_base"]["checked_touched_files"])
-        self.assertEqual(number_in(text, "SEP prerequisite files"),
-                         len(self.data["patches"][0]["files"]))
         self.assertEqual(number_in(text, "QEMU C files pass syntax checks"), len(files))
         self.assertEqual(number_in(text, "also passed `-Werror` at packaging time"),
                          sum(f.get("packaging_time_warnings_as_errors", f["warnings_as_errors"])
@@ -490,50 +577,24 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         known = manifest_commits(self.data)
         for commit in HEX40.findall(text):
             self.assertIn(commit, known, f"README commit {commit} is not in the manifest")
-        for commit in (self.data["patches"][0]["base_commit"],
+        for commit in (self.export()["base_commit"], self.export()["source_commit"],
                        self.data["qemu_public_base"]["base_commit"],
                        self.data["qemu_public_base"]["resulting_local_commit"]):
             self.assertIn(commit, text)
 
-    def test_xart_guard_default_is_off_on_j314c_only(self):
-        """T6000/T6001 keep the base kernel's guard default of 1; only the J314c
-        profile, picked by its board compatible, defaults to 0, and the README
-        and runtime caveat say exactly that."""
-        patch = (PREREQ / "linux-sep-prerequisites.patch").read_text(encoding="utf-8")
-        profile = patch.split("diff --git a/drivers/soc/apple/profile.rs", 1)[1].split("diff --git", 1)[0]
-        self.assertNotIn("-    xart_guard: 1,", profile)
-        j314c = profile.split("pub(crate) const T6000_J314C: PlatformProfile", 1)[1].split("};", 1)[0]
-        self.assertEqual(profile.count("\n+    xart_guard: 0,"), 1)
-        self.assertIn('name: "T6000/J314c"', j314c)
-        self.assertIn("xart_guard: 0,", j314c)
-        self.assertIn("..T6000", j314c)
-        self.assertIn('if has(b"apple,j314c")', profile)
-        caveat = " ".join(self.data["privacy_review"]["runtime_caveats"])
-        overlay = json.loads((APPLE / "provenance.json").read_text(encoding="utf-8"))
-        note = overlay["privacy_review"]["note"]
-        for where, text in (("README.md", self.readme()), ("runtime_caveats", caveat),
-                            ("../provenance.json privacy_review.note", note)):
-            with self.subTest(where=where):
-                flat = " ".join(text.split())
-                self.assertIn("xart_guard=1", flat)
-                self.assertIn("J314c", flat)
-                self.assertNotRegex(flat, r"default\s+from 1 to 0|every `?apple,t6000`? and `?apple,t6001`? board \(")
-                self.assertNotRegex(flat, r"disabling the xART guard on (those|these|all|every)")
-        self.assertNotIn("can still log sensitive runtime diagnostics", note)
-
     @unittest.skipUnless(os.environ.get("OMVM_LINUX_AURORA_TREE"),
                          "set OMVM_LINUX_AURORA_TREE to a linux-aurora clone containing the pinned base commit")
     def test_linux_base_hashes_and_application(self):
-        """Apply both SEP patches to base_commit in a scratch index and check every
-        recorded hash. source_commit is unpublished (source_commit_public is
-        false), so the comparison with it runs only when the supplied tree has
+        """Apply the export patch to base_commit in a scratch index and check every
+        recorded hash and mode. source_commit is unpublished (source_commit_public
+        is false), so the comparison with it runs only when the supplied tree has
         it; otherwise the rest is checked and the test reports a skip.
 
         Nothing is written to the supplied tree: new blobs go to a scratch
         object directory that borrows the tree's objects as an alternate."""
         tree = Path(os.environ["OMVM_LINUX_AURORA_TREE"])
-        linux = self.data["patches"][0]
-        commit, source = linux["base_commit"], linux["source_commit"]
+        export = self.export()
+        commit, source = export["base_commit"], export["source_commit"]
 
         def has_commit(rev):
             return subprocess.run(["git", "-C", tree, "cat-file", "-e", f"{rev}^{{commit}}"],
@@ -542,11 +603,17 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         if not has_commit(commit):
             self.skipTest(f"{tree} does not contain base_commit {commit}")
         has_source = has_commit(source)
-        for f in linux["files"]:
-            with self.subTest(path=f["path"]):
-                blob = subprocess.run(["git", "-C", tree, "show", f"{commit}:{f['path']}"],
-                                      check=True, capture_output=True).stdout
-                self.assertEqual(hashlib.sha256(blob).hexdigest(), f["base_sha256"])
+        baseline = json.loads((EXPORT / "baseline-sha256.json").read_text(encoding="utf-8"))
+        for f in export["files"]:
+            with self.subTest(path=f["path"], stage="base"):
+                exists = subprocess.run(["git", "-C", tree, "cat-file", "-e", f"{commit}:{f['path']}"],
+                                        capture_output=True).returncode == 0
+                self.assertEqual(exists, f["base_sha256"] is not None)
+                if exists:
+                    blob = subprocess.run(["git", "-C", tree, "show", f"{commit}:{f['path']}"],
+                                          check=True, capture_output=True).stdout
+                    self.assertEqual(hashlib.sha256(blob).hexdigest(), f["base_sha256"])
+                    self.assertEqual(baseline[f["path"]], f["base_sha256"])
         objects = Path(subprocess.run(["git", "-C", tree, "rev-parse", "--git-path", "objects"],
                                       check=True, capture_output=True, text=True).stdout.strip())
         if not objects.is_absolute():
@@ -559,39 +626,31 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
                        GIT_OBJECT_DIRECTORY=str(scratch),
                        GIT_ALTERNATE_OBJECT_DIRECTORIES=str(objects.resolve()))
             subprocess.run(["git", "-C", tree, "read-tree", commit], check=True, env=env)
-            subprocess.run(["git", "-C", tree, "apply", "--cached", PREREQ / linux["path"]],
-                           check=True, env=env)
-            def staged(path):
-                return hashlib.sha256(subprocess.run(
-                    ["git", "-C", tree, "show", f":{path}"],
-                    check=True, capture_output=True, env=env).stdout).hexdigest()
-
-            for f in linux["files"]:
-                with self.subTest(path=f["path"], stage="prerequisite"):
-                    self.assertEqual(staged(f["path"]), f["prerequisite_sha256"])
-            baseline = json.loads((EXPORT / "baseline-sha256.json").read_text(encoding="utf-8"))
-            for path, digest in baseline.items():
-                with self.subTest(path=path, stage="pre-export baseline"):
-                    self.assertEqual(staged(path), digest)
             subprocess.run(["git", "-C", tree, "apply", "--cached",
                             EXPORT / "export-attestation.patch"], check=True, env=env)
-            check = self.validation("linux_prerequisite_then_export_reconstruction")
-            for f in check["files"]:
+            for f in export["files"]:
                 with self.subTest(path=f["path"], stage="export reconstruction"):
-                    self.assertEqual(staged(f["path"]), f["sha256"])
+                    staged = subprocess.run(["git", "-C", tree, "show", f":{f['path']}"],
+                                            check=True, capture_output=True, env=env).stdout
+                    self.assertEqual(hashlib.sha256(staged).hexdigest(), f["sha256"])
+                    mode = subprocess.run(["git", "-C", tree, "ls-files", "-s", "--", f["path"]],
+                                          check=True, capture_output=True, text=True, env=env).stdout.split()[0]
+                    self.assertEqual(mode, f["git_mode"])
                 if not has_source:
                     continue
                 with self.subTest(path=f["path"], stage="source commit"):
                     blob = subprocess.run(["git", "-C", tree, "show", f"{source}:{f['path']}"],
                                           check=True, capture_output=True, env=env).stdout
                     self.assertEqual(hashlib.sha256(blob).hexdigest(), f["sha256"])
-                    mode = subprocess.run(["git", "-C", tree, "ls-files", "-s", "--", f["path"]],
-                                          check=True, capture_output=True, text=True, env=env).stdout.split()[0]
                     want = subprocess.run(["git", "-C", tree, "ls-tree", source, "--", f["path"]],
                                           check=True, capture_output=True, text=True, env=env).stdout.split()[0]
-                    self.assertEqual(mode, want)
+                    self.assertEqual(f["git_mode"], want)
+            if has_source:
+                changed = subprocess.run(["git", "-C", tree, "diff", "--name-only", commit, source],
+                                         check=True, capture_output=True, text=True, env=env).stdout.split()
+                self.assertEqual(sorted(changed), sorted(f["path"] for f in export["files"]))
         if not has_source:
-            self.skipTest(f"base, prerequisite and reconstruction hashes match; source_commit {source} "
+            self.skipTest(f"base and reconstruction hashes match; source_commit {source} "
                           f"is unpublished and not in {tree}, so the source-commit comparison did not run")
 
     @unittest.skipUnless(os.environ.get("OMVM_QEMU_RECONSTRUCTED_TREE"),
@@ -602,7 +661,7 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         every recorded hash: base, prerequisite, cfg reconstruction, and the
         AES/QMP patches' own index blobs."""
         tree = Path(os.environ["OMVM_QEMU_RECONSTRUCTED_TREE"])
-        qemu = self.data["patches"][1]
+        qemu = self.qemu()
         for f in qemu["files"]:
             with self.subTest(path=f["path"], stage="base"):
                 self.assertHashOf(tree / f["path"], f["base_sha256"])
@@ -825,16 +884,18 @@ class OverlayProvenanceTest(ProvenanceTestCase):
             with self.subTest(field=where):
                 self.assertRegex(value, r"^[0-9a-f]{40}$")
         self.assertEqual(qemu["base_commit"], prereq["qemu_public_base"]["base_commit"])
-        self.assertEqual(qemu["base_commit"], prereq["patches"][1]["base_commit"])
+        prereq_qemu = prereq_patch(prereq, "qemu-identity-prerequisites.patch")
+        self.assertEqual(qemu["base_commit"], prereq_qemu["base_commit"])
         self.assertEqual(qemu["repository"], prereq["qemu_public_base"]["repository"])
         local = qemu["fairplay_frontend_and_qmp_revision"]
         self.assertEqual(local, prereq["qemu_public_base"]["resulting_local_commit"])
-        self.assertEqual(local, prereq["patches"][1]["local_integration_commit"])
+        self.assertEqual(local, prereq_qemu["local_integration_commit"])
         self.assertEqual(local, self.validation("qemu_ofr2_patch_application_and_compiler_syntax")["qemu_revision"])
         self.assertEqual(ipatool["base_commit"], multi["upstream_commit"])
         self.assertEqual(ipatool["repository"], multi["upstream"])
-        self.assertEqual(linux["base_commit"], prereq["patches"][0]["base_commit"])
-        self.assertEqual(linux["repository"], prereq["patches"][0]["repository"])
+        self.assertEqual(linux["base_commit"], prereq["linux_sep_export"]["base_commit"])
+        self.assertEqual(linux["repository"], prereq["linux_sep_export"]["repository"])
+        self.assertEqual(linux["base_branch"], prereq["linux_sep_export"]["base_branch"])
 
     def test_readme_commit_ids_and_counts_match_the_manifests(self):
         text = self.readme()
@@ -865,6 +926,13 @@ class OverlayProvenanceTest(ProvenanceTestCase):
         self.assertIn("regenerated on 2026-12-09", flat)
         self.assertIn("not compiled", flat)
         self.assertIn("the QEMU identity files of that date compiled", flat)
+        resync = [" ".join(l.split()) for l in self.data["limits"] if "2026-12-10 kernel 7.3 resync" in l]
+        self.assertEqual(len(resync), 1)
+        prereq = json.loads((PREREQ / "provenance.json").read_text(encoding="utf-8"))
+        for name in ("aes-snapshot/", "0001-arm64-dts-apple-j314c-add-aes-irq.patch",
+                     "linux-sep-prerequisites.patch", prereq["linux_sep_export"]["base_commit"],
+                     prereq["linux_sep_export"]["source_commit"], "not compiled"):
+            self.assertIn(name, resync[0])
 
     def test_limits_cover_the_published_identity_revision(self):
         """The newest audit round named in an identity source's change note has
@@ -994,12 +1062,13 @@ int main(void)
              "contrib/apple-services"],
             capture_output=True, check=True).stdout
         files = {str(Path(p.decode()).relative_to("contrib/apple-services"))
-                 for p in listing.split(b"\0") if p}
+                 for p in listing.split(b"\0") if p and (ROOT / p.decode()).exists()}
         prereq = json.loads((PREREQ / "provenance.json").read_text(encoding="utf-8"))
         multi = json.loads((FAIRPLAY / "multi-client-provenance.json").read_text(encoding="utf-8"))
         hashed = {e["path"] for e in self.data["added_files"]}
         hashed.add(self.data["modified_source_patch"]["path"])
         hashed.update(f"prerequisites/{p['path']}" for p in prereq["patches"])
+        hashed.add(os.path.normpath(f"prerequisites/{prereq['linux_sep_export']['path']}"))
         hashed.update(f"patches/standalone-fairplay/{name}" for name in multi["patch_sha256"])
         hashed.update(a["path"] for a in self.data["hash_coverage"]["anchored_files"])
         not_hashed = set(self.data["hash_coverage"]["not_hashed"])

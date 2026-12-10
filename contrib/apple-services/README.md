@@ -13,8 +13,9 @@ The exact upstream base is
 history is not required to reconstruct the included code. [provenance.json](provenance.json)
 records the source and published hash of every added file, the reconstructed
 hashes of the upstream delta, the dependency revisions and every change made
-after the checkpoint. The prerequisite patches and the multi-client patch are
-hashed in their own manifests, and provenance.json anchors those two
+after the checkpoint. The QEMU prerequisite patch, the SEP export patch's
+kernel base and results, and the multi-client patch are hashed in their own
+manifests, and provenance.json anchors those two
 manifests and the licence file by hash (`hash_coverage.anchored_files`); this
 README, the prerequisites README, `.gitattributes` and provenance.json itself
 are not hashed (see `hash_coverage`).
@@ -72,21 +73,22 @@ cannot restore the factory model and the script says how to fall back. A
 `MACOSVM_HWMODEL_B64` you pass is decode-checked before the restore and
 cannot be combined with `MACOSVM_FACTORY_HWMODEL=1`.
 
-The reconstructed tree is not the tested source checkpoint. Only 13 of the 30
+The reconstructed tree is not the tested source checkpoint. Only 9 of the 24
 added files still match the checkpoint byte for byte; provenance.json records
-every other one as a variant with a change note. Five documents and a README
+every other one as a variant with a change note. Four documents and a README
 paragraph inside the cumulative ipatool patch were generalized for
 publication. The 2026-12-08 audit then changed the QEMU identity snapshots
 (`apple-identity.c`/`.h`, `dma-mailbox.c`/`.h`, `vmapple.c`),
 `cfg-host-identity.patch`, `qemu-aes-command-context.patch`, the
 `virtio-qmp-backend-features.patch` header, the export baseline manifest and
-patch (regenerated from the kernel source commit), the AES snapshot `0002` Kconfig
-dependency and both ipatool patches (queue-3 capacity pre-check, non-locking
-reply-shape failures, initialization without a dirty marker, retryable lock
-contention and added tests). No guest boot or sign-in has exercised these
-fixes. The AES snapshot Makefile patch context was also rebased onto the
-pinned clean kernel without changing the driver source. Additional
-prerequisite deltas are recorded separately. The source overlay does not
+patch (regenerated from the kernel source commit, last on 2026-12-10 for the
+kernel 7.3 resync) and both ipatool patches (queue-3 capacity pre-check,
+non-locking reply-shape failures, initialization without a dirty marker,
+retryable lock contention and added tests). No guest boot or sign-in has
+exercised these fixes. The 2026-12-10 resync also removed the AES snapshot
+series, the UID1 device-tree IRQ patch and the Linux SEP prerequisite patch,
+which the 7.3 kernel base supersedes. Additional prerequisite deltas are
+recorded separately. The source overlay does not
 recreate the omitted operational documents. Historical comments in the source
 snapshots still name research notes outside this overlay; those references are
 intentionally unavailable and are not build inputs.
@@ -96,14 +98,13 @@ intentionally unavailable and are not build inputs.
 | Path | Purpose and integration boundary |
 | --- | --- |
 | `patches/identity-20261110/` | QEMU identity/mailbox snapshots, host-register changes, the FairPlay frontend and QMP fix. |
-| `prerequisites/` | Missing SEP and QEMU development deltas, public baseline reconstruction instructions and per-file provenance. |
-| `patches/identity-20261110/linux-sep-export/` | Incremental public attestation export; requires the exact input file hashes and earlier SEP work. |
+| `prerequisites/` | Missing QEMU development delta, the kernel base for the SEP export, public baseline reconstruction instructions and per-file provenance. |
+| `patches/identity-20261110/linux-sep-export/` | Public attestation export for the linux-aurora 7.3 base (which already has the SEP stack); requires the exact input file hashes. |
 | `patches/standalone-fairplay/ipatool-linux-experiment.patch` | Complete cumulative Linux adapter through v23, device-provider client, durable-state implementation and tests. Applies to ipatool `3e84853e2e5d60540a5022b64895d496910144eb`. |
 | `patches/standalone-fairplay/multi-client-serialization.patch` | Incremental userspace transaction locking and pure backend/diagnostic capability probes. Apply after the cumulative ipatool patch. |
 | `patches/standalone-fairplay/multi-client-provenance.json` | Incremental patch order, source/result hashes and reviewed Linux ARM64 build artifacts. |
 | `patches/standalone-fairplay/qemu-ofr2-completion.patch` | Queue-0 completion semantics required by the Linux adapter; applies to the included `apple-fairplay.c` frontend. |
-| `patches/standalone-fairplay/uid1-provider/` | Board-specific kernel provider, fixed UAPI, build file and optional interrupt metadata patch. |
-| `patches/standalone-fairplay/aes-snapshot/` | Earlier, default-disabled powered-state diagnostics and board opt-in source. |
+| `patches/standalone-fairplay/uid1-provider/` | T6001/J314c-specific out-of-tree kernel provider, fixed UAPI and build file; binds the 7.3 kernel's in-tree AES device node after the in-tree driver is unbound. |
 | `scripts/debug/fairplay-relay.c` and `fairplay-relay-socket.py` | Historical macOS IOKit relay and private Unix transport. This backend requires macOS and restricted driver access; it is separate from the Linux adapter. |
 | `scripts/extract-aux.py` | Read-only auxiliary-storage parser used by the restore patch. |
 
@@ -147,9 +148,10 @@ The QEMU frontend/QMP checks use the local Reims integration revision
 The missing identity prerequisites
 are now included under [prerequisites/](prerequisites/README.md), with exact
 public-baseline and patch-order instructions. They reconstruct the earlier
-QEMU register/build wiring and Linux SEP state required by the incremental
-patches. Kernel platform/KVM support remains part of the separate omvm build
-flow; excluded unlicensed upstream patches are not redistributed here.
+QEMU register/build wiring required by the incremental patches and name the
+linux-aurora 7.3 base the SEP export applies to. Kernel platform/KVM support
+remains part of the separate omvm build flow; excluded unlicensed upstream
+patches are not redistributed here.
 
 ## State and hardware limitations
 
@@ -190,12 +192,15 @@ or reset/abort path. Do not generalize it to another board or interpret source
 checks as hardware activation approval. No installation, service activation,
 VM start or hardware operation is part of applying this overlay.
 
-The SEP patches keep the base kernel's `xart_guard` default of 1 on every
-T6000/T6001 board except J314c, whose own profile defaults to 0 (its
-installs ran unguarded); `xart_guard=1` restores the guard there. The
-ref-key attestation ACL and both export ioctls work on J314c only and fail
-with `EOPNOTSUPP` elsewhere. The attestation probe diagnostics are removed.
-Read the
+Apple Services support is decided per Mac model by
+[`share/apple-services-support.json`](../../share/apple-services-support.json)
+(J314c is `experimental`); the UID1 provider itself stays T6001/J314c-specific.
+The SEP driver and its `xart_guard` policy are the 7.3 base kernel's own; the
+export patch does not change them. Both export ioctls work on every Mac the
+SEP driver binds to; the export returns `ENOKEY` until Touch ID activation
+has loaded the machine ref-key, and since the base creates that key without
+an attestation ACL, whether the enclave attests it is unverified (a refusal
+is `EIO`). Read the
 [runtime caveats](prerequisites/README.md) before deployment: absence of
 private values in published source does not guarantee private runtime logs.
 
@@ -208,8 +213,8 @@ not evidence of successful account authentication.
 New project source is GPL-2.0-or-later under the repository [LICENSE](../../LICENSE).
 Existing notices and per-file SPDX identifiers take precedence for derived
 code: QEMU remains GPL-2.0-or-later, the kernel provider is GPL-2.0-only, the UAPI
-retains its Linux syscall note, and the device-tree binding retains its dual
-license. The ipatool changes use upstream's MIT license, whose copyright and
+retains its Linux syscall note, and the SEP export patch keeps the kernel's
+per-file `GPL-2.0-only OR MIT` notices. The ipatool changes use upstream's MIT license, whose copyright and
 permission notice is preserved in [licenses/ipatool-MIT.txt](licenses/ipatool-MIT.txt).
 No license is granted to excluded, unlicensed upstream implementations.
 
@@ -226,12 +231,11 @@ hashes in provenance.json. Every added file matches its published hash; 13
 also match the source checkpoint and the rest are the variants above. Both
 ipatool patches apply to the pinned dependency. Restored shell/Python syntax
 checks and strict compilation of the OFR2-patched QEMU frontend passed at
-packaging. On 2026-12-08 the kernel patches were re-applied to the pinned base
-and the changed drivers compiled for arm64, the revised QEMU identity files
-compiled with `-Werror` against the reconstructed tree, and the ipatool patches
-were built and tested. On 2026-12-09 both SEP patches were regenerated from
-the kernel source commit and checked against it byte for byte, not
-recompiled here. The manifest records these checks. Darwin compilation,
+packaging. On 2026-12-08 the revised QEMU identity files compiled with
+`-Werror` against the reconstructed tree, and the ipatool patches were built
+and tested. On 2026-12-10 the SEP export patch was regenerated from the kernel
+source commit on the 7.3 base and checked against it byte for byte, not
+compiled here. The manifest records these checks. Darwin compilation,
 kernel installs, guest boots and runtime/hardware tests were not repeated.
 
 Fresh public-base reconstruction of both ipatool patches matched all 14 recorded

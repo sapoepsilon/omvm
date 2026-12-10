@@ -19,22 +19,30 @@ prepared tree, the normal external-module command is:
 make -C "$KERNEL_BUILD" M="$PWD" LLVM="$LLVM_PREFIX" modules
 ```
 
-The existing AES diagnostic must relinquish ownership before manual loading.
-The provider has no automatic module alias, no boot installation and no
-hardware operation in probe or cached STATUS. The default IRQ route uses the
-device tree. The optional patch in this directory adds the reviewed board's
-interrupt to the earlier snapshot DT series.
+The target kernel is linux-aurora `integration/aurora-7.3` (base
+`13297cb490f2f46f67ad17c74886578ffd456371`). Its T6001 device tree already
+describes the SIO AES block, enabled, with both register banks, both SIO DART
+streams, its power domain and its interrupt (`crypto@39b060000`, compatible
+`apple,t6000-aes`), so no device-tree patch is needed. The in-tree
+`apple-sio-aes-crypto` driver (module `apple-aes`,
+`CONFIG_CRYPTO_DEV_APPLE_SIO_AES`) binds that device by default and must be
+unbound before this module is loaded manually: omvm's UID1 helper unbinds it at
+runtime, or blacklist the `apple-aes` module. The in-tree driver uses software
+keys only, so it offers no UID1 hardware-key primitive. The provider has no
+automatic module alias, no boot installation and no hardware operation in probe
+or cached STATUS. The IRQ comes from the device tree.
 
 The default-off `j314c_irq_diagnostic=1` option is a board-specific diagnostic
-for missing interrupt metadata. Only when both IRQ properties are absent does
-it validate the exact board/controller/resources
-and ask the existing AIC2 IRQ domain for the authentic four-cell specification.
-It never guesses a Linux IRQ number or programs the controller directly. An
-existing mapping is rejected; a newly requested mapping is deliberately retained
-until reset because the API does not distinguish creation from concurrent reuse.
-Controller, die and IRQ number must match the board firmware resource map.
-Level-high is the standard Linux AIC2 declaration, not a recovered ADT polarity
-bit. A present malformed or deferred DT interrupt never selects this path.
+for missing interrupt metadata and is unused on 7.3, whose node carries the
+interrupt. Only when both IRQ properties are absent does it validate the exact
+board/controller/resources and ask the existing AIC2 IRQ domain for the
+authentic four-cell specification. It never guesses a Linux IRQ number or
+programs the controller directly. An existing mapping is rejected; a newly
+requested mapping is deliberately retained until reset because the API does not
+distinguish creation from concurrent reuse. Controller, die and IRQ number must
+match the board firmware resource map. Level-high is the standard Linux AIC2
+declaration, not a recovered ADT polarity bit. A present malformed or deferred
+DT interrupt never selects this path.
 
 ## Explicit operations
 
