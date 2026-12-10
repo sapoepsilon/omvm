@@ -33,16 +33,43 @@ except ModuleNotFoundError:  # Python < 3.11 fallback
 SELF = Path(os.path.realpath(__file__))
 HOME = Path.home()
 VIRSH = ["virsh", "-q", "-c", "qemu:///session"]
+# redact() and last_line() sit up here: import-time pick_vm() -> domain_lookup() uses them
+SECRET = re.compile(r"(password|passwd|creds|omvm-webui-login|credentials|-u \S+:\S+)", re.I)
+
+
+def redact(text):
+    return "\n".join("[line hidden: may contain credentials]" if SECRET.search(l) else l
+                     for l in text.splitlines())
+
+
+def last_line(*texts):
+    for t in texts:
+        lines = [l.strip() for l in (t or "").splitlines() if l.strip()]
+        if lines:
+            return re.sub(r"^error:\s*", "", lines[-1])
+    return ""
+
+
+def domain_lookup(*flags):
+    """-> (sorted session domain names, detail), or (None, reason) when `virsh list` failed.
+    Only rc 0 counts (empty output = no domains); partial output of a failed run is dropped."""
+    try:
+        p = subprocess.run(VIRSH + ["list", "--name", *(flags or ["--all"])], capture_output=True,
+                           text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return None, "timed out after 10s"
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"unavailable ({getattr(e, 'strerror', None) or e})"
+    if p.returncode != 0:
+        why = redact(last_line(p.stderr))[:160]
+        return None, f"rc {p.returncode}" + (f" ({why})" if why else "")
+    names = sorted(l.strip() for l in (p.stdout or "").splitlines() if l.strip())
+    return names, f"{len(names)} session domains"
 
 
 def domains(*flags):
     """libvirt session domain names (all, or e.g. --state-running); [] when virsh fails."""
-    try:
-        out = subprocess.run(VIRSH + ["list", "--name", *(flags or ["--all"])], capture_output=True,
-                             text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return sorted(l.strip() for l in out.splitlines() if l.strip())
+    return domain_lookup(*flags)[0] or []
 
 
 def pick_vm():
@@ -185,14 +212,6 @@ def uninstall():
 
 
 # ---------------------------------------------------------------- helpers (no GTK)
-SECRET = re.compile(r"(password|passwd|creds|omvm-webui-login|credentials|-u \S+:\S+)", re.I)
-
-
-def redact(text):
-    return "\n".join("[line hidden: may contain credentials]" if SECRET.search(l) else l
-                     for l in text.splitlines())
-
-
 def run_sync(argv, timeout=30):
     """-> (rc, stdout, stderr). Own process group, so a timeout also kills ssh & co."""
     try:
@@ -212,14 +231,6 @@ def run_sync(argv, timeout=30):
                 out, err = "", ""
         return 124, ANSI.sub("", out or "").strip(), f"timed out after {timeout}s"
     return p.returncode, ANSI.sub("", out).strip(), ANSI.sub("", err).strip()
-
-
-def last_line(*texts):
-    for t in texts:
-        lines = [l.strip() for l in (t or "").splitlines() if l.strip()]
-        if lines:
-            return re.sub(r"^error:\s*", "", lines[-1])
-    return ""
 
 
 def parse_state(rc, out):
@@ -747,7 +758,9 @@ def selftest():
           required=on_linux)
 
     has_virsh = bool(shutil.which("virsh", path=ENV["PATH"]))
-    vm_defined = has_virsh and VM in domains()
+    names, detail = domain_lookup() if has_virsh else (None, "virsh not on PATH")
+    check("virsh list", names is not None, detail, required=on_linux)
+    vm_defined = names is not None and VM in names
     rc, out, err = run_sync(VIRSH + ["domstate", VM], 10)
     st = parse_state(rc, out)
     check("virsh domstate", st in STATES, f"{st}" + (f" ({last_line(err)})" if rc else ""),
