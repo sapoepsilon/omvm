@@ -1483,6 +1483,75 @@ class GuiWindowRegressionTests(unittest.TestCase):
             win._picked(FakeDlg(result=types.SimpleNamespace(get_path=lambda: "/tmp/shared")), object())
             self.assertEqual(win.share_entry.get_text(), "/tmp/shared")
 
+    def test_theme_lookups_run_off_ui_thread_and_stale_results_are_dropped(self):
+        """apply_theme() must not run fc-match/hyprctl on the GTK thread, and a slow lookup from
+        an older theme change must not overwrite the CSS of a newer one."""
+        lookups = []
+        answers = {"font": "JetBrainsMono Nerd Font", "rounding": "6"}
+
+        def run_fn(argv, timeout=30):
+            if argv[0] in ("fc-match", "hyprctl"):
+                lookups.append((argv[0], timeout))
+                if argv[0] == "fc-match":
+                    return 0, answers["font"], ""
+                return 0, '{"int": %s}' % answers["rounding"], ""
+            return 0, "", ""
+
+        tdir = Path(tempfile.mkdtemp(prefix="omvm-theme-"))
+        self.addCleanup(shutil.rmtree, tdir, True)
+        (tdir / "theme").mkdir()
+        (tdir / "theme" / "colors.toml").write_text(
+            "".join(f'{k} = "{v}"\n' for k, v in REPRESENTATIVE_THEMES["tokyo-night"].items()))
+        css_calls = []
+        real_css = gui.theme_css
+
+        def record_css(pal, font, rounding=None, theme_dir=None):
+            css_calls.append((font, rounding, pal.get("window_bg")))
+            return real_css(pal, font, rounding=rounding, theme_dir=theme_dir)
+
+        with mock.patch.object(gui, "THEME_DIRS", [tdir]), \
+                mock.patch.object(gui, "theme_css", side_effect=record_css):
+            win, threads, _idle, drain, ctx, *_ = self.launch_window(run_sync_fn=run_fn)
+            with ctx:
+                app = self.created["app"]
+                # Startup: CSS applied at once with fallbacks, then re-rendered by the async lookup.
+                self.assertEqual(css_calls[0][:2], ("monospace", 0))
+                self.assertEqual(css_calls[-1][:2], ("JetBrainsMono Nerd Font", 6))
+                self.assertTrue(lookups and all(t <= 5 for _cmd, t in lookups), lookups)
+                theme_bg = css_calls[-1][2]
+                self.assertTrue(theme_bg)
+
+                # Theme change: CSS is rebuilt synchronously with the last known font/rounding,
+                # and no subprocess runs until the worker thread does.
+                lookups.clear()
+                css_calls.clear()
+                app.apply_theme()
+                self.assertEqual(lookups, [], "apply_theme ran a theme subprocess on the UI thread")
+                self.assertEqual(css_calls, [("JetBrainsMono Nerd Font", 6, theme_bg)])
+                first_worker = threads.pop()
+
+                # A second change lands before the first lookup finishes.
+                app.apply_theme()
+                second_worker = threads.pop()
+                self.assertEqual(lookups, [])
+                css_calls.clear()
+                answers.update(font="Newer Mono", rounding="12")
+                second_worker()
+                answers.update(font="Stale Mono", rounding="3")
+                first_worker()  # finishes last, carrying an outdated answer
+                drain()
+                self.assertEqual([c[:2] for c in css_calls], [("Newer Mono", 12)])
+                self.assertEqual((app._font, app._rounding), ("Newer Mono", 12))
+
+                # CSS-unsafe font names fall back; rounding is clamped.
+                css_calls.clear()
+                answers.update(font='Evil"; } * { color: red', rounding="99")
+                app.apply_theme()
+                drain()
+                self.assertEqual(css_calls[-1][:2], ("monospace", 24))
+        self.assertEqual(gui.mono_font(lambda _a, _t: (1, "", "boom")), "monospace")
+        self.assertEqual(gui.mono_font(lambda _a, _t: (0, "Iosevka, Iosevka Term", "")), "Iosevka")
+
 
 if __name__ == "__main__":
     unittest.main()
