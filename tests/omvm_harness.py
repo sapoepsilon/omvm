@@ -186,14 +186,34 @@ BOARD_OVERRIDE = textwrap.dedent("""\
 
 # Root actions act on real sysfs/devfs (a governor written through a shell
 # redirect no PATH stub can catch): in the harness copies each one refuses, and
-# `omvm __priv` itself stops before dispatch.
+# `omvm __priv` itself stops before dispatch. PRIV_ACTIONS is bin/omvm's set of
+# them; the guard lists the functions bash actually defined (declare -F) and
+# stops the script (exit 1, before dispatch) unless exactly these exist and
+# each now has the refusing body, so a missed or renamed action fails closed.
+PRIV_ACTIONS = ("__priv_governors", "__priv_usb_grant", "__priv_usb_revoke")
 PRIV_GUARD = textwrap.dedent("""\
     # test harness: no privileged action reaches the host
-    for __omvm_f in $(compgen -A function __priv_); do
-        eval "$__omvm_f() { echo 'omvm test harness: $__omvm_f is not available in tests' >&2; return 1; }"
-    done
-    unset __omvm_f
-""")
+    __omvm_priv_refused() { echo "omvm test harness: ${FUNCNAME[1]} is not available in tests" >&2; return 1; }
+    __omvm_priv_stub() { __omvm_priv_refused; }
+    __omvm_priv_guard() {
+        local want=" @PRIV_ACTIONS@ " have=" " inv f _a _b stub
+        inv="$(declare -F)" && [ -n "$inv" ] || { echo "omvm test harness: cannot list bash functions" >&2; return 1; }
+        while read -r _a _b f; do [[ $f != __priv_* ]] || have+="$f "; done <<< "$inv"
+        for f in $want; do
+            [[ $have == *" $f "* ]] || { echo "omvm test harness: bin/omvm defines no $f (update PRIV_ACTIONS)" >&2; return 1; }
+        done
+        for f in $have; do
+            [[ $want == *" $f "* ]] || { echo "omvm test harness: unexpected $f in bin/omvm (add it to PRIV_ACTIONS)" >&2; return 1; }
+        done
+        stub="$(declare -f __omvm_priv_stub)" && stub="${stub#*$'\\n'}" || return 1
+        for f in $want; do
+            eval "$f() { __omvm_priv_refused; }" && inv="$(declare -f "$f")" && [ "${inv#*$'\\n'}" = "$stub" ] \\
+                || { echo "omvm test harness: could not replace $f with a refusal" >&2; return 1; }
+        done
+    }
+    __omvm_priv_guard || { echo "omvm test harness: privilege guard failed; refusing to run" >&2; exit 1; }
+    unset -f __omvm_priv_guard __omvm_priv_stub
+""").replace("@PRIV_ACTIONS@", " ".join(PRIV_ACTIONS))
 PRIV_REFUSAL = textwrap.dedent("""\
     if [ "${1:-}" = __priv ]; then echo "omvm test harness: omvm __priv is not available in tests" >&2; exit 1; fi
 """)
@@ -434,8 +454,9 @@ class OmvmEnv:
             domstate)
                 have "$2"; state "$2" ;;
             autostart)
-                if [ "${{2:-}}" = --disable ]; then have "$3"; echo disable > "$d/$3.autostart"
-                else have "$2"; echo enable > "$d/$2.autostart"; fi ;;
+                # --disable before or after the name, as virsh takes it.
+                v=enable; n=; for a in "${{@:2}}"; do [ "$a" = --disable ] && v=disable || n="$a"; done
+                have "$n"; echo "$v" > "$d/$n.autostart" ;;
             start)
                 have "$2"
                 [ "$(state "$2")" = "shut off" ] || {{ echo "error: Domain is already active" >&2; exit 1; }}
