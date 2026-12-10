@@ -10,7 +10,9 @@
 - Privileged host tools resolve to failing stubs; the host's /usr/bin and /bin
   are not on PATH; temp paths with shell metacharacters do not break stubs.
 - No root action reaches the host: `omvm __priv` and every __priv_* function
-  refuse in the wrapper and the library, whoever runs the suite.
+  refuse in the wrapper and the library, whoever runs the suite; if bash's
+  function list lacks one, has an unknown one or a stub does not take, the
+  guard stops the script before dispatch.
 - The stub virsh changes domain state as libvirt would (start, shutdown,
   destroy, suspend, resume, undefine), so `omvm stop` ends at once; the stub
   systemctl keeps enabled and active units apart.
@@ -252,6 +254,96 @@ class PrivGuardTests(unittest.TestCase):
             self.assertLess(text.index(hz.PRIV_GUARD), text.index(hz.DISPATCH))
             self.assertLess(text.index(hz.PRIV_REFUSAL), text.index(hz.DISPATCH))
 
+    def test_priv_actions_match_bin_omvm(self):
+        names = set(re.findall(r"(?m)^(__priv_[a-z_]+)\(\)", hz.OMVM.read_text()))
+        self.assertEqual(names, set(hz.PRIV_ACTIONS))
+
+
+# A stand-in bin/omvm: its __priv_* bodies only print a marker.
+FAKE_OMVM = """\
+#!/usr/bin/env bash
+if ((EUID == 0)); then
+    export PATH=/usr/bin:/bin
+fi
+__priv_governors() { echo REAL governors; }
+__priv_usb_grant() { echo REAL usb_grant; }
+__priv_usb_revoke() { echo REAL usb_revoke; }
+@EXTRA@
+case "${1:-help}" in
+__priv) shift; "__priv_$@" ;;
+call) shift; "$@" ;;
+*) echo DISPATCHED ;;
+esac
+"""
+
+
+class PrivGuardFailsClosedTests(unittest.TestCase):
+    """The guard checks bash's own function list and its stubs; anything off
+    stops the wrapper and the library before a command or a caller runs."""
+
+    def generated(self, extra="", *, drop=()):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        base = Path(td.name)
+        src = FAKE_OMVM.replace("@EXTRA@", extra)
+        for name in drop:
+            src = "\n".join(l for l in src.splitlines() if not l.startswith(name + "()")) + "\n"
+        fake = base / "omvm"
+        fake.write_text(src)
+        with mock.patch.object(hz, "OMVM", fake):
+            return hz.omvm_wrapper(base, prelude=""), hz.omvm_lib(base, prelude="")
+
+    def run_both(self, wrapper, lib, *args):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        w = subprocess.run([hz.HOST["bash"], str(wrapper), *args], env=env,
+                           capture_output=True, text=True, timeout=30)
+        calls = "".join(f"{a} x; echo rc=$?\n" for a in args[1:])
+        l = subprocess.run([hz.HOST["bash"], "-c", f"source {hz.q(lib)}\n{calls}echo SOURCED"], env=env,
+                           capture_output=True, text=True, timeout=30)
+        return w, l
+
+    def assert_refused(self, why, extra="", drop=()):
+        w, l = self.run_both(*self.generated(extra, drop=drop), "call", "__priv_governors")
+        for r in (w, l):
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn(why, r.stderr)
+            self.assertIn("privilege guard failed", r.stderr)
+            for marker in ("REAL", "DISPATCHED", "SOURCED", "rc="):
+                self.assertNotIn(marker, r.stdout)
+
+    def test_normal_case_stubs_every_action(self):
+        wrapper, lib = self.generated()
+        for name in hz.PRIV_ACTIONS:
+            with self.subTest(name=name):
+                w, l = self.run_both(wrapper, lib, "call", name)
+                self.assertNotEqual(w.returncode, 0)
+                self.assertIn(f"omvm test harness: {name} is not available in tests", w.stderr)
+                self.assertIn("rc=1", l.stdout)
+                self.assertIn("SOURCED", l.stdout)
+                self.assertIn(f"omvm test harness: {name} is not available in tests", l.stderr)
+                self.assertNotIn("REAL", w.stdout + l.stdout)
+        w, _ = self.run_both(wrapper, lib, "help")
+        self.assertEqual((w.returncode, w.stdout), (0, "DISPATCHED\n"))
+        w, _ = self.run_both(wrapper, lib, "__priv", "governors")
+        self.assertNotEqual(w.returncode, 0)
+        self.assertIn("omvm __priv is not available in tests", w.stderr)
+        self.assertNotIn("REAL", w.stdout)
+
+    def test_no_priv_functions_refuses(self):
+        self.assert_refused("bin/omvm defines no __priv_governors", drop=hz.PRIV_ACTIONS)
+
+    def test_missing_expected_action_refuses(self):
+        self.assert_refused("bin/omvm defines no __priv_usb_revoke", drop=("__priv_usb_revoke",))
+
+    def test_unexpected_action_refuses(self):
+        self.assert_refused("unexpected __priv_reboot", "__priv_reboot() { echo REAL reboot; }")
+
+    def test_failed_replacement_refuses(self):
+        self.assert_refused("could not replace __priv_usb_grant", "readonly -f __priv_usb_grant")
+
+    def test_failed_inventory_refuses(self):
+        self.assert_refused("cannot list bash functions", "declare() { return 1; }")
+
 
 class StubVirshTests(unittest.TestCase):
     def setUp(self):
@@ -284,6 +376,11 @@ class StubVirshTests(unittest.TestCase):
                 self.assertEqual(self.env.state("vm1"), state)
         self.assertEqual(self.virsh("autostart", "vm1").returncode, 0)
         self.assertIn("Autostart:      enable", self.virsh("dominfo", "vm1").stdout)
+        for args, want in ((("--disable", "vm1"), "disable"), (("vm1",), "enable"),
+                           (("vm1", "--disable"), "disable")):
+            with self.subTest(autostart=args):
+                self.assertEqual(self.virsh("autostart", *args).returncode, 0)
+                self.assertIn(f"Autostart:      {want}", self.virsh("dominfo", "vm1").stdout)
         self.assertEqual(self.virsh("undefine", "vm1").returncode, 0)
         self.assertNotEqual(self.virsh("dominfo", "vm1").returncode, 0)
         self.assertNotEqual(self.virsh("dumpxml", "--inactive", "vm1").returncode, 0)
