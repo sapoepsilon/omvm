@@ -21,24 +21,28 @@ ROOT = Path(__file__).resolve().parents[1]
 GUI_PATH = ROOT / "bin" / "omvm-gui"
 
 
-def _load_gui():
+def _load_gui(omvm_vm="macos", run=None):
     """Import bin/omvm-gui hermetically: its import runs load_env() and pick_vm(), so give it
     a throwaway HOME/XDG_CONFIG_HOME (no real gui.env, theme or launcher) and OMVM_VM (no
-    virsh call). Whatever the module captured stays; os.environ is restored."""
+    virsh call). omvm_vm=None leaves OMVM_VM unset so pick_vm() asks `virsh list` through the
+    `run` stand-in for subprocess.run. Whatever the module captured stays; os.environ is restored."""
     home = tempfile.mkdtemp(prefix="omvm-gui-test-")
     atexit.register(shutil.rmtree, home, True)
     fake = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(home, ".config"),
             "XDG_DATA_HOME": os.path.join(home, ".local/share"),
-            "XDG_RUNTIME_DIR": os.path.join(home, "run"), "OMVM_VM": "macos"}
+            "XDG_RUNTIME_DIR": os.path.join(home, "run")}
+    if omvm_vm is not None:
+        fake["OMVM_VM"] = omvm_vm
     keep = {k: v for k, v in os.environ.items() if k.startswith("OMVM_")}
     with mock.patch.dict(os.environ, fake):
         for k in keep:
-            if k != "OMVM_VM":
+            if k not in fake:
                 os.environ.pop(k)
         with mock.patch.object(Path, "home", return_value=Path(home)):
             loader = SourceFileLoader("omvm_gui", str(GUI_PATH))
             mod = module_from_spec(spec_from_loader("omvm_gui", loader))
-            with mock.patch("subprocess.run", side_effect=AssertionError("import must not run commands")):
+            with mock.patch("subprocess.run", side_effect=run or
+                            AssertionError("import must not run commands")):
                 loader.exec_module(mod)
     return mod, Path(home)
 
@@ -794,18 +798,26 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         self.assertEqual(gui.redact(plain), plain)
         self.assertEqual(gui.redact(""), "")
 
-    def _selftest(self, platform, run_fn, sep, defined=()):
-        """Run gui.selftest() with every external program mocked; -> (rc, output)."""
+    def _selftest(self, platform, run_fn, sep, defined=(), lookup=None, virsh_run=None,
+                  which=lambda cmd, path=None: f"/usr/bin/{cmd}"):
+        """Run gui.selftest() with every external program mocked; -> (rc, output).
+        `defined` is a successful domain lookup; `lookup` injects another (names|None, detail);
+        `virsh_run` instead fakes subprocess.run so the real domain_lookup() parses it."""
         import io
         buf = io.StringIO()
-        with mock.patch.object(gui.sys, "platform", platform), \
-             mock.patch.object(gui.shutil, "which", side_effect=lambda cmd, path=None: f"/usr/bin/{cmd}"), \
-             mock.patch.object(gui, "domains", return_value=list(defined)), \
-             mock.patch.object(gui, "run_sync", side_effect=run_fn), \
-             mock.patch.object(gui, "probe_sep", side_effect=lambda vm, run_fn=None: dict(sep)), \
-             mock.patch("subprocess.run", side_effect=AssertionError("no live commands")), \
-             mock.patch("subprocess.Popen", side_effect=AssertionError("no live commands")), \
-             mock.patch("sys.stdout", buf):
+        with ExitStack() as ctx:
+            ctx.enter_context(mock.patch.object(gui.sys, "platform", platform))
+            ctx.enter_context(mock.patch.object(gui.shutil, "which", side_effect=which))
+            if virsh_run is None:
+                ctx.enter_context(mock.patch.object(
+                    gui, "domain_lookup",
+                    return_value=lookup or (sorted(defined), f"{len(defined)} session domains")))
+            ctx.enter_context(mock.patch.object(gui, "run_sync", side_effect=run_fn))
+            ctx.enter_context(mock.patch.object(gui, "probe_sep", side_effect=lambda vm, run_fn=None: dict(sep)))
+            ctx.enter_context(mock.patch("subprocess.run", side_effect=virsh_run or
+                                         AssertionError("no live commands")))
+            ctx.enter_context(mock.patch("subprocess.Popen", side_effect=AssertionError("no live commands")))
+            ctx.enter_context(mock.patch("sys.stdout", buf))
             rc = gui.selftest()
         return rc, buf.getvalue()
 
@@ -902,6 +914,51 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         rc, out = self._selftest("linux", self._no_guest_run(), sep)
         self.assertRegex(out, r"ok  omvm help: rc 0, \d+ commands\n")
 
+    def test_selftest_fails_on_linux_when_virsh_list_fails(self):
+        sep = {"tier": "basic", "action": "unsupported", "subtitle": "x"}
+        # a broken enumeration used to look like "no guest defined" and the self-test passed
+        broken = DomainLookupTests.fake_run(rc=1, stderr="error: failed to connect to the hypervisor")
+        rc, out = self._selftest("linux", self._no_guest_run(), sep, virsh_run=broken)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL virsh list: rc 1 (failed to connect to the hypervisor)", out)
+        broken = DomainLookupTests.fake_run(rc=1, stdout=f"{gui.VM}\n",
+                                            stderr="error: failed to connect to the hypervisor")
+        rc, out = self._selftest("linux", self._no_guest_run(), sep, virsh_run=broken)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL virsh list: rc 1 (failed to connect to the hypervisor)", out)
+        # partial stdout naming the VM must not make the guest checks look optional-but-defined
+        self.assertIn("warn virsh domstate", out)
+        rc, out = self._selftest("linux", self._no_guest_run(), sep, lookup=(None, "timed out after 10s"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL virsh list: timed out after 10s", out)
+
+    def test_selftest_virsh_list_is_only_a_warning_off_linux(self):
+        sep = {"tier": "basic", "action": "unsupported", "subtitle": "x"}
+        broken = DomainLookupTests.fake_run(rc=1, stderr="error: failed to connect to the hypervisor")
+        rc, out = self._selftest("darwin", self._no_guest_run(), sep, virsh_run=broken)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("warn virsh list: rc 1 (failed to connect to the hypervisor)", out)
+        # virsh not on PATH: no lookup at all, still just a warning off Linux
+        rc, out = self._selftest("darwin", self._no_guest_run(), sep,
+                                 virsh_run=AssertionError("virsh must not run"),
+                                 which=lambda cmd, path=None: None if cmd == "virsh" else f"/usr/bin/{cmd}")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("warn virsh list: virsh not on PATH", out)
+        # ...but required on Linux
+        rc, out = self._selftest("linux", self._no_guest_run(), sep,
+                                 virsh_run=AssertionError("virsh must not run"),
+                                 which=lambda cmd, path=None: None if cmd == "virsh" else f"/usr/bin/{cmd}")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL virsh list: virsh not on PATH", out)
+
+    def test_selftest_reports_a_good_virsh_list(self):
+        sep = {"tier": "basic", "action": "unsupported", "subtitle": "x"}
+        rc, out = self._selftest("linux", self._no_guest_run(), sep,
+                                 virsh_run=DomainLookupTests.fake_run(stdout="other\n"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok  virsh list: 1 session domains", out)
+        self.assertNotIn("FAIL", out)
+
     def test_zero_legacy_streaming_strings_in_omvm_gui(self):
         text = GUI_PATH.read_text()
         lower = text.lower()
@@ -928,6 +985,78 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
 
             ghostty.unlink()
             self.assertIsNone(gui.terminal_argv("echo hi", {"PATH": str(bdir)}))
+
+
+class DomainLookupTests(unittest.TestCase):
+    """`virsh list` enumeration: only rc 0 is a domain list; failures are reported, not []."""
+    ARGV = gui.VIRSH + ["list", "--name", "--all"]
+
+    @staticmethod
+    def fake_run(rc=0, stdout="", stderr=""):
+        """An inert subprocess.run stand-in (never starts a process)."""
+        return lambda argv, **kw: gui.subprocess.CompletedProcess(argv, rc, stdout, stderr)
+
+    def lookup(self, side_effect):
+        """-> (domain_lookup(), domains()) with subprocess.run faked; checks the argv/timeout."""
+        with mock.patch.object(gui.subprocess, "run", side_effect=side_effect) as run:
+            got, shown = gui.domain_lookup(), gui.domains()
+        self.assertEqual(run.call_count, 2)
+        for argv, kw in [(c.args[0], c.kwargs) for c in run.call_args_list]:
+            self.assertEqual(argv, self.ARGV)
+            self.assertEqual(kw.get("timeout"), 10)
+        return got, shown
+
+    def test_empty_session_is_a_successful_empty_list(self):
+        (names, detail), shown = self.lookup(self.fake_run(stdout=""))
+        self.assertEqual((names, shown), ([], []))
+        self.assertEqual(detail, "0 session domains")
+
+    def test_names_are_sorted(self):
+        (names, detail), shown = self.lookup(self.fake_run(stdout="macos27\n\n macos \n"))
+        self.assertEqual(names, ["macos", "macos27"])
+        self.assertEqual(shown, ["macos", "macos27"])
+        self.assertEqual(detail, "2 session domains")
+
+    def test_nonzero_rc_drops_partial_stdout(self):
+        run = self.fake_run(rc=1, stdout="macos\n", stderr="error: failed to connect\nerror: Permission denied")
+        (names, detail), shown = self.lookup(run)
+        self.assertIsNone(names)
+        self.assertEqual(detail, "rc 1 (Permission denied)")
+        self.assertEqual(shown, [])
+
+    def test_domains_ignores_partial_stdout_of_a_failed_list(self):
+        with mock.patch.object(gui.subprocess, "run",
+                               side_effect=self.fake_run(rc=1, stdout="macos\n", stderr="error: x")):
+            self.assertEqual(gui.domains(), [])
+            self.assertEqual(gui.domains("--state-running", "--state-paused"), [])
+
+    def test_timeout_is_reported(self):
+        (names, detail), shown = self.lookup(gui.subprocess.TimeoutExpired(self.ARGV, 10))
+        self.assertIsNone(names)
+        self.assertEqual(detail, "timed out after 10s")
+        self.assertEqual(shown, [])
+
+    def test_missing_virsh_is_reported_unavailable(self):
+        (names, detail), shown = self.lookup(FileNotFoundError(2, "No such file or directory", "virsh"))
+        self.assertIsNone(names)
+        self.assertEqual(detail, "unavailable (No such file or directory)")
+        self.assertEqual(shown, [])
+
+
+class ImportTimeLookupTests(unittest.TestCase):
+    """Import with OMVM_VM unset runs pick_vm() -> `virsh list` before the rest of the module."""
+
+    def test_failed_virsh_list_at_import_falls_back_to_macos(self):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append((argv, kw.get("timeout")))
+            return gui.subprocess.CompletedProcess(argv, 1, "macos\n", "error: failed to connect")
+
+        mod, _home = _load_gui(omvm_vm=None, run=run)
+        self.assertEqual(mod.VM, "macos")
+        self.assertNotIn("OMVM_VM", mod.ENV)
+        self.assertEqual(calls, [(gui.VIRSH + ["list", "--name", "--state-running", "--state-paused"], 10)])
 
 
 class GuiWindowRegressionTests(unittest.TestCase):
