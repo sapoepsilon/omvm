@@ -722,16 +722,15 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 with self.provider_env(Path(d), compatible=compatible) as (cfg, _ko, calls, init_prov, kexec_disable), \
                      patch.object(h, 'validate', side_effect=AssertionError('manifest validated')), \
                      patch.object(h, 'sha256_file', side_effect=AssertionError('module read')):
-                    with self.assertRaisesRegex(h.Failure, '(?s)unsupported board.*J314c'):
+                    with self.assertRaisesRegex(h.Failure, '(?s)unsupported board.*not available on this Mac yet'):
                         h.ensure_provider(cfg)
                     self.assertEqual(calls, [])
                     self.assertEqual(kexec_disable.read_text(), '0\n')
                     self.assertFalse((self.module_sysfs / 'notes').exists())
                     init_prov.assert_not_called()
 
-    def test_j314c_anywhere_in_compatible_is_accepted(self):
-        for compatible in (b'apple,j314c\0apple,t6001\0apple,arm-platform\0', b'apple,j314c',
-                           b'apple,arm-platform\0apple,j314c\0'):
+    def test_j314c_as_the_board_entry_is_accepted(self):
+        for compatible in (b'apple,j314c\0apple,t6001\0apple,arm-platform\0', b'apple,j314c'):
             with self.subTest(compatible=compatible), tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
                 with self.provider_env(Path(d), compatible=compatible) as (cfg, ko, calls, init_prov, kexec_disable):
                     h.ensure_provider(cfg)
@@ -1040,7 +1039,7 @@ class InstallerBoardTests(unittest.TestCase):
             with self.subTest(compatible=compatible):
                 message, read = self.run_installer(compatible)
                 self.assertIn('unsupported board', message)
-                self.assertIn('J314c', message)
+                self.assertIn('not available on this Mac yet', message)
                 read.assert_not_called()
 
     def test_j314c_goes_on_to_the_manifest(self):

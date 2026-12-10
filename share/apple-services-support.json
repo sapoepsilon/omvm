@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "default": "unsupported",
+  "models": {
+    "apple,j314c": "experimental"
+  }
+}

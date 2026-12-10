@@ -667,7 +667,7 @@ class DoctorTierTests(unittest.TestCase):
         (h.vmdir('macos') / 'apple_services').touch()
         r = h.run('doctor', OMVM_TIER='basic', OMVM_HELPERS_ROOT=str(root))
         self.assertIn('profile tier: basic for new VMs; apple-services (experimental opt-in) VMs: macos', r.stdout)
-        self.assertTrue(any(l.lstrip().startswith('✗') and 'only verified on J314c' in l
+        self.assertTrue(any(l.lstrip().startswith('✗') and 'not available on this Mac yet' in l
                             for l in r.stdout.splitlines()), r.stdout)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
@@ -681,7 +681,7 @@ class DoctorTierTests(unittest.TestCase):
         r = h.run('doctor', OMVM_TIER='basic', OMVM_HELPERS_ROOT=str(root))
         self.assertIn('apple-services (experimental opt-in) VMs: legacy', r.stdout)
         self.assertNotIn('plain', r.stdout.split('VMs:')[1].splitlines()[0])
-        self.assertIn('apple-services board: J314c', r.stdout)
+        self.assertIn('apple-services board: apple,j314c (experimental)', r.stdout)
         self.assertIn('installed Apple helpers match omvm', r.stdout)
         self.assertIn('UID1 provider pin: kernel X', r.stdout)
 

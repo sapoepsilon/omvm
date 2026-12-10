@@ -312,20 +312,35 @@ def require_ready(status):
     require(status['flags'] & 6 == 6, 'READY provider has not retained its resources')
 
 
-SUPPORTED_BOARD = b'apple,j314c'
+SUPPORT_TABLES = (Path('/usr/share/omvm/apple-services-support.json'),
+                  Path(__file__).resolve().parent / 'apple-services-support.json')
+
+
+def support_level(board):
+    """BOARD's level in the first readable support table; 'unsupported' otherwise."""
+    for path in SUPPORT_TABLES:
+        try:
+            table = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(table, dict) or table.get('schema') != 1 or not isinstance(table.get('models'), dict):
+            return 'unsupported'
+        level = table['models'].get(board, table.get('default'))
+        return level if level in ('unsupported', 'experimental', 'supported') else 'unsupported'
+    return 'unsupported'
 
 
 def require_supported_board():
-    """Fail closed unless the live device tree names the one verified board."""
+    """Fail closed unless the support table offers Apple services on the live board."""
     try:
         compatible = [c for c in (DEVICE_TREE / 'compatible').read_bytes().split(b'\0') if c]
     except OSError:
         compatible = []
-    if SUPPORTED_BOARD in compatible:
+    board = compatible[0].decode('ascii', 'replace') if compatible else ''
+    if board and support_level(board) in ('experimental', 'supported'):
         return
-    board = compatible[0].decode('ascii', 'replace') if compatible else 'unknown, no device tree'
-    raise Failure('unsupported board (' + board + '): Apple services (SEP/UID1/FairPlay) are only '
-                  'verified on J314c (14-inch MacBook Pro, M1 Max); use the basic tier (OMVM_TIER=basic)')
+    raise Failure('unsupported board (' + (board or 'unknown, no device tree') + '): Apple services '
+                  '(SEP/UID1/FairPlay) are not available on this Mac yet; use the basic tier (OMVM_TIER=basic)')
 
 
 def ensure_provider(cfg):

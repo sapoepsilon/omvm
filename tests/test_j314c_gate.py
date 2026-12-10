@@ -44,7 +44,7 @@ def load(name, path):
 
 helpers = load("omvm_apple_helpers_gate", SHARE / "apple-helpers.py")
 
-GATE_MSG = "only verified on J314c"
+GATE_MSG = "not available on this Mac yet"
 OTHER_BOARDS = {
     "M1 Air": b"apple,j313\0apple,t8103\0apple,arm-platform\0",
     "M2 Air": b"apple,j413\0apple,t8112\0apple,arm-platform\0",
@@ -172,8 +172,6 @@ class OmvmCommandGateTests(unittest.TestCase):
             ("flag1", ("--tier", "apple-services"), {}, None),
             ("flag2", ("--tier=apple-services",), {}, None),
             ("flag3", ("--experimental-apple-services",), {}, None),
-            ("envtier", (), {"OMVM_TIER": "apple-services"}, None),
-            ("cfgtier", (), {}, "OMVM_TIER=apple-services\n"),
         ]
         h = self.env()
         for name, args, env, cfg in cases:
@@ -183,6 +181,18 @@ class OmvmCommandGateTests(unittest.TestCase):
                 self.assert_gated(r, h, name)
                 self.assertFalse(h.vmdir(name).exists())
                 self.assertFalse(h.domain_path(name).exists())
+
+    def test_virt_new_vm_falls_back_to_basic_from_the_profile_tier(self):
+        h = self.env()
+        for name, env, cfg in (("envtier", {"OMVM_TIER": "apple-services"}, ""),
+                               ("cfgtier", {}, "OMVM_TIER=apple-services\n")):
+            with self.subTest(vm=name):
+                h.set_cfg(cfg)
+                r = h.run("virt", name, hz.BUNDLE, "--mode", "remote", **env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("using the basic tier", r.stderr)
+                self.assertIn("<tier>basic</tier>", h.domain_xml(name))
+                self.assertFalse((h.vmdir(name) / "apple_services").exists())
 
     def test_virt_existing_apple_services_vm_is_gated_and_left_untouched(self):
         h = self.env()
@@ -245,14 +255,15 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertIn("<tier>basic</tier>", h.domain_xml("plain"))
         self.assertFalse((h.vmdir("plain") / "apple_services").exists())
 
-    def test_setup_is_gated_before_host_work(self):
+    def test_setup_falls_back_to_basic_on_an_unsupported_board(self):
         h = self.env()
         for args, env in ((("--tier", "apple-services"), {}), (("--tier=apple-services",), {}),
                           (("--experimental-apple-services",), {}), ((), {"OMVM_TIER": "apple-services"})):
             with self.subTest(args=args, env=env):
                 r = h.run("setup", *args, **env)
-                self.assert_gated(r, h)
-                self.assertNotIn("no restored bundle", r.stderr)
+                self.assertIn("using the basic tier", r.stderr)
+                self.assertNotIn("the apple-services tier", r.stderr)
+                self.assertIn("no restored bundle", r.stderr)
         h2 = self.sub("j314c", hz.J314C)
         r = h2.run("setup", "--tier", "apple-services")
         self.assertNotIn(GATE_MSG, r.stderr)
@@ -284,10 +295,10 @@ class OmvmCommandGateTests(unittest.TestCase):
         r = run_bash(h1.base, f'v2_setup_env {hz.q(h1.bundle)} basic', {"OMVM_TEST_DT_COMPAT": str(h1.dt)})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("legacy (v1) restore", r.stdout)
-        r = run_bash(h.base, f'v2_setup_env {hz.q(h.bundle)} && echo RETURNED',
+        r = run_bash(h.base, f'v2_setup_env {hz.q(h.bundle)} && echo "RETURNED $OMVM_V2_IDENTITY"',
                      {"OMVM_TEST_DT_COMPAT": str(h.dt), "OMVM_TIER": "apple-services"})
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn(GATE_MSG, r.stderr)
+        self.assertIn("using the basic tier", r.stderr)
+        self.assertNotIn("the apple-services tier", r.stderr)
         hj = self.v2_env(hz.J314C)
         r = run_bash(hj.base, f'v2_setup_env {hz.q(hj.bundle)} apple-services',
                      {"OMVM_TEST_DT_COMPAT": str(hj.dt), "OMVM_APPLE_QEMU": str(hj.base / "missing-q")})
@@ -310,14 +321,13 @@ class OmvmCommandGateTests(unittest.TestCase):
                 if label == "given":
                     self.assertEqual(serial, "C02ABCDEF")
 
-    def test_run_and_start_of_a_factory_bundle_are_gated(self):
+    def test_run_and_start_of_a_factory_bundle_fall_back_to_basic(self):
         h = self.v2_env(hz.J413)
-        r = h.run("run", hz.BUNDLE, "--", "true", OMVM_TIER="apple-services")
-        self.assert_gated(r, h)
-        self.assertNotIn("vm-job.sh", h.calls())
-        r = h.run("start", "tmp1", hz.BUNDLE, OMVM_TIER="apple-services")
-        self.assert_gated(r, h)
-        self.assertNotIn("vm-run.sh", h.calls())
+        for args in (("run", hz.BUNDLE, "--", "true"), ("start", "tmp1", hz.BUNDLE)):
+            with self.subTest(cmd=args[0]):
+                r = h.run(*args, OMVM_TIER="apple-services")
+                self.assertIn("using the basic tier", r.stderr)
+                self.assertNotIn("the apple-services tier", r.stderr)
 
     def test_tier_command_is_gated_before_stopping_anything(self):
         h = self.env()
@@ -474,7 +484,7 @@ class StreamHostWatchdogGateTests(unittest.TestCase):
                         'echo "$OMVM_TEST_DT_COMPAT"; }\n')
             script = base / "stream-host-under-test.sh"
             hz.write_executable(script, head + "\n" + override + sep + tail)
-            for f in ("libvirt-mode.py",):
+            for f in ("libvirt-mode.py", "apple-services-support.json"):
                 (base / f).symlink_to(SHARE / f)
             extra = base / "extra-bin"
             hz.write_executable(extra / "pgrep", "#!/usr/bin/env bash\nexit 0\n")
@@ -589,15 +599,15 @@ class RootHelperBoardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dt = Path(td)
             with patch.object(helpers, "DEVICE_TREE", dt):
-                with self.assertRaisesRegex(helpers.Failure, r"unsupported board \(unknown, no device tree\).*J314c"):
+                with self.assertRaisesRegex(helpers.Failure, r"unsupported board \(unknown, no device tree\).*not available"):
                     helpers.require_supported_board()
                 for label, data in OTHER_BOARDS.items():
                     with self.subTest(board=label):
                         (dt / "compatible").write_bytes(data)
-                        with self.assertRaisesRegex(helpers.Failure, "J314c"):
+                        with self.assertRaisesRegex(helpers.Failure, "not available"):
                             helpers.require_supported_board()
                 (dt / "compatible").write_bytes(b"apple,j413\0apple,t8112\0apple,arm-platform\0")
-                with self.assertRaisesRegex(helpers.Failure, r"unsupported board \(apple,j413\).*J314c"):
+                with self.assertRaisesRegex(helpers.Failure, r"unsupported board \(apple,j413\).*not available"):
                     helpers.require_supported_board()
                 (dt / "compatible").write_bytes(b"")
                 with self.assertRaisesRegex(helpers.Failure, r"\(unknown, no device tree\)"):
@@ -618,29 +628,20 @@ class RootHelperBoardTests(unittest.TestCase):
             with patch.object(helpers, "DEVICE_TREE", dt), \
                  patch.object(helpers, "validate", side_effect=AssertionError("validate ran")), \
                  patch.object(helpers, "command", side_effect=AssertionError("command ran")):
-                with self.assertRaisesRegex(helpers.Failure, "J314c"):
+                with self.assertRaisesRegex(helpers.Failure, "not available"):
                     helpers.ensure_provider({})
 
 
 
-class BoardConstantParityTests(unittest.TestCase):
-    """The verified board is written in four places (omvm, the watchdog's own
-    copy of the matcher, the root helpers and the status reader). A second
-    verified board has to change all of them: this fails until it does."""
+class SupportTableTests(unittest.TestCase):
+    """share/apple-services-support.json is the one list of boards; no script names one."""
 
-    def test_every_copy_names_the_same_board(self):
-        import re
+    def test_no_script_hardcodes_a_board(self):
         root = SHARE.parent
-        found = {
-            "bin/omvm": re.findall(r"^APPLE_SERVICES_BOARD=(\S+)$", (root / "bin" / "omvm").read_text(), re.M),
-            "share/stream-host.sh": re.findall(r"^APPLE_SERVICES_BOARD=(\S+)$", (SHARE / "stream-host.sh").read_text(), re.M),
-            "share/apple-helpers.py": re.findall(r"^SUPPORTED_BOARD = b'([^']+)'$", (SHARE / "apple-helpers.py").read_text(), re.M),
-            "share/apple-services-status.py": re.findall(r'^APPLE_SERVICES_BOARD = "([^"]+)"$',
-                                                         (SHARE / "apple-services-status.py").read_text(), re.M),
-        }
-        for where, values in found.items():
-            with self.subTest(where=where):
-                self.assertEqual(values, ["apple,j314c"])
+        for path in (root / "bin" / "omvm", SHARE / "stream-host.sh", SHARE / "apple-helpers.py",
+                     SHARE / "apple-services-status.py", root / "bin" / "omvm-gui"):
+            with self.subTest(path=path.name):
+                self.assertNotIn("apple,j314c", path.read_text())
 
 
 if __name__ == "__main__":

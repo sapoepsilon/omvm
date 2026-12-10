@@ -57,7 +57,9 @@ package() {
   done
 
   cp -r --no-preserve=ownership share "$pkgdir/usr/lib/omvm/share"
-  rm -rf "$pkgdir/usr/lib/omvm/share/bench" "$pkgdir/usr/lib/omvm/share/latency"
+  rm -rf "$pkgdir/usr/lib/omvm/share/bench" "$pkgdir/usr/lib/omvm/share/latency" \
+    "$pkgdir/usr/lib/omvm/share/apple-services-support.json"
+  install -Dm644 share/apple-services-support.json "$pkgdir/usr/share/omvm/apple-services-support.json"
   find "$pkgdir/usr/lib/omvm/share" -type d -exec chmod 755 {} +
   find "$pkgdir/usr/lib/omvm/share" -type f ! -perm -u+x -exec chmod 644 {} +
   find "$pkgdir/usr/lib/omvm/share" -type f -perm -u+x -exec chmod 755 {} +

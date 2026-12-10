@@ -362,7 +362,7 @@ print(env.get("WAYLAND_DISPLAY", "wayland-1"), env.get("XDG_RUNTIME_DIR", "/run/
   virsh -q -c qemu:///session start "$vm"
 }
 
-APPLE_SERVICES_BOARD=apple,j314c
+APPLE_SERVICES_SUPPORT_FILE=apple-services-support.json
 dt_compatible_file() {
   local f
   for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible; do
@@ -371,9 +371,22 @@ dt_compatible_file() {
   return 1
 }
 on_apple_services_board() {
-  local f e; f=$(dt_compatible_file) || return 1
-  { while IFS= read -r -d '' e || [[ -n $e ]]; do [[ $e == "$APPLE_SERVICES_BOARD" ]] && return 0; done <"$f"; } 2>/dev/null
-  return 1
+  local board="" f table=""
+  f=$(dt_compatible_file) && { IFS= read -r -d '' board <"$f" || true; } 2>/dev/null
+  [[ -n $board ]] || return 1
+  for f in "$(dirname "$SELF")/$APPLE_SERVICES_SUPPORT_FILE" "/usr/share/omvm/$APPLE_SERVICES_SUPPORT_FILE"; do
+    [[ -r $f ]] && { table=$f; break; }
+  done
+  [[ -n $table ]] || return 1
+  python3 -I -c '
+import json, sys
+try:
+    t = json.load(open(sys.argv[1]))
+    level = t["models"].get(sys.argv[2], t.get("default")) if t.get("schema") == 1 else None
+except Exception:
+    level = None
+sys.exit(0 if level in ("experimental", "supported") else 1)
+' "$table" "$board" 2>/dev/null
 }
 board_name() {
   local f e=""; f=$(dt_compatible_file) || return 1
@@ -402,7 +415,7 @@ apple_services_start_ok() {
   apple_services_domain "$1" || return 0
   on_apple_services_board && return 0
   board=$(board_name 2>/dev/null || true)
-  echo "stream-host: $1: the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c, not on this board (${board:-unknown, no device tree}): not starting it (omvm tier $1 basic)" >&2
+  echo "stream-host: $1: the apple-services tier (SEP/UID1/FairPlay) is not available on this Mac yet (${board:-unknown, no device tree}): not starting it (omvm tier $1 basic)" >&2
   return 1
 }
 

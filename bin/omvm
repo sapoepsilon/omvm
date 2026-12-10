@@ -154,7 +154,7 @@ need_hw() {
     die "omvm needs an Apple M1 or M2 Mac running Omarchy (macOS guests run under KVM on the vmapple machine)"
 }
 
-APPLE_SERVICES_BOARD=apple,j314c
+APPLE_SERVICES_SUPPORT_FILE=apple-services-support.json
 compatible_words() {
     tr '\0' ' ' <"$1"
 }
@@ -179,11 +179,42 @@ board_name() {
     { IFS= read -r -d '' e < "$f" || true; } 2>/dev/null
     [ -n "$e" ] && printf '%s' "$e"
 }
+apple_services_support() {
+    local board="" f table=""
+    f="$(dt_compatible_file)" && { IFS= read -r -d '' board < "$f" || true; } 2>/dev/null
+    [ -n "$board" ] || { echo unsupported; return 0; }
+    for f in "$SHARE/$APPLE_SERVICES_SUPPORT_FILE" "/usr/share/omvm/$APPLE_SERVICES_SUPPORT_FILE"; do
+        [ -r "$f" ] && { table="$f"; break; }
+    done
+    [ -n "$table" ] || { echo unsupported; return 0; }
+    python3 -I -c '
+import json, sys
+try:
+    t = json.load(open(sys.argv[1]))
+    level = t["models"].get(sys.argv[2], t.get("default")) if t.get("schema") == 1 else None
+except Exception:
+    level = None
+print(level if level in ("unsupported", "experimental", "supported") else "unsupported")
+' "$table" "$board" 2>/dev/null || echo unsupported
+}
+apple_services_available() {
+    case "$(apple_services_support)" in experimental|supported) return 0 ;; esac
+    return 1
+}
 need_apple_services_board() {
     local board
-    has_compatible "$APPLE_SERVICES_BOARD" && return 0
+    apple_services_available && return 0
     board="$(board_name 2>/dev/null || true)"; board="${board:-unknown, no device tree}"
-    die "${1:+$1: }the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c (14-inch MacBook Pro, M1 Max), not on this board ($board). Use the basic tier: --tier basic or OMVM_TIER=basic"
+    die "${1:+$1: }the apple-services tier (SEP/UID1/FairPlay) is not available on this Mac yet ($board). Use the basic tier: --tier basic or OMVM_TIER=basic"
+}
+apple_services_or_basic() {
+    local board
+    if [ "$1" = apple-services ] && ! apple_services_available; then
+        board="$(board_name 2>/dev/null || true)"
+        warn "${2:+$2: }Apple services are not available on this Mac yet (${board:-unknown, no device tree}): using the basic tier" >&2
+        echo basic; return 0
+    fi
+    echo "$1"
 }
 
 PRIV_BIN=/usr/lib/omvm/bin/omvm
@@ -486,14 +517,16 @@ cmd_doctor() {
     else
         if [ "$tier" = basic ]; then warn "profile tier: basic for new VMs; apple-services (experimental opt-in) VMs: $avms"
         else warn "profile tier: apple-services (experimental opt-in)${avms:+; VMs: $avms}"; fi
-        local board
-        if has_compatible "$APPLE_SERVICES_BOARD"; then
-            ok "apple-services board: J314c ($APPLE_SERVICES_BOARD)"
+        local board level
+        board="$(board_name 2>/dev/null || true)"; level="$(apple_services_support)"
+        if [ "$level" != unsupported ]; then
+            ok "apple-services board: $board ($level)"
             doctor_apple_helpers || fails=1
-        else
-            board="$(board_name 2>/dev/null || true)"
-            bad "the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c (14-inch MacBook Pro, M1 Max), not on this board (${board:-unknown, no device tree}): setup, run and virt refuse it here. Use the basic tier: OMVM_TIER=basic"
+        elif [ -n "$avms" ]; then
+            bad "Apple services are not available on this Mac yet (${board:-unknown, no device tree}): $avms cannot start here until switched back (omvm tier NAME basic)"
             fails=1
+        else
+            warn "Apple services are not available on this Mac yet (${board:-unknown, no device tree}): new VMs use the basic tier"
         fi
     fi
     if ( guest_size ) >/dev/null 2>&1; then
@@ -599,7 +632,10 @@ qemu_has_vendor_cap() {
 }
 v2_setup_env() {
     local img="$1" tier="${2:-}" base_q serial aq provider penv
-    if [ -z "$tier" ]; then tier="$(omvm_tier)" || exit 1; fi
+    if [ -z "$tier" ]; then
+        tier="$(omvm_tier)" || exit 1
+        valid_tier "$tier" && tier="$(apple_services_or_basic "$tier")"
+    fi
     valid_tier "$tier" || die "invalid tier '$tier' (expected 'basic' or 'apple-services')"
     if ! is_v2_bundle "$img"; then
         [ "$tier" = basic ] || warn "$(basename "$img") is a legacy (v1) restore: it runs in the basic tier (the apple-services tier needs a factory-model (v2) restore; tier '$tier' ignored)"
@@ -686,7 +722,7 @@ cmd_setup() {
         shift
     done
     if [ -z "$setup_tier" ]; then setup_tier="$(omvm_tier)" || exit 1; fi
-    [ "$setup_tier" != apple-services ] || need_apple_services_board
+    setup_tier="$(apple_services_or_basic "$setup_tier")"
     need_hw; upstream; guest_env; headless_env
     test -f "$KEY" || ssh-keygen -q -t ed25519 -N '' -C omvm -f "$KEY"
     local src="$IMAGES/$BUNDLE-restore" v0="$IMAGES/$BUNDLE-v0" v1="$IMAGES/$BUNDLE-v1" v2="$IMAGES/$BUNDLE-v2"
@@ -1025,7 +1061,7 @@ cmd_virt() {
     elif [ -n "$old_xml" ] || [ "$fresh" = 0 ]; then
         vm_tier=basic
     else
-        vm_tier="$cfg_tier"
+        vm_tier="$(apple_services_or_basic "$cfg_tier" "$name")"
         [ "$vm_tier" = basic ] || flag=on
     fi
     [ "$vm_tier" = basic ] || need_apple_services_board "$name"

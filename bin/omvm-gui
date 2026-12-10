@@ -1371,7 +1371,9 @@ def main_gui():
 
         def build_sep(self):
             self.sep_badge = Gtk.Label(label="…", css_classes=["omvm-badge", "badge-muted"])
-            card = self.make_card("Apple Services (SEP)", header_end=self.sep_badge)
+            self.sep_support_badge = Gtk.Label(label="", visible=False, css_classes=["omvm-badge", "badge-warning"])
+            card = self.make_card("Apple Services (SEP)", subtitle_widget=self.sep_support_badge,
+                                  header_end=self.sep_badge)
 
             self.sep_subtitle = Gtk.Label(
                 label="Checking host readiness…",
@@ -1416,6 +1418,11 @@ def main_gui():
             self.tier = info["tier"]
             self.sep_badge.set_label(info["badge_text"])
             self.sep_badge.set_css_classes(["omvm-badge", f"badge-{info['badge_kind']}"])
+            support_badge = info.get("support_badge")
+            support_badge = support_badge if isinstance(support_badge, str) and support_badge != info["badge_text"] else ""
+            self.sep_support_badge.set_label(support_badge)
+            self.sep_support_badge.set_visible(bool(support_badge))
+            self.sep_btn.set_visible(info.get("button_visible") is not False)
             subtitle = info["subtitle"]
             if info["action"] in ("enroll", "import") and sep_tool_missing():
                 subtitle = f"{SEP_TOOL} is not installed (omarchy-mac-pkgs) · {subtitle}"

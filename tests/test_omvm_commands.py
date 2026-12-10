@@ -126,7 +126,7 @@ class FreshVmCleanupTests(unittest.TestCase):
         self.assertFalse(self.h.vmdir("vm1").exists())
         r = self.h.run("virt", "vm2", hz.BUNDLE, "--mode", "remote", "--tier", "apple-services")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("only verified on J314c", r.stderr)
+        self.assertIn("not available on this Mac yet", r.stderr)
         self.assertFalse(self.h.vmdir("vm2").exists())
         d = self.h.vmdir("vm3")
         d.mkdir(parents=True)
@@ -201,15 +201,15 @@ class RunStartDoctorTests(unittest.TestCase):
                 r = h.run("doctor", OMVM_TIER="apple-services")
                 self.assertIn("profile tier: apple-services", r.stdout)
                 if ok:
-                    self.assertIn("apple-services board: J314c (apple,j314c)", r.stdout)
-                    self.assertNotIn("only verified on J314c", r.stdout)
+                    self.assertIn("apple-services board: apple,j314c (experimental)", r.stdout)
+                    self.assertNotIn("not available on this Mac yet", r.stdout)
                 else:
-                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                    self.assertIn("the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c", r.stdout)
+                    self.assertIn("Apple services are not available on this Mac yet", r.stdout)
+                    self.assertIn("new VMs use the basic tier", r.stdout)
                     self.assertIn("apple,j413" if board else "unknown, no device tree", r.stdout)
-                    self.assertNotIn("apple-services board: J314c", r.stdout)
+                    self.assertNotIn("apple-services board:", r.stdout)
                 r = h.run("doctor", OMVM_TIER="basic")
-                self.assertNotIn("only verified on J314c", r.stdout)
+                self.assertNotIn("not available on this Mac yet", r.stdout)
                 self.assertNotIn("apple-services board", r.stdout)
 
     def apple_domain(self, h, name):
@@ -231,7 +231,7 @@ class RunStartDoctorTests(unittest.TestCase):
                     self.assertIn("virsh start vm1", h.calls())
                 else:
                     self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                    self.assertIn("only verified on J314c", r.stderr)
+                    self.assertIn("not available on this Mac yet", r.stderr)
                     self.assertNotIn("virsh start", h.calls())
 
 

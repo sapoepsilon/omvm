@@ -11,8 +11,10 @@ offers. It never prompts: enrolment comes from the readable helpers manifest,
 else from `omvm helpers status NAME` (sudo -n); any other failure of that is
 "unknown", never "not enrolled".
 
-The tier stays J314c-only (device tree "apple,j314c") and fails closed: on any
-other board nothing but the way back to the basic tier is offered.
+Support is per model, from apple-services-support.json (keyed by the first
+device-tree compatible entry): "unsupported" reports the basic tier with no
+action and no error, "experimental" and "supported" offer the tier. Anything
+unreadable or unknown counts as "unsupported".
 """
 import argparse
 import json
@@ -21,7 +23,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-APPLE_SERVICES_BOARD = "apple,j314c"
+SUPPORT_FILE = "apple-services-support.json"
+SUPPORT_PATHS = (Path(__file__).resolve().parent / SUPPORT_FILE, Path("/usr/share/omvm") / SUPPORT_FILE)
+SUPPORT_LEVELS = ("unsupported", "experimental", "supported")
+SUPPORT_BADGES = {"unsupported": "Not available on this Mac yet", "experimental": "Experimental", "supported": ""}
 TIERS = ("basic", "apple-services")
 ACTIONABLE = ("enable", "disable", "enroll", "import")
 
@@ -70,6 +75,23 @@ def is_file(path):
         return False
 
 
+def support_level(board, paths=SUPPORT_PATHS):
+    """The apple-services support level of BOARD (first compatible entry) from the
+    first readable support table; "unsupported" when there is none or it is invalid."""
+    if not board:
+        return "unsupported"
+    for path in paths:
+        try:
+            table = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(table, dict) or table.get("schema") != 1 or not isinstance(table.get("models"), dict):
+            return "unsupported"
+        level = table["models"].get(board, table.get("default", "unsupported"))
+        return level if level in SUPPORT_LEVELS else "unsupported"
+    return "unsupported"
+
+
 def next_tier(tier, flag, xml_identity, defined, has_disk):
     """The tier `omvm virt NAME` (no --tier) gives the VM, in cmd_virt's order: the VM's own
     flag file, else identity=on in its definition (legacy), else basic for an existing VM
@@ -95,13 +117,14 @@ def helpers_enrolment(vm, omvm, run):
 
 
 def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
-           omvm="omvm", run=run_cmd, paths=None):
+           omvm="omvm", run=run_cmd, paths=None, support_paths=SUPPORT_PATHS):
     p = {k: Path(v) for k, v in DEFAULT_PATHS.items()}
     p.update({k: Path(v) for k, v in (paths or {}).items()})
     vm_dir = Path(vm_dir)
 
     compatible = board_compatible.split()
-    board_ok = APPLE_SERVICES_BOARD in compatible
+    support = support_level(compatible[0] if compatible else "", support_paths)
+    board_ok = support != "unsupported"
     board = compatible[0] if compatible else "unknown board"
 
     flag = exists((vm_dir / "apple_services"))
@@ -114,7 +137,7 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     xml_fairplay = "apple-fairplay-pci" in xml
     defined_tier = ("apple-services" if (xml_identity or xml_fairplay) else "basic") if defined else None
     has_disk = is_file(vm_dir / "disk.img")
-    cur_tier = next_tier(tier, flag, xml_identity, defined, has_disk)
+    cur_tier = next_tier(tier if board_ok else "basic", flag, xml_identity, defined, has_disk)
 
     vm_provider = vm_dir / "identity-provider.json"
     host_provider = Path(config_dir) / "omvm" / "apple-services" / "identity-provider.json"
@@ -164,11 +187,10 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     on_apple = cur_tier == "apple-services" or defined_tier == "apple-services"
     if not board_ok and on_apple:
         action, button, badge, kind = "disable", "Disable SEP", "Apple Services (SEP)", "warning"
-        subtitle = f"Unsupported board ({board}): Apple services are J314c-only · disable"
+        subtitle = f"Apple services are not available on this Mac yet ({board}) · disable"
     elif not board_ok:
-        action, button, badge, kind = "unsupported", "J314c only", "Basic", "muted"
-        subtitle = (f"Unavailable on {board}: Apple services are only verified on "
-                    "J314c (14-inch MacBook Pro, M1 Max)")
+        action, button, badge, kind = "unsupported", "", SUPPORT_BADGES["unsupported"], "muted"
+        subtitle = f"Apple services are not available on this Mac yet ({board}); the basic tier works as usual"
     elif cur_tier == "apple-services":
         action, button, badge = "disable", "Disable SEP", "Apple Services (SEP)"
         if host_ready and enrolled is True:
@@ -215,6 +237,7 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
         "defined_tier": defined_tier,
         "action": action,
         "actionable": action in ACTIONABLE,
+        "button_visible": action != "unsupported",
         "button_label": button,
         "badge_text": badge,
         "badge_kind": kind,
@@ -222,6 +245,8 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
         "details": details,
         "board": board,
         "board_ok": board_ok,
+        "support": support,
+        "support_badge": SUPPORT_BADGES[support],
         "provider": provider,
         "has_flag_file": flag,
         "xml_identity": xml_identity,
