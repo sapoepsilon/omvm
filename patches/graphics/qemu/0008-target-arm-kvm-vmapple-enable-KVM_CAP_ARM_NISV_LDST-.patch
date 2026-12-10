@@ -1,0 +1,89 @@
+From 0b16fc4aeb2f6375cf8e4231bce5d046bccc32ee Mon Sep 17 00:00:00 2001
+From: Izzy Mansurov <47342870+sapoepsilon@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:30:35 -0700
+Subject: [PATCH] target/arm/kvm-vmapple: enable KVM_CAP_ARM_NISV_LDST and
+ KVM_CAP_ARM_APPLE_PAUTH
+
+The host kernel's NISV load/store emulation and Apple PAuth state used to
+be global module parameters (kvm.emulate_nisv_ldst, kvm.apple_pauth).
+They are now per-VM capabilities, so a vmapple machine enables both on
+its VM in kvm_arch_init, before any vCPU exists.
+
+macOS guests cannot boot without either: they stop at the first MMIO
+access with base-register writeback, or cannot set their
+pointer-authentication keys (APCTL_EL12 and the kernel key registers
+only exist on a VM with KVM_CAP_ARM_APPLE_PAUTH). A host that lacks one
+is reported by name and KVM initialisation fails. Other machines are
+unaffected.
+---
+ target/arm/kvm-vmapple.c | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/target/arm/kvm-vmapple.c b/target/arm/kvm-vmapple.c
+index 3c042761d2..d5e00b68cb 100644
+--- a/target/arm/kvm-vmapple.c
++++ b/target/arm/kvm-vmapple.c
+@@ -32,6 +32,13 @@
+ #include "cpu.h"
+ #include "kvm_arm.h"
+ 
++#ifndef KVM_CAP_ARM_NISV_LDST
++#define KVM_CAP_ARM_NISV_LDST 252
++#endif
++#ifndef KVM_CAP_ARM_APPLE_PAUTH
++#define KVM_CAP_ARM_APPLE_PAUTH 253
++#endif
++
+ #define VMAPPLE_HVC_FIRST 0xc1000000u
+ #define VMAPPLE_HVC_COUNT 0x100u
+ 
+@@ -182,6 +189,26 @@ static int vmapple_pac_call(CPUState *cs, unsigned fn)
+     }
+ }
+ 
++static int vmapple_enable_cap(KVMState *s, unsigned int nr,
++                              const char *name, const char *why)
++{
++    int ret;
++
++    if (kvm_vm_check_extension(s, nr) <= 0) {
++        error_report("vmapple: the host kernel lacks KVM capability %s (%u), "
++                     "which macOS guests need: %s. Use a linux-aurora "
++                     "with the macOS-guest KVM support", name, nr, why);
++        return -EINVAL;
++    }
++    ret = kvm_vm_enable_cap(s, nr, 0);
++    if (ret < 0) {
++        error_report("vmapple: cannot enable KVM capability %s (%u): %s",
++                     name, nr, strerror(-ret));
++        return ret;
++    }
++    return 0;
++}
++
+ int kvm_arm_vmapple_init(MachineState *ms, KVMState *s)
+ {
+     struct kvm_smccc_filter filter = {
+@@ -200,6 +227,19 @@ int kvm_arm_vmapple_init(MachineState *ms, KVMState *s)
+         !g_getenv("QEMU_VMAPPLE_KVM_HVC")) {
+         return 0;
+     }
++    ret = vmapple_enable_cap(s, KVM_CAP_ARM_NISV_LDST, "KVM_CAP_ARM_NISV_LDST",
++                             "without it the guest stops at its first MMIO "
++                             "access with base-register writeback");
++    if (ret < 0) {
++        return ret;
++    }
++    ret = vmapple_enable_cap(s, KVM_CAP_ARM_APPLE_PAUTH,
++                             "KVM_CAP_ARM_APPLE_PAUTH",
++                             "without it the guest cannot set its "
++                             "pointer-authentication keys");
++    if (ret < 0) {
++        return ret;
++    }
+     ret = kvm_vm_ioctl(s, KVM_SET_DEVICE_ATTR, &attr);
+     if (ret < 0) {
+         error_report("vmapple: cannot forward the platform hypercalls to "
+-- 
+2.50.1 (Apple Git-155)
+
