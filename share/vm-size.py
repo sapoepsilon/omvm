@@ -49,7 +49,7 @@ import re
 import sys
 
 RAM_FLOOR_GIB = 4
-HOST_RESERVE_GIB = 2   # what the floor always leaves the host
+HOST_RESERVE_GIB = 2
 RAM_CAP_GIB = 16
 CPU_CAP = 8
 KIB_PER_GIB = 1024 * 1024
@@ -85,11 +85,9 @@ def host_mem_gib(mem_kib):
 
 def default_ram_gib(mem_kib):
     if not mem_kib:
-        return RAM_FLOOR_GIB   # unknown host: the smallest size that still boots
+        return RAM_FLOOR_GIB
     host = host_mem_gib(mem_kib)
     half = min(RAM_CAP_GIB, host // 2)
-    # The floor only up to what leaves the host HOST_RESERVE_GIB (and never
-    # below half, nor below 1 GiB).
     return max(1, half, min(RAM_FLOOR_GIB, host - HOST_RESERVE_GIB))
 
 
@@ -152,9 +150,6 @@ def ram_mismatch(ram, ram_gib):
             "set one of them, or both to the same size")
 
 
-# An explicit RAM below this is refused, not just warned about: no macOS guest
-# boots in it, and it is almost always a size meant in GiB but read as MiB
-# (RAM=16 is 16 MiB, as for QEMU's -m).
 RAM_MIN_GIB = 1
 
 

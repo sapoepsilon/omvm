@@ -1,5 +1,4 @@
 #!/bin/bash
-# usage: gputest.sh LABEL  -> exports each test clip to H.264 with AVFoundation and compares to the source
 export PATH=/opt/homebrew/bin:$PATH
 D=~/Movies/gputest; mkdir -p $D/out; cd $D
 gen() { [ -f "$1" ] || ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=30" -f lavfi -i "mandelbrot=size=1920x1080:rate=30" -filter_complex "[0][1]blend=all_expr='if(lt(X,W/2),A,B)'" -t 10 "${@:2}" "$1"; }

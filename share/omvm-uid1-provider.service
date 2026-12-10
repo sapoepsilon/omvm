@@ -11,7 +11,6 @@ UMask=0077
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 LimitCORE=0
-# No ExecStop, unloading, auto-restart, or retry after an uncertain operation.
 
 [Install]
 WantedBy=multi-user.target

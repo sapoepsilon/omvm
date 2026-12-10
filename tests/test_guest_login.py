@@ -20,7 +20,6 @@ SPEC.loader.exec_module(KC)
 
 class KcpasswordTests(unittest.TestCase):
     def test_known_vector(self):
-        # "test" + 8 NULs, XORed with the cyclic 11-byte key.
         self.assertEqual(KC.encode("test").hex(), "09ec2157d2bcddeaa3b91f7d")
 
     def test_padding_is_a_multiple_of_12_with_a_terminator(self):
@@ -69,7 +68,6 @@ class AutologinTests(unittest.TestCase):
             "LOG": str(self.log),
             "OUT": str(self.out),
         }
-        # ssh: run what the guest would get on stdin under bash, with the guest's tools stubbed.
         stub(self.bin / "ssh", """
             echo "ssh $*" >> "$LOG"
             cat > "$OUT/script.sh"

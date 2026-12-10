@@ -40,7 +40,6 @@ MAX_SIGNATURE = 72
 IO_TIMEOUT = 5.0
 SIGN_TIMEOUT = 15.0
 EXISTING_REFERENCE = "/var/lib/aurora-sep-refkey.bin"
-# SubjectPublicKeyInfo for id-ecPublicKey / prime256v1, followed by 04 || X || Y.
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
 
@@ -99,8 +98,6 @@ def verify_signature(point, payload, signature, *, prehashed=False):
         os.lseek(public_fd, 0, os.SEEK_SET)
         os.lseek(signature_fd, 0, os.SEEK_SET)
         if prehashed:
-            # pkeyutl without -rawin consumes a digest directly. Using dgst
-            # here would hash the supplied digest a second time.
             command = [
                 "/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
                 "-inkey", f"/proc/self/fd/{public_fd}",
@@ -128,9 +125,6 @@ def verify_signature(point, payload, signature, *, prehashed=False):
 class SepSigner:
     def __init__(self, device, public_key):
         self.point = read_pinned_point(public_key)
-        # The legacy signing ioctl has a create-on-missing fallback. Keep the
-        # reference path root-owned and populate the driver's cache through the
-        # new existing-only export API before allowing any legacy sign request.
         self.reference_fd = open_root_file(EXISTING_REFERENCE)
         self.fd = None
         try:
@@ -146,11 +140,6 @@ class SepSigner:
             raise
 
     def verify_existing_key(self):
-        # This ioctl never creates/replaces a reference. On a fresh boot it
-        # strictly loads the persisted reference into the driver's cache, or
-        # fails. Holding the device fd keeps that driver instance loaded. An
-        # older module or any malformed/mismatched response must fail startup;
-        # there is deliberately no fallback to the legacy signing ioctl.
         response = bytearray(EXPORT_SIZE)
         fcntl.ioctl(self.fd, IOC_EXPORT_ATTESTATION, response, True)
         version, length, point, reserved = EXPORT_HEADER.unpack_from(response)
@@ -257,8 +246,6 @@ class BoundedSigner:
     def close(self):
         self.stopping.set()
         self.thread.join(timeout=1)
-        # Do not close a descriptor while its worker might still use it.
-        # A timed-out worker stays the sole worker until process termination.
         if not self.thread.is_alive():
             self.signer.close()
 
@@ -347,8 +334,6 @@ def serve(path, allow_uid, signer):
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     identity = None
     try:
-        # Bind through the directory fd so a renamed ancestor cannot redirect
-        # a privileged bind. An existing path is deliberately never removed.
         bound_path = f"/proc/self/fd/{parent_fd}/{path.name}"
         previous_umask = os.umask(0o177)
         try:

@@ -68,10 +68,7 @@ def write_executable(path: Path, body: str):
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# sun_path is 108 bytes on Linux, 104 on the BSDs and macOS (NUL included).
 SUN_PATH_MAX = 103
-# The longest path below the test's base directory that is a socket
-# ("run/wayland-NN" plus slack for a longer name).
 SOCKET_SUFFIX_MAX = 32
 
 
@@ -85,7 +82,7 @@ def short_tmpdir(prefix="omvm-dm-"):
     os.rmdir(d)
     if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK):
         return tempfile.mkdtemp(prefix=prefix, dir="/tmp")
-    return tempfile.mkdtemp(prefix=prefix)   # make_unix_socket skips if still too long
+    return tempfile.mkdtemp(prefix=prefix)
 
 
 def make_unix_socket(path: Path):
@@ -116,7 +113,6 @@ class DisplayModeHarness:
         self.sockets = []
         self.stub_bin = base / "bin"
         self.stub_bin.mkdir()
-        # Ordinary host tools by symlink (no /usr/bin or /bin on PATH).
         self.hostbin = hz.host_tools_dir(base / "hostbin")
         self.calls_log = base / "calls.log"
         self.calls_log.write_text("")
@@ -148,8 +144,6 @@ class DisplayModeHarness:
 
         self.basic_qemu = base / "qemu-vmapple" / "qemu-system-aarch64"
         self.basic_qemu.parent.mkdir(parents=True)
-        # qemu-vmapple's vmapple-virtio-blk-pci takes apple-vendor-cap, which
-        # `omvm virt` checks before defining a v2 VM.
         write_executable(self.basic_qemu, "#!/usr/bin/env bash\n"
                          "[ \"$1 $2\" = \"-device vmapple-virtio-blk-pci,help\" ] && echo '  apple-vendor-cap=<bool>'\n"
                          "exit 0\n")
@@ -268,7 +262,6 @@ class DisplayModeHarness:
             """),
         )
         self.write_hyprctl(enabled=True)
-        # bin/omvm with its root PATH reset removed and __priv refused.
         self.omvm = hz.omvm_wrapper(base)
 
     def set_monitors(self, monitors, require_sig=""):
@@ -327,7 +320,6 @@ class DisplayModeHarness:
 
     def base_env(self, extra=None):
         env = {
-            # Only the stubs and the allowlisted host tools: no /usr/bin, /bin.
             "PATH": f"{self.stub_bin}:{self.hostbin}",
             "HOME": str(self.base),
             "LANG": "C.UTF-8",
@@ -341,13 +333,9 @@ class DisplayModeHarness:
             "OMVM_GUEST_USER": "testuser",
             "OMVM_QEMU": str(self.basic_qemu),
             "OMVM_PKG_MESA": str(self.pkg_mesa),
-            # Never the host's own Asahi ICD (/usr/share/vulkan/icd.d).
             "OMVM_SYS_ICD": str(self.base / "no-system-icd" / "asahi_icd.aarch64.json"),
-            # Never the host's own KVM switches: both read Y here.
             "OMVM_SYS_KVM_PARAMS": str(hz.fake_kvm_params(self.base / "sys-kvm-params")),
             "TMPDIR": str(self.tmp),
-            # A supported board that is not J314c, read from this file (not
-            # /proc/device-tree) by the wrapper.
             "OMVM_TEST_DT_COMPAT": str(self.dt),
         }
         if extra:
@@ -372,8 +360,6 @@ class DisplayModeHarness:
 
 
 def setUpModule():
-    # jq reads hyprctl's monitors: without it every local-mode test would fail
-    # with a misleading "screen unknown".
     missing = [t for t in ("jq", "python3", "bash") if t in hz.missing_host_tools()]
     if missing:
         raise unittest.SkipTest(f"host tools missing: {', '.join(missing)}")
@@ -387,7 +373,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.addCleanup(self.h.close)
 
     def tearDown(self):
-        # No test here may reach a privileged host tool (sudo, pkill, ...).
         self.assertEqual(self.h.denied_calls(), [])
 
     def assert_local_xml(self, xml_text: str, expect_wl="wayland-1", remote_icd=None,
@@ -429,20 +414,13 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("local mode", res.stdout)
         self.assert_local_xml(self.h.domain_xml("macos"), expect_wl="wayland-1")
-        # domain.xml saved on disk also reflects the defined local domain.
         self.assert_local_xml((self.h.images / "vms" / "macos" / "domain.xml").read_text(), expect_wl="wayland-1")
         self.assertIn("autostart --disable macos", self.h.virsh_log.read_text())
-        # `omvm mode macos` reports local.
         m = self.h.run_omvm("mode", "macos")
         self.assertEqual(m.returncode, 0, m.stderr)
         self.assertEqual(m.stdout.strip(), "local")
 
     def test_systemd_service_env_resolves_wayland_and_hyprland_via_systemctl(self):
-        # Simulates omarchy-macos-vm-creating.service where WAYLAND_DISPLAY and
-        # HYPRLAND_INSTANCE_SIGNATURE are absent from the process env, but exported
-        # in `systemctl --user show-environment`. A newer socket and a newer hypr
-        # directory (a second, stale session) are there too: only the systemctl
-        # lookup gives the right pair (the newest-first fallback would not).
         live = self.h.add_wayland_socket("wayland-1")
         sig = self.h.add_hypr_instance("hypr-systemd-sig")
         self.h.age(live, 600)
@@ -458,8 +436,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assert_local_xml(self.h.domain_xml("macos"), expect_wl="wayland-1")
 
-        # The control: without the systemd environment the newest pair is
-        # taken, and hyprctl (which wants the live signature) cannot answer.
         self.h.systemctl_env_file.write_text("")
         res = self.h.run_omvm("virt", "other", "tahoe-26.4-25E246-v1")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -467,9 +443,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assert_remote_xml(self.h.domain_xml("other"))
 
     def test_systemd_service_falls_back_to_runtime_dir_sockets_and_hypr_dir(self):
-        # Even if `systemctl --user show-environment` has neither variable,
-        # wl_display and hypr_env resolve them from $XDG_RUNTIME_DIR: the
-        # newest wayland-N socket and hypr/ directory.
         self.h.age(self.h.add_wayland_socket("wayland-1"), 600)
         self.h.age(self.h.runtime / "hypr" / self.h.add_hypr_instance("hypr-old-sig"), 600)
         self.h.add_wayland_socket("wayland-2")
@@ -513,7 +486,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assert_remote_xml(self.h.domain_xml(vm))
 
-        # gui.env OMVM_MODE=remote also overrides the default for new VMs.
         cfg = self.h.base / "config" / "omvm" / "gui.env"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text("OMVM_MODE=remote\n")
@@ -532,9 +504,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
             f"WAYLAND_DISPLAY=wayland-1\nHYPRLAND_INSTANCE_SIGNATURE={sig}\n"
         )
 
-        # Fresh VM starts in local mode. Its remote ICD is a custom one (not
-        # the packaged headless default icd_for sb would give back), so the
-        # round trip shows OMVM_REMOTE_VK_DRIVER_FILES is what restores it.
         custom = self.h.base / "custom-sb" / "asahi_icd.aarch64.json"
         custom.parent.mkdir()
         custom.write_text("{}\n")
@@ -542,17 +511,11 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         self.assert_local_xml(self.h.domain_xml("macos"), expect_wl="wayland-1", remote_icd=custom)
 
-        # Switch explicitly to remote via `omvm mode remote macos` (no
-        # OMVM_VK_ICD now): the saved remote ICD comes back.
         r2 = self.h.run_omvm("mode", "remote", "macos")
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assert_remote_xml(self.h.domain_xml("macos"), icd=custom)
         self.assertEqual(self.h.run_omvm("mode", "macos").stdout.strip(), "remote")
 
-        # Switch back to local via `omvm mode local macos` with neither
-        # WAYLAND_DISPLAY nor HYPRLAND_INSTANCE_SIGNATURE in the environment:
-        # both come from systemd's user environment (a newer, stale hypr
-        # directory is there too, and hyprctl only answers the live signature).
         self.h.age(self.h.runtime / "hypr" / sig, 600)
         self.h.add_hypr_instance("hypr-stale-newer")
         (self.h.domains_dir / "macos.autostart").write_text("enable\n")
@@ -560,8 +523,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         r3 = self.h.run_omvm("mode", "local", "macos")
         self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
         self.assert_local_xml(self.h.domain_xml("macos"), expect_wl="wayland-1", remote_icd=custom)
-        # Local mode turns libvirt autostart off (omvm-vm@NAME starts it once
-        # the session is up), even when it was on.
         log = self.h.virsh_log.read_text().splitlines()
         self.assertIn("autostart --disable macos", log)
         self.assertEqual((self.h.domains_dir / "macos.autostart").read_text().strip(), "disable")
@@ -575,24 +536,18 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
             f"WAYLAND_DISPLAY=wayland-1\nHYPRLAND_INSTANCE_SIGNATURE={sig}\n"
         )
 
-        # Define explicitly in remote mode.
         r1 = self.h.run_omvm("virt", "macos", "tahoe-26.4-25E246-v1", "--mode", "remote")
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         self.assert_remote_xml(self.h.domain_xml("macos"))
 
-        # Plain redefine preserves remote mode (does not flip back to local).
         r2 = self.h.run_omvm("virt", "macos", "tahoe-26.4-25E246-v1")
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assert_remote_xml(self.h.domain_xml("macos"))
 
-        # Explicit `--mode local` on existing remote VM switches to local with the
-        # WAYLAND ICD (must NOT steal the remote headless ICD into OMVM_LOCAL_ICD).
         r3 = self.h.run_omvm("virt", "macos", "tahoe-26.4-25E246-v1", "--mode", "local")
         self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
         self.assert_local_xml(self.h.domain_xml("macos"), expect_wl="wayland-1")
 
-        # Redefining an existing local VM without a Wayland session fails closed
-        # and leaves the existing local definition untouched.
         self.h.close()
         (self.h.runtime / "wayland-1").unlink()
         before = self.h.domain_xml("macos")
@@ -604,14 +559,12 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
     def test_headless_default_falls_back_to_remote_while_explicit_local_fails_closed(self):
         self.h.write_hyprctl(enabled=False)
 
-        # Explicit `--mode local` without Wayland fails closed.
         r_exp = self.h.run_omvm("virt", "explocal", "tahoe-26.4-25E246-v1", "--mode", "local")
         self.assertNotEqual(r_exp.returncode, 0)
         self.assertIn("explocal: local mode requested (no Wayland session in", r_exp.stderr)
         self.assertFalse((self.h.domains_dir / "explocal.xml").exists())
         self.assertFalse((self.h.images / "vms" / "explocal").exists())
 
-        # Default (no explicit mode) on headless host warns and falls back to remote.
         r_def = self.h.run_omvm("virt", "headlessvm", "tahoe-26.4-25E246-v1")
         self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
         self.assertIn("local display unavailable (no Wayland session", r_def.stdout)
@@ -619,7 +572,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assert_remote_xml(self.h.domain_xml("headlessvm"))
 
     def test_explicit_local_fails_closed_without_a_screen_or_wayland_icd(self):
-        # A Wayland socket is there, so the screen check is what stops it.
         self.h.add_wayland_socket("wayland-1")
         self.h.write_hyprctl(enabled=False)
         r = self.h.run_omvm("virt", "noscreen", "tahoe-26.4-25E246-v1", "--mode", "local")
@@ -631,7 +583,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertIn("local display unavailable (screen unknown", r.stdout)
         self.assert_remote_xml(self.h.domain_xml("noscreen"))
 
-        # Socket and screen, but no Wayland-capable ICD.
         sig = self.h.add_hypr_instance("hypr-icd")
         self.h.write_hyprctl(enabled=True, require_sig=sig)
         self.h.wayland_icd.unlink()
@@ -647,7 +598,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
 
     def test_local_mode_error_wording_names_where_the_mode_came_from(self):
         self.h.write_hyprctl(enabled=False)
-        # OMVM_MODE (environment or gui.env) for a new VM.
         r = self.h.run_omvm("virt", "cfgvm", "tahoe-26.4-25E246-v1", env_extra={"OMVM_MODE": "local"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("cfgvm: local mode requested by OMVM_MODE (no Wayland session", r.stderr)
@@ -660,7 +610,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertFalse((self.h.images / "vms" / "cfgvm").exists())
         cfg.write_text("")
 
-        # --mode local on an existing remote VM: "requested", definition kept.
         r = self.h.run_omvm("virt", "vm1", "tahoe-26.4-25E246-v1", "--mode", "remote")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         before = self.h.domain_xml("vm1")
@@ -671,8 +620,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertNotIn("vm1 is in local mode", r.stderr)
         self.assertEqual(self.h.domain_xml("vm1"), before)
 
-        # An existing local VM ("is in local mode": the mode came from its
-        # definition). OMVM_MODE never changes an existing VM's mode.
         self.h.close()
         sock = self.h.add_wayland_socket("wayland-1")
         sig = self.h.add_hypr_instance("hypr-wording")
@@ -688,7 +635,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertIn("vm2 is in local mode (no Wayland session", r.stderr)
         self.assertIn("definition left as it was (or: omvm virt vm2 --mode remote)", r.stderr)
         self.assertEqual(self.h.domain_xml("vm2"), before)
-        # As the message says: --mode remote works without a session.
         r = self.h.run_omvm("virt", "vm2", "--mode", "remote")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_remote_xml(self.h.domain_xml("vm2"))
@@ -698,7 +644,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         sig = self.h.add_hypr_instance("hypr-local-flag")
         self.h.write_hyprctl(enabled=True, require_sig=sig)
         env = {"WAYLAND_DISPLAY": "wayland-1", "HYPRLAND_INSTANCE_SIGNATURE": sig, "OMVM_MODE": "remote"}
-        # --local beats OMVM_MODE=remote.
         r = self.h.run_omvm("virt", "lvm", "tahoe-26.4-25E246-v1", "--local", env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_local_xml(self.h.domain_xml("lvm"))
@@ -712,8 +657,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         custom = self.h.base / "custom-wl" / "asahi_icd.aarch64.json"
         custom.parent.mkdir()
         custom.write_text("{}\n")
-        # A custom remote ICD too, unlike the packaged headless default, so the
-        # way back to remote below shows the saved one is used.
         remote = self.h.base / "custom-sb" / "asahi_icd.aarch64.json"
         remote.parent.mkdir()
         remote.write_text("{}\n")
@@ -723,21 +666,17 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         _, _, envs = parse_domain_xml(self.h.domain_xml("macos"))
         self.assertEqual(envs["VK_DRIVER_FILES"], str(custom))
         self.assertEqual(envs["OMVM_REMOTE_VK_DRIVER_FILES"], str(remote))
-        # A plain redefine (no OMVM_LOCAL_ICD now) keeps the VM's own local ICD
-        # and its saved remote one; it is not reset to the packaged Wayland ICD.
         r = self.h.run_omvm("virt", "macos", env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         _, _, envs = parse_domain_xml(self.h.domain_xml("macos"))
         self.assertEqual(envs["VK_DRIVER_FILES"], str(custom))
         self.assertEqual(envs["OMVM_REMOTE_VK_DRIVER_FILES"], str(remote))
-        # Its local ICD gone: the redefine fails closed, definition kept.
         before = self.h.domain_xml("macos")
         custom.unlink()
         r = self.h.run_omvm("virt", "macos", env_extra=env)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"macos is in local mode (no Mesa with Wayland WSI at {custom}", r.stderr)
         self.assertEqual(self.h.domain_xml("macos"), before)
-        # Back to remote: exactly the remote ICD it had (OMVM_VK_ICD unset now).
         r = self.h.run_omvm("virt", "macos", "--mode", "remote", env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_remote_xml(self.h.domain_xml("macos"), icd=remote)
@@ -762,7 +701,7 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
                     log = self.h.virsh_log.read_text().splitlines()
                     self.assertEqual(f"autostart {vm}" in log, keepalive, log)
                     self.assertNotIn(f"autostart --disable {vm}", log)
-                finally:   # a failed `keep` must not leak its timer into `plain`
+                finally:
                     self.h.enabled_units.write_text("")
 
     def test_omvm_mode_remote_turns_autostart_on_only_for_a_keepalive_vm(self):
@@ -791,7 +730,7 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
     def test_redefine_keeps_autostart_on(self):
         r = self.h.run_omvm("virt", "auto", "tahoe-26.4-25E246-v1", "--mode", "remote")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        (self.h.domains_dir / "auto.autostart").write_text("enable\n")   # omvm remote keepalive did this
+        (self.h.domains_dir / "auto.autostart").write_text("enable\n")
         self.h.virsh_log.write_text("")
         r = self.h.run_omvm("virt", "auto")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -817,16 +756,13 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
                 self.assertFalse(any(l.startswith(verb) for l in log), log)
             self.assertEqual(list(vmdir.glob("domain-remote-*.xml")), [])
 
-        # No Wayland socket.
         self.h.write_hyprctl(enabled=False)
         self.h.virsh_log.write_text("")
         check(self.h.run_omvm("mode", "local", "mvm"), "no Wayland session")
-        # A socket, but no screen from hyprctl.
         self.h.add_wayland_socket("wayland-1")
         self.h.virsh_log.write_text("")
         check(self.h.run_omvm("mode", "local", "mvm", env_extra={"WAYLAND_DISPLAY": "wayland-1"}),
               "mvm: screen unknown")
-        # Socket and screen, but no Wayland ICD (and no system one either).
         sig = self.h.add_hypr_instance("hypr-mode-icd")
         self.h.write_hyprctl(enabled=True, require_sig=sig)
         self.h.wayland_icd.unlink()
@@ -834,8 +770,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         check(self.h.run_omvm("mode", "local", "mvm",
                               env_extra={"WAYLAND_DISPLAY": "wayland-1", "HYPRLAND_INSTANCE_SIGNATURE": sig}),
               "no Mesa with Wayland WSI")
-
-    # ---- the screen local mode sizes the guest for (local_screen)
 
     EDP = {"name": "eDP-1", "width": 3024, "height": 1964, "physicalWidth": 302,
            "refreshRate": 120.0, "scale": 2.0}
@@ -852,7 +786,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         return {"WAYLAND_DISPLAY": "wayland-1", "HYPRLAND_INSTANCE_SIGNATURE": sig}
 
     def test_builtin_edp_is_preferred_over_an_external_monitor(self):
-        # The external monitor is listed first; the eDP panel is the one used.
         env = self.local_session("hypr-edp", [self.EXTERNAL, self.EDP])
         r = self.h.run_omvm("virt", "edp", "tahoe-26.4-25E246-v1", env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -863,12 +796,9 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         env = self.local_session("hypr-ext", [self.EXTERNAL, second])
         r = self.h.run_omvm("virt", "ext", "tahoe-26.4-25E246-v1", env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # 3840 * 25.4 / 600 = 162.56 -> 162 PPI.
         self.assert_local_xml(self.h.domain_xml("ext"), res="3840x2160@162", refresh="60")
 
     def test_unknown_physical_width_falls_back_to_110_ppi_times_scale(self):
-        # physicalWidth 0 (a projector, some EDIDs): PPI = floor(110 * scale),
-        # and a fractional refresh rate is rounded.
         mon = {"name": "eDP-1", "width": 2560, "height": 1600, "physicalWidth": 0,
                "refreshRate": 59.951, "scale": 1.5}
         env = self.local_session("hypr-nophys", [mon])
@@ -877,22 +807,18 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assert_local_xml(self.h.domain_xml("nophys"), res="2560x1600@165", refresh="60")
 
     def test_local_resolution_and_refresh_overrides(self):
-        # Both set: no Hyprland is needed at all (hyprctl fails here), which is
-        # what every "screen unknown" message recommends.
         env = self.local_session("hypr-ovr", None)
         over = {"OMVM_LOCAL_RESOLUTION": "2560x1600@200", "OMVM_LOCAL_REFRESH": "90"}
         r = self.h.run_omvm("virt", "ovr", "tahoe-26.4-25E246-v1", "--mode", "local", env_extra={**env, **over})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_local_xml(self.h.domain_xml("ovr"), res="2560x1600@200", refresh="90")
 
-        # `omvm mode local` takes them too.
         r = self.h.run_omvm("virt", "ovr2", "tahoe-26.4-25E246-v1", "--mode", "remote", env_extra=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         r = self.h.run_omvm("mode", "local", "ovr2", env_extra={**env, **over})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assert_local_xml(self.h.domain_xml("ovr2"), res="2560x1600@200", refresh="90")
 
-        # One override alone: the other value still comes from Hyprland.
         self.h.set_monitors([self.EDP], require_sig="hypr-ovr")
         r = self.h.run_omvm("virt", "half1", "tahoe-26.4-25E246-v1",
                             env_extra={**env, "OMVM_LOCAL_REFRESH": "60"})
@@ -921,7 +847,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(msg, r.stderr)
                 self.assertEqual(self.h.domain_xml("badvm"), before)
-                # A new VM asking for local mode with them fails closed too.
                 r = self.h.run_omvm("virt", "badnew", "tahoe-26.4-25E246-v1", "--mode", "local",
                                     env_extra={**env, **over})
                 self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -942,7 +867,6 @@ class DefaultLocalDisplayModeTests(unittest.TestCase):
         self.assertIn("invalid OMVM_MODE='bogus'", r3.stderr)
         self.assertFalse((self.h.images / "vms" / "macos").exists())
 
-        # The same in gui.env, for a new VM.
         cfg = self.h.base / "config" / "omvm" / "gui.env"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text("OMVM_MODE=window\n")
@@ -977,11 +901,9 @@ class HarnessSafetyTests(unittest.TestCase):
                     self.assertEqual(d, str(h.stub_bin), p)
         for tool in ("virsh", "systemctl", "hyprctl", "git", "cp", *hz.DENIED_TOOLS):
             self.assertTrue((h.stub_bin / tool).is_file(), tool)
-        # The command line is the wrapper itself, not `bash bin/omvm`.
         r = h.run_omvm("mode", "nosuchvm")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no libvirt VM 'nosuchvm'", r.stderr)
-        # ... and asked the stub virsh, not a real one.
         self.assertIn("dumpxml --inactive nosuchvm", h.virsh_log.read_text())
 
     def test_short_tmpdir_avoids_a_long_tmpdir(self):
@@ -998,7 +920,6 @@ class HarnessSafetyTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         self.assertFalse(d.startswith(str(deep)), d)
         self.assertLessEqual(len(os.fsencode(d)) + SOCKET_SUFFIX_MAX, SUN_PATH_MAX)
-        # And a socket path that is still too long is a skip, not an error.
         with self.assertRaises(unittest.SkipTest):
             make_unix_socket(deep / ("z" * 40) / "wayland-1")
 

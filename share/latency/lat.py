@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# Pointer-to-photon latency of a local-mode omvm VM.
-# A uinput mouse moves the pointer across the Reims window; the guest's latprobe turns its
-# full-screen window white/black on the mouse-moved event; pixpoll (a persistent
-# wlr-screencopy client) reports the compositor frame that first shows the new colour.
-# Prints: move -> guest event, move -> composited frame (screencopy), and, with
-# --trace FILE (reims-vgpu's REIMS_VGPU_TRACE), the reims stages in between.
-# --no-pixel skips the screencopy poller: continuous screencopy keeps Hyprland busy and
-# delays input and composition itself, so stage timings (--trace) are cleaner without it.
-# usage: lat.py [N] [label] [--trace FILE] [--vm NAME] [--no-pixel]
-# Build the helpers first: share/latency/build.sh (into ~/.cache/omvm-latency).
 import os, sys, time, struct, fcntl, queue, threading, subprocess, statistics, argparse
 ap = argparse.ArgumentParser()
 ap.add_argument("n", nargs="?", type=int, default=30); ap.add_argument("label", nargs="?", default="run")
@@ -32,7 +22,6 @@ os.write(ufd, b"omvm-latency-mouse".ljust(80, b"\0") + struct.pack("<4H", 3, 0x1
 fcntl.ioctl(ufd, 0x5501); time.sleep(1.0)
 def uev(t, c, v): os.write(ufd, struct.pack("<qqHHi", 0, 0, t, c, v))
 def move(dx): uev(2, 0, dx); uev(0, 0, 0)
-# screencopy poller
 pq = queue.Queue()
 pp = subprocess.Popen(["sleep", "100000"] if A.no_pixel else [A.pixpoll, "400", "400"],
                       stdout=subprocess.PIPE, text=True, env=env)
@@ -41,7 +30,6 @@ def preader():
         f = l.split()
         if f[0] != "first": pq.put((int(f[0]), int(f[2])))
 threading.Thread(target=preader, daemon=True).start()
-# guest probe
 gq = queue.Queue()
 gp = subprocess.Popen(["bash", "-c", f"set -a; . ~/.config/omvm/gui.env; set +a; exec omvm ssh {A.vm} bin/latprobe"],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -50,7 +38,7 @@ def greader():
 threading.Thread(target=greader, daemon=True).start()
 while gq.get()[1][0] != "ready": pass
 time.sleep(1.0)
-best = None   # guest wall clock -> host raw ns, from the lowest-RTT ping
+best = None
 for _ in range(40):
     t0 = raw(); gp.stdin.write("p\n"); gp.stdin.flush()
     while True:
@@ -64,7 +52,7 @@ hypr("dispatch hl.dsp.cursor.move({x=300,y=600})"); time.sleep(0.2); move(-3000)
 moves, ev, ph = [], [], []
 for i in range(A.n):
     for dx, want in ((3000, 1), (-3000, 0)):
-        time.sleep(0.25 + (i % 7) * 0.0011 * 7)   # spread over the refresh period
+        time.sleep(0.25 + (i % 7) * 0.0011 * 7)
         while not gq.empty(): gq.get()
         while not pq.empty(): pq.get()
         t0 = raw(); move(dx); moves.append(t0)
@@ -98,7 +86,7 @@ if A.trace:
     for t0, g, p in zip(moves, ev, ph):
         if g is None: continue
         tg = t0 + g * 1e6; tp = t0 + (p if p is not None else g + 60) * 1e6
-        for k in kinds:  # the first of each kind after the guest event and before the frame
+        for k in kinds:
             hit = next((t for t, kk, _ in evs if kk == k and tg <= t <= tp), None)
             if hit: stages.setdefault(k, []).append((hit - t0) / 1e6)
     for k, a in sorted(stages.items(), key=lambda kv: statistics.median(kv[1])):

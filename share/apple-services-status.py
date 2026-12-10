@@ -23,7 +23,6 @@ import sys
 
 APPLE_SERVICES_BOARD = "apple,j314c"
 TIERS = ("basic", "apple-services")
-# Actions the card can run; every other one leaves its button insensitive.
 ACTIONABLE = ("enable", "disable", "enroll", "import")
 
 DEFAULT_PATHS = {
@@ -91,7 +90,6 @@ def helpers_enrolment(vm, omvm, run):
     if "not configured for linux helpers" in text:
         return False, False, ""
     if "linux helpers unavailable" in text:
-        # The helper validated the VM's manifest entry before failing on runtime state.
         return True, False, ""
     return None, None, last_line(err, out) or f"exit {rc}"
 
@@ -115,12 +113,9 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     xml_identity = "identity=on" in xml
     xml_fairplay = "apple-fairplay-pci" in xml
     defined_tier = ("apple-services" if (xml_identity or xml_fairplay) else "basic") if defined else None
-    # cmd_virt's `fresh`: `[ -f "$dir/disk.img" ]`.
     has_disk = is_file(vm_dir / "disk.img")
     cur_tier = next_tier(tier, flag, xml_identity, defined, has_disk)
 
-    # The identity provider, as share/libvirt-domain.py resolves it: the VM's
-    # own VMDIR/identity-provider.json wins over the host-wide one.
     vm_provider = vm_dir / "identity-provider.json"
     host_provider = Path(config_dir) / "omvm" / "apple-services" / "identity-provider.json"
     provider = "vm" if exists(vm_provider) else "host" if exists(host_provider) else None
@@ -137,11 +132,6 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
     sep_service = active("omvm-sep-identity.service")
     uid1_service = active("omvm-uid1-provider.service")
 
-    # Enrolment: the manifest when readable, else `omvm helpers status` (sudo -n).
-    # helpers_ready is that command's answer (True: the VM's helpers are ready),
-    # None when it was not asked (the manifest answered) or could not tell. The
-    # UID1 module itself is checked at runtime (its device and service below);
-    # its path is the root manifest's, not a fixed one.
     enrolled, helpers_ready, enrol_why = False, None, ""
     if exists(p["manifest_json"]):
         parsed = False
@@ -173,7 +163,6 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
 
     on_apple = cur_tier == "apple-services" or defined_tier == "apple-services"
     if not board_ok and on_apple:
-        # Leave the way back to the basic tier open; nothing else.
         action, button, badge, kind = "disable", "Disable SEP", "Apple Services (SEP)", "warning"
         subtitle = f"Unsupported board ({board}): Apple services are J314c-only · disable"
     elif not board_ok:
@@ -211,7 +200,6 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
         else:
             action, button, kind = "enable_blocked", "Enable SEP", "warning"
             subtitle = "Enrolled · inactive: " + ", ".join(missing_runtime)
-    # `omvm tier` only works on a libvirt VM.
     if action in ("enable", "disable") and not defined:
         action, kind = "not_defined", "warning"
         subtitle = f"{vm} is not a libvirt VM yet (omvm virt {vm})"

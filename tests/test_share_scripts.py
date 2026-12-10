@@ -40,7 +40,6 @@ class GuestLoginPlistGuardTests(unittest.TestCase):
                 "base64": 'cat >/dev/null\n',
                 "tee": 'cat >/dev/null\n',
                 "sw_vers": '[ "$1" = -productVersion ] && echo 26.4 || echo 25E246\n',
-                # `sudo -n test -e PLIST` resolves test on PATH: the guest's file system.
                 "test": f'echo "test $*" >> "{log}"\n[ "${{PLIST_EXISTS:-0}}" = 1 ]\n',
             }
             for tool in ("chown", "chmod", "mkdir", "defaults"):
@@ -61,7 +60,6 @@ class GuestLoginPlistGuardTests(unittest.TestCase):
         self.assertIn(f"test -e {mp}/com.apple.SetupAssistant.managed.plist", calls)
         self.assertIn(f"test -e {mp}/testuser/com.apple.SetupAssistant.managed.plist", calls)
         self.assertNotIn("chmod 644", calls)
-        # The keys are still written.
         self.assertIn(f"defaults write {mp}/testuser/com.apple.SetupAssistant.managed SkipCloudSetup -bool true", calls)
 
     def test_existing_managed_plist_is_made_readable(self):
@@ -76,8 +74,6 @@ class BakeSizeFallbackTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         base = self.base = Path(self._td.name)
-        # The scripts find vm-size.py beside their real path: copy them into a
-        # share/ whose vm-size.py reports a fixed host default ("3 5").
         self.share = base / "share"
         self.share.mkdir()
         for s in ("bake-golden.sh", "bake-xcode-dmg.sh"):
@@ -90,8 +86,6 @@ class BakeSizeFallbackTests(unittest.TestCase):
         """))
         self.repo = base / "repo"
         self.log = base / "vm-run.log"
-        # vm-run.sh records the size it was started with, then fails, which
-        # ends either script right there (set -e).
         write_executable(self.repo / "scripts" / "vm-run.sh",
                          f'#!/usr/bin/env bash\necho "CPUS=$CPUS RAM=$RAM" >> "{self.log}"\nexit 1\n')
         self.src = base / "golden-v0"
@@ -112,7 +106,7 @@ class BakeSizeFallbackTests(unittest.TestCase):
             args = [str(self.src), str(self.base / "golden-v2"), str(self.xip)]
         r = subprocess.run(["bash", str(self.share / script), *args], env=env,
                            capture_output=True, text=True, timeout=60)
-        self.assertNotEqual(r.returncode, 0)   # the stub launcher fails on purpose
+        self.assertNotEqual(r.returncode, 0)
         return self.log.read_text().splitlines()[0]
 
     def test_size_defaults_from_vm_size_when_run_alone(self):
@@ -124,7 +118,6 @@ class BakeSizeFallbackTests(unittest.TestCase):
                 self.assertEqual(self.run_bake(script, CPUS="4", RAM="8G"), "CPUS=4 RAM=8G")
 
     def test_a_failing_vm_size_stops_with_a_message(self):
-        # vm-size.py fails, or prints nothing: a clear error, and no guest starts.
         for body in ("import sys\nsys.exit(1)\n", "pass\n", "print('x y')\n"):
             (self.share / "vm-size.py").write_text(body)
             for script in ("bake-golden.sh", "bake-xcode-dmg.sh"):
@@ -167,9 +160,6 @@ class ReadmeKernelRecipeTests(unittest.TestCase):
     the m1n1 pin backs up once and adds one block; and the docs match what
     omvm checks."""
 
-    # The lines the recipe edits, as omarchy-pkgs 0d01c62212's
-    # pkgbuilds/linux-aurora/PKGBUILD has them (headers package included,
-    # whose linux-asahi-headers lines must stay).
     PKGBUILD = textwrap.dedent("""\
         # Based on the asahi-alarm linux-asahi package by Jos Dehaes and Matthias Kurz.
         _aurorarel=16
@@ -265,8 +255,6 @@ class ReadmeKernelRecipeTests(unittest.TestCase):
         self.assertIn("pkgbase=linux-aurora-vmapple\n", out)
         lines = installed.splitlines()
         self.assertEqual(len(lines), 2, installed)
-        # The kernel package by its full path: not its .sig, the -debug package
-        # or anything else a glob would pick up.
         self.assertRegex(lines[0], r"^pacman -U /\S+/omarchy-pkgs-vmapple/pkgbuilds/linux-aurora/"
                          + self.PKG.replace(".", r"\.") + "$")
         self.assertEqual(lines[1], "omarchy-apple-silicon-boot-check")
@@ -362,7 +350,7 @@ class ReadmeKernelRecipeTests(unittest.TestCase):
         r, conf, bak = self.run_pin(backup="OLDER=1\n")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual((conf, bak), ("ORIG=1\n", "OLDER=1\n"))
-        r, conf, bak = self.run_pin(original=None)   # the backup fails
+        r, conf, bak = self.run_pin(original=None)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual((conf, bak), (None, None))
 

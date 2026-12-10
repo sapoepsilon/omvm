@@ -53,7 +53,6 @@ HEADER_PREFIXES = ("diff --git ", "index ", "--- ", "+++ ", "old mode ", "new mo
 V1_B64 = ("YnBsaXN0MDDTAQIDBAUGXxAZRGF0YVJlcHJlc2VudGF0aW9uVmVyc2lvbl8QD1BsYXRmb3Jt"
           "VmVyc2lvbl8QEk1pbmltdW1TdXBwb3J0ZWRPUxABEAKjBwgIEA0QAAgPKz1SVFZaXAAAAAAA"
           "AAEBAAAAAAAAAAkAAAAAAAAAAAAAAAAAAABe")
-# A caller descriptor that differs from the Tahoe default (version 2).
 V2_B64 = base64.b64encode(plistlib.dumps({"DataRepresentationVersion": 2, "PlatformVersion": 2},
                                          fmt=plistlib.FMT_BINARY)).decode()
 
@@ -147,9 +146,7 @@ class PatchShapeTest(unittest.TestCase):
         files = patch_files()[1]
         restore = "\n".join(files["images/host/macos-restore.sh"])
         provision = "\n".join(files["scripts/provision-on-macos.sh"])
-        # The version-1 default is kept: the constant is set for Tahoe unless opted out.
         self.assertIn('+    restore_env+=("MACOSVM_HWMODEL_B64=$HWMODEL_V1_B64")', restore)
-        # The added hint, not the removed comment that also names the error.
         self.assertRegex(restore, r'(?m)^\+ +echo "hint: if VZ reported \\"VZErrorDomain -9 ')
         self.assertIn("apple-vendor-cap=on", restore)
         for text in (restore, provision):
@@ -265,7 +262,6 @@ MOCKS = {
     "sw_vers": 'echo "ProductVersion: 26.0"\n',
     "strings": 'echo mBoot-1.2.3\n',
     "curl": 'echo "mock curl must not be called" >&2; exit 99\n',
-    # Pretend the IPSW is the pinned one; MANIFEST hashes are not checked here.
     "shasum": 'if [ "$2" = 1 ]; then echo "$MOCK_IPSW_SHA1  $3"; else for f in "${@:3}"; do echo "0  $f"; done; fi\n',
     "git": 'case " $* " in *" rev-parse "*) echo 0000000000000000000000000000000000000000;; esac\n',
     "macosvm": r'''
@@ -300,7 +296,6 @@ class PatchedScriptsTest(unittest.TestCase):
         tree = Path(os.environ["OMVM_UPSTREAM_GUEST_TREE"])
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         base = manifest["upstream"]["base_commit"]
-        # The variable was set on purpose: a wrong tree fails instead of skipping.
         r = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"],
                            capture_output=True, text=True)
         if r.returncode != 0:
@@ -321,7 +316,6 @@ class PatchedScriptsTest(unittest.TestCase):
             if got != f["reconstructed_sha256"]:
                 raise AssertionError(f"{f['path']}: {got}")
         shutil.copy2(EXTRACT, cls.repo / "scripts" / "extract-aux.py")
-        # The only absolute path a mock cannot shadow: Apple's firmware.
         restore = cls.repo / "images/host/macos-restore.sh"
         cls.booter = cls.tmp / "AVPBooter.vmapple2.bin"
         cls.booter.write_bytes(b"booter")
@@ -379,7 +373,6 @@ class PatchedScriptsTest(unittest.TestCase):
         self.assert_restored(self.restore(MACOSVM_HWMODEL_B64=""), V1_B64, "version-1 descriptor")
 
     def test_empty_override_with_factory_is_unset(self):
-        # An inherited empty value must not reach macosvm as MACOSVM_HWMODEL_B64="".
         r = self.restore(MACOSVM_HWMODEL_B64="", MACOSVM_FACTORY_HWMODEL="1")
         self.assert_restored(r, "<unset>", "restore-image factory descriptor")
 
@@ -393,7 +386,6 @@ class PatchedScriptsTest(unittest.TestCase):
                              "restore-image factory descriptor", "ventura")
 
     def test_caller_override_passed_through(self):
-        # V2_B64 differs from the Tahoe default, so ignoring the caller would show.
         self.assertNotEqual(V2_B64, V1_B64)
         r = self.restore(MACOSVM_HWMODEL_B64=V2_B64)
         self.assert_restored(r, V2_B64, "caller-supplied MACOSVM_HWMODEL_B64 descriptor")
@@ -421,7 +413,6 @@ class PatchedScriptsTest(unittest.TestCase):
     def assert_failure_hint(self, r, label):
         self.assertEqual(r.returncode, 1)
         self.assertIn("mock-vz: restore failed", r.stderr)
-        # The script's own hint; the mock never prints "VZErrorDomain".
         self.assertIn('hint: if VZ reported "VZErrorDomain -9', r.stderr)
         self.assertIn(f"restore the {label}; rerun without MACOSVM_FACTORY_HWMODEL", r.stderr)
         self.assertIn("no fallback", r.stderr)

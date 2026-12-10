@@ -52,9 +52,6 @@ OTHER_BOARDS = {
     "14-inch M1 Pro": b"apple,j314s\0apple,t6000\0apple,arm-platform\0",
     "name prefix": b"apple,j314cx\0apple,t6001\0apple,arm-platform\0",
     "name suffix": b"xapple,j314c\0apple,t6001\0",
-    # Whitespace inside an entry: compatible entries are exact NUL-separated
-    # strings (share/apple-helpers.py's require_supported_board compares them
-    # so), not words; the Bash gates must refuse these too.
     "trailing newline": b"apple,j314c\n",
     "trailing space": b"apple,j314c \0apple,t6001\0",
     "leading space": b" apple,j314c\0apple,t6001\0",
@@ -107,7 +104,6 @@ class OmvmBoardGateTests(unittest.TestCase):
         r = self.gate(hz.J314C)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("PASSED", r.stdout)
-        # Trailing NUL or not, J314c anywhere in the list.
         self.assertIn("PASSED", self.gate(b"apple,j314c").stdout)
 
     def test_other_boards_prefix_suffix_and_empty_fail_closed(self):
@@ -119,8 +115,6 @@ class OmvmBoardGateTests(unittest.TestCase):
                 self.assertIn("vm1: the apple-services tier", r.stderr)
                 self.assertIn(GATE_MSG, r.stderr)
                 self.assertIn("--tier basic", r.stderr)
-                # The board named is the first entry (command substitution
-                # drops a trailing newline).
                 first = data.split(b"\0")[0].decode().rstrip("\n")
                 self.assertIn(f"({first or 'unknown, no device tree'})", r.stderr)
 
@@ -128,7 +122,7 @@ class OmvmBoardGateTests(unittest.TestCase):
         r = self.gate(None)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("unknown, no device tree", r.stderr)
-        if os.geteuid() != 0:   # root reads a 000 file anyway
+        if os.geteuid() != 0:
             r = self.gate(hz.J314C, mode=0)
             self.assertNotEqual(r.returncode, 0)
             self.assertNotIn("PASSED", r.stdout)
@@ -211,11 +205,9 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertTrue((h.vmdir("vm1") / "apple_services").exists())
         self.assertIn("<tier>apple-services</tier>", h.domain_xml("vm1"))
         self.assertIn("identity=on", h.domain_xml("vm1"))
-        # A plain redefine keeps the VM's own tier, whatever OMVM_TIER says.
         r = h.run("virt", "vm1", OMVM_TIER="basic")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("<tier>apple-services</tier>", h.domain_xml("vm1"))
-        # --no-experimental-apple-services / --tier basic turn it off.
         for args in (("--no-experimental-apple-services",), ("--tier", "basic")):
             with self.subTest(args=args):
                 (h.vmdir("vm1") / "apple_services").touch()
@@ -247,7 +239,6 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertIn("kept its experimental Apple services", r.stdout)
         self.assertTrue((h.vmdir("legacy") / "apple_services").exists())
         self.assertIn("<tier>apple-services</tier>", h.domain_xml("legacy"))
-        # An existing basic definition stays basic under OMVM_TIER=apple-services.
         self.existing_vm(h, "plain")
         r = h.run("virt", "plain", OMVM_TIER="apple-services")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -262,12 +253,10 @@ class OmvmCommandGateTests(unittest.TestCase):
                 r = h.run("setup", *args, **env)
                 self.assert_gated(r, h)
                 self.assertNotIn("no restored bundle", r.stderr)
-        # On J314c the gate lets it through to the next check.
         h2 = self.sub("j314c", hz.J314C)
         r = h2.run("setup", "--tier", "apple-services")
         self.assertNotIn(GATE_MSG, r.stderr)
         self.assertIn("no restored bundle", r.stderr)
-        # --tier basic never consults the board.
         r = h.run("setup", "--tier", "basic")
         self.assertNotIn(GATE_MSG, r.stderr)
         self.assertIn("no restored bundle", r.stderr)
@@ -286,23 +275,19 @@ class OmvmCommandGateTests(unittest.TestCase):
         r = run_bash(h.base, probe, {"OMVM_TEST_DT_COMPAT": str(h.dt)})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(GATE_MSG, r.stderr)
-        # A legacy (v1) bundle needs no identity QEMU: no gate, nothing set.
         h1 = self.v2_env(hz.J413, version=1)
         r = run_bash(h1.base, f'v2_setup_env {hz.q(h1.bundle)} apple-services && echo "RETURNED ${{QEMU_BIN:-none}}"',
                      {"OMVM_TEST_DT_COMPAT": str(h1.dt)})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("RETURNED none", r.stdout)
-        # ... but it says the tier is not applied (as `omvm gui` does).
         self.assertIn("legacy (v1) restore: it runs in the basic tier", r.stdout)
         r = run_bash(h1.base, f'v2_setup_env {hz.q(h1.bundle)} basic', {"OMVM_TEST_DT_COMPAT": str(h1.dt)})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("legacy (v1) restore", r.stdout)
-        # OMVM_TIER=apple-services resolved inside v2_setup_env is gated too.
         r = run_bash(h.base, f'v2_setup_env {hz.q(h.bundle)} && echo RETURNED',
                      {"OMVM_TEST_DT_COMPAT": str(h.dt), "OMVM_TIER": "apple-services"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(GATE_MSG, r.stderr)
-        # On J314c it goes on to the identity QEMU check.
         hj = self.v2_env(hz.J314C)
         r = run_bash(hj.base, f'v2_setup_env {hz.q(hj.bundle)} apple-services',
                      {"OMVM_TEST_DT_COMPAT": str(hj.dt), "OMVM_APPLE_QEMU": str(hj.base / "missing-q")})
@@ -344,12 +329,8 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertNotIn("systemctl --user stop", h.calls())
         self.assertFalse((h.vmdir("vm1") / "apple_services").exists())
         self.assertEqual(h.state("vm1"), "running")
-        # `omvm tier`'s own gate, not only the one inside its `omvm virt
-        # --check` preflight: refused at once (no preflight message), ...
         self.assertNotIn("cannot be redefined", r.stderr)
         self.assertNotIn("virt vm1 --tier", h.calls())
-        # ... and before the "already in that tier" no-op, so even a VM that
-        # is already in the tier is refused here, not reported as fine.
         self.existing_vm(h, "inside", ",identity=on", flag=True)
         h.set_state("inside", "running")
         r = h.run("tier", "inside", "apple-services")
@@ -361,8 +342,6 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertIn("usage: omvm tier NAME basic|apple-services", r.stderr)
 
     def test_tier_basic_works_on_another_board(self):
-        # The way back out of the tier needs no board: a running identity=on
-        # VM on an M2 is shut down, redefined basic and started again.
         h = self.env()
         self.existing_vm(h, "legacy", ",identity=on", flag=True)
         h.set_state("legacy", "running")
@@ -375,8 +354,6 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertIn("virsh start legacy", h.calls())
 
     def test_virt_gate_comes_before_any_other_check(self):
-        # The early gate in `omvm virt`: before the image is even looked up
-        # (the later, per-VM gate alone would say "no such image" first).
         h = self.env()
         for args in (("--tier", "apple-services"), ("--experimental-apple-services",)):
             with self.subTest(args=args):
@@ -399,12 +376,10 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.existing_vm(h, "legacy", ",identity=on")
         r = h.run("start", "legacy")
         self.assert_gated(r, h, "legacy")
-        # A basic domain starts on any board.
         self.existing_vm(h, "plain")
         r = h.run("start", "plain")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("virsh start plain", h.calls())
-        # And the identity domain starts on J314c.
         hj = self.sub("j", hz.J314C)
         self.existing_vm(hj, "legacy", ",identity=on")
         r = hj.run("start", "legacy")
@@ -420,12 +395,10 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(GATE_MSG, r.stderr)
         self.assertNotIn("virsh start", h.calls())
-        # Gated before the stop: the guest and its watchdog are untouched.
         self.assertEqual(h.state("legacy"), "running")
         self.assertNotIn("virsh shutdown", h.calls())
         self.assertNotIn("systemctl --user stop", h.calls())
         self.assertIn("omvm-vm@legacy.timer", h.units("active"))
-        # The flag file alone gates it the same way.
         self.existing_vm(h, "flagged", flag=True)
         h.set_state("flagged", "running")
         r = h.run("restart", "flagged")
@@ -434,7 +407,6 @@ class OmvmCommandGateTests(unittest.TestCase):
         self.assertNotIn("virsh shutdown", h.calls())
 
     def test_start_of_a_flagged_domain_is_gated(self):
-        # The flag file alone (a definition that lost identity=on) is enough.
         h = self.env()
         self.existing_vm(h, "flagged", flag=True)
         r = h.run("start", "flagged")
@@ -459,7 +431,7 @@ class OmvmCommandGateTests(unittest.TestCase):
         for m in ("local", "remote"):
             with self.subTest(mode=m):
                 r = h.run("mode", m, "legacy")
-                if "already in" in r.stdout:   # the fake domain's own mode: nothing to do
+                if "already in" in r.stdout:
                     self.assertEqual(r.returncode, 0, r.stderr)
                     continue
                 gated += 1
@@ -498,15 +470,12 @@ class StreamHostWatchdogGateTests(unittest.TestCase):
             src = (SHARE / "stream-host.sh").read_text()
             self.assertEqual(src.count(self.DISPATCH), 1)
             head, sep, tail = src.partition(self.DISPATCH)
-            # Only where the device tree lives changes: the script's own
-            # matcher reads the test's file.
             override = ('dt_compatible_file() { [ -r "${OMVM_TEST_DT_COMPAT:-}" ] || return 1; '
                         'echo "$OMVM_TEST_DT_COMPAT"; }\n')
             script = base / "stream-host-under-test.sh"
             hz.write_executable(script, head + "\n" + override + sep + tail)
             for f in ("libvirt-mode.py",):
                 (base / f).symlink_to(SHARE / f)
-            # The watchdog's virtqemud probe: one is "running"; linger is on.
             extra = base / "extra-bin"
             hz.write_executable(extra / "pgrep", "#!/usr/bin/env bash\nexit 0\n")
             hz.write_executable(extra / "loginctl", "#!/usr/bin/env bash\necho yes\n")
@@ -531,8 +500,6 @@ class StreamHostWatchdogGateTests(unittest.TestCase):
                     self.assertEqual(auto, "disable")
 
     def test_the_watchdogs_own_board_matcher_fails_closed(self):
-        # The script has its own copy of the matcher: every non-J314c board,
-        # prefix, suffix and whitespace variant included, is refused.
         for label, data in OTHER_BOARDS.items():
             with self.subTest(board=label):
                 r, calls, state, _, _ = self.run_stream(data, "legacy")
@@ -542,9 +509,6 @@ class StreamHostWatchdogGateTests(unittest.TestCase):
                 self.assertEqual(state, "shut off")
 
     def test_autostarted_domain_off_j314c_loses_autostart(self):
-        # libvirt autostart booted it before the watchdog ran: the watchdog
-        # never counts it as fine, turns autostart off, and says so; it does
-        # not kill the guest.
         r, calls, state, auto, _ = self.run_stream(hz.J413, "legacy", state="running", autostart="enable")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(GATE_MSG, r.stderr)
@@ -564,7 +528,6 @@ class StreamHostWatchdogGateTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(state, "running")
                 self.assertEqual(auto, "enable")
-        # Already running on J314c: nothing to do.
         r, calls, state, _, _ = self.run_stream(hz.J314C, "legacy", state="running")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("virsh start", calls)
@@ -579,7 +542,6 @@ class StreamHostWatchdogGateTests(unittest.TestCase):
                 self.assertEqual(auto, "disable")
                 self.assertNotIn(f"omvm-vm@{vm}.timer", enabled)
                 self.assertNotIn("virsh start", calls)
-        # A basic VM, and an apple-services one on J314c, get both.
         for board, vm in ((hz.J413, "plain"), (hz.J314C, "legacy")):
             with self.subTest(vm=vm):
                 r, calls, state, auto, enabled = self.run_stream(board, vm, verb="keepalive")
@@ -615,8 +577,6 @@ class LibvirtHookGateTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
         r = self.hook(hz.J413, "vm1", plain)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # Only prepare gates: a domain that is already going is not stopped by
-        # the later events.
         with tempfile.TemporaryDirectory() as td:
             h = hz.OmvmEnv(Path(td), board=hz.J413)
             r = subprocess.run([str(h.omvm), "virt-hook", "vm1", "started", "begin", "-"], input=identity,

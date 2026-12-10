@@ -25,7 +25,6 @@ from unittest.mock import patch
 
 TEST_TMP='/run' if os.geteuid()==0 else None
 SRC=Path(__file__).resolve().parents[1]/'share/apple-helpers.py'
-# The diagnostic build the multi-client provenance pins: what an operator stages.
 MULTI_CLIENT=Path(__file__).resolve().parents[1]/'contrib/apple-services/patches/standalone-fairplay/multi-client-provenance.json'
 PINNED_DIAGNOSTIC=json.loads(MULTI_CLIENT.read_text(encoding='utf-8'))['artifacts']['omvm-uid1-diagnostic']['sha256']
 spec=importlib.util.spec_from_file_location('helpers',SRC)
@@ -178,10 +177,6 @@ class GateTests(unittest.TestCase):
             return starts[0]
 
     def test_guest_lock_wait_outlasts_a_slow_first_start(self):
-        # The gate holding guest.lock waits for the clock, `systemctl start` and
-        # the helpers' readiness; a second VM's gate must outwait all three as
-        # the gate really runs them: wait_for_clock() and ready() with their
-        # defaults, `systemctl start` with the timeout the one-VM gate passes.
         clock=inspect.signature(h.wait_for_clock).parameters['timeout'].default
         ready_wait=inspect.signature(h.ready).parameters['wait'].default
         start=self.one_vm_start()
@@ -195,10 +190,6 @@ class GateTests(unittest.TestCase):
         locked.assert_called_once_with(Path(d)/'guest.lock',timeout=h.GUEST_LOCK_WAIT)
 
     def test_wait_for_clock_waits_exactly_clock_wait_by_default(self):
-        # Behaviour, not the signature: with the clock never synchronized, the
-        # default call asks once at CLOCK_WAIT-1 s (1 s left), sleeps, and gives
-        # up at CLOCK_WAIT. A longer default would ask again (the fake clock runs
-        # out); a shorter one would give up before asking.
         t=h.CLOCK_WAIT
         with patch.object(h,'command',return_value=b'no\n') as command, \
              patch.object(h.time,'monotonic',side_effect=[0,t-1,t-1,t]), \
@@ -312,7 +303,6 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaises(h.Failure) as failure:h.validate(cfg)
             self.assertEqual(str(failure.exception),'two-VM mode requires distinct enrolled identifiers')
             command.assert_not_called()
-            # Legacy manifests retain their existing one-at-a-time behavior.
             cfg.pop('max_active_vms');h.validate(cfg)
 
     def test_unified_kernel_auto_and_dynamic_module_hash_are_accepted(self):
@@ -377,10 +367,6 @@ class ManifestTests(unittest.TestCase):
                         h.validate(cfg)
 
     def test_unknown_boot_mode_is_an_invalid_boot_artifact_not_native_dt(self):
-        # Only {'mode': 'native-dt'} (or no boot record) selects the native
-        # device tree; any other dict is a legacy boot artifact record, so a
-        # bogus mode fails as an invalid record even with the AES node live,
-        # and the device tree is never consulted for it.
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             root = Path(d)
             dt = root / 'proc/device-tree'
@@ -416,7 +402,6 @@ class ManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(h.Failure, 'invalid artifact record'):
                     h.validate(cfg)
                 dt_check.assert_not_called()
-                # The same manifest with the native-dt mode validates.
                 cfg['provider']['boot'] = {'mode': 'native-dt'}
                 h.validate(cfg)
                 dt_check.assert_called()
@@ -442,7 +427,6 @@ class ManifestTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(h.Failure, 'missing update_m1n1 artifact and live device tree'):
                             h.validate(cfg)
-                # The boot artifact itself is always checked.
                 self.assertIn(cfg['provider']['boot'], [c.args[0] for c in artifact.call_args_list])
 
     def test_legacy_boot_with_update_m1n1_needs_no_native_node(self):
@@ -469,7 +453,6 @@ class ManifestTests(unittest.TestCase):
                     records = [c.args[0] for c in artifact.call_args_list]
                     self.assertIn(cfg['provider']['update_m1n1'], records)
                     self.assertNotIn({'mode': 'native-dt'}, records)
-                    # A bad update_m1n1 pin still fails there.
                     bad = cfg['provider']['update_m1n1']
                     artifact.side_effect = (lambda record, limit=None:
                                             (_ for _ in ()).throw(h.Failure('artifact digest mismatch'))
@@ -501,7 +484,6 @@ class ManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(h.Failure, 'invalid provider fields'):
                     h.validate(cfg)
                 artifact.assert_not_called()
-        # Both optional fields may go.
         with self.manifest() as (cfg, contents, artifact, command), \
              patch.object(h, 'native_aes_dt_present', return_value=True):
             cfg['provider'].pop('boot'); cfg['provider'].pop('update_m1n1')
@@ -582,16 +564,13 @@ class NativeAesNodeTests(unittest.TestCase):
 
     def test_board_without_any_status_is_present(self):
         self.assertIs(self.check(board='dir'), True)
-        # Device-tree nodes without a status file do not change that.
         self.assertIs(self.check(board='dir', dt_nodes=[('soc/crypto@39b060000', None)]), True)
 
     def test_board_status_file_fallback(self):
         self.assertIs(self.check(board='dir', board_status={'own': b'okay\0'}), True)
         self.assertIs(self.check(board='dir', board_status={'own': b'disabled\0'}), False)
-        # of_node/status wins over the board's own status.
         self.assertIs(self.check(board='dir', board_status={'of_node': b'disabled\0', 'own': b'okay\0'}), False)
         self.assertIs(self.check(board='dir', board_status={'of_node': b'okay\0', 'own': b'disabled\0'}), True)
-        # A board status settles it: the device-tree nodes are not consulted.
         self.assertIs(self.check(board='dir', board_status={'own': b'disabled\0'},
                                  dt_nodes=[('soc/crypto@39b060000', b'okay\0')]), False)
 
@@ -599,7 +578,6 @@ class NativeAesNodeTests(unittest.TestCase):
         for status, expected in ((b'okay\0', True), (b'disabled\0', False), (b'fail\0', False)):
             with self.subTest(status=status):
                 self.assertIs(self.check(board='dir', dt_nodes=[('soc/crypto@39b060000', status)]), expected)
-        # Any okay node of several is enough.
         self.assertIs(self.check(board='dir', dt_nodes=[('soc/crypto@39b060000', b'disabled\0'),
                                                         ('crypto@39b060000', b'okay\0')]), True)
 
@@ -736,7 +714,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
     def test_other_boards_are_refused_before_anything_is_loaded(self):
         for compatible in (
             b'apple,j314s\0apple,t6000\0', b'apple,j316c\0apple,t6001\0', b'apple,j413\0apple,t8112\0',
-            # Near misses: only the exact compatible string counts.
             b'apple,j314c-foo\0apple,t6001\0', b'apple,j314cx\0', b'xapple,j314c\0', b'apple,j314\0',
             b'Apple,J314c\0', b'apple,j314c \0', b'apple,t6001\0apple,j314c-foo\0', b'apple,j314c\n',
             b'', b'\0', None,
@@ -747,7 +724,7 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                      patch.object(h, 'sha256_file', side_effect=AssertionError('module read')):
                     with self.assertRaisesRegex(h.Failure, '(?s)unsupported board.*J314c'):
                         h.ensure_provider(cfg)
-                    self.assertEqual(calls, [])   # no modinfo, insmod or objcopy
+                    self.assertEqual(calls, [])
                     self.assertEqual(kexec_disable.read_text(), '0\n')
                     self.assertFalse((self.module_sysfs / 'notes').exists())
                     init_prov.assert_not_called()
@@ -777,7 +754,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
         self.skipTest('no directory with trusted, non-writable ancestors for the real secure_file')
 
     def test_only_root_is_trusted_by_default(self):
-        # The unpatched module: tests widen TRUSTED_UIDS only inside patch blocks.
         self.assertEqual(h.TRUSTED_UIDS, frozenset({0}))
 
     def test_ensure_provider_and_check_validate_after_the_board_gate(self):
@@ -796,8 +772,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                     h.check(cfg)
 
     def test_real_secure_file_pins_the_manifest_module(self):
-        # The fixtures inherit the umask; group-writable ones (umask 002) would
-        # be refused by the real secure_file for reasons this test is not about.
         self.addCleanup(os.umask, os.umask(0o022))
         base = self.trusted_base()
         with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d:
@@ -816,7 +790,7 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 with self.subTest(label), tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d2:
                     with self.provider_env(Path(d2), real_secure_file=True) as (cfg, ko, calls, init_prov, kexec_disable):
                         tamper(ko)
-                        if error is None:   # O_NOFOLLOW: the kernel refuses the symlink (ELOOP)
+                        if error is None:
                             with self.assertRaises(OSError):
                                 h.ensure_provider(cfg)
                         else:
@@ -825,7 +799,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                         self.assertEqual(calls, [])
                         self.assertEqual(kexec_disable.read_text(), '0\n')
                         init_prov.assert_not_called()
-            # Ancestors, path shape and the size limit, on the real secure_file.
             with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d4, \
                  patch.object(h, 'TRUSTED_UIDS', frozenset({0, os.getuid()})):
                 root = Path(d4)
@@ -846,7 +819,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                                 h.secure_file(f)
                         finally:
                             (root / 'sub').chmod(0o755)
-            # The owner check is live: with only root trusted, this user's files are refused.
             if os.geteuid() != 0:
                 with tempfile.TemporaryDirectory(dir=base, prefix='omvm-secure-') as d3:
                     with self.provider_env(Path(d3), real_secure_file=True) as (cfg, ko, calls, _i, _k), \
@@ -928,14 +900,13 @@ class ProviderRuntimeContractTests(unittest.TestCase):
     def test_already_loaded_matching_provider_is_reused_without_insmod(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             with self.provider_env(Path(d), loaded=True) as (cfg, ko, calls, init_prov, kexec_disable):
-                # An already-mapped AES IRQ is expected once the provider runs.
                 (self.sys_irq / '11').mkdir()
                 (self.sys_irq / '11/hwirq').write_text(f'{0x1045d}\n')
                 h.ensure_provider(cfg)
                 self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls), calls)
                 self.assertIn(['/usr/bin/objcopy', '--dump-section', '.note.gnu.build-id=/dev/stdout',
                                str(ko), '/dev/null'], calls)
-                self.assertEqual(kexec_disable.read_text(), '0\n')   # only written before an insmod
+                self.assertEqual(kexec_disable.read_text(), '0\n')
                 init_prov.assert_called_once_with(cfg)
 
     def test_already_loaded_with_unexpected_aes_owner_fails(self):
@@ -957,7 +928,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                 self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
                 init_prov.assert_not_called()
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
-            # An empty pinned note never matches, even an empty loaded one.
             with self.provider_env(Path(d), loaded=True, loaded_note=b'', pinned_note=b'') as (cfg, _ko, _c, init_prov, _kd):
                 with self.assertRaisesRegex(h.Failure, 'manifest-pinned'):
                     h.ensure_provider(cfg)
@@ -990,7 +960,6 @@ class ProviderRuntimeContractTests(unittest.TestCase):
                     self.assertFalse(any(c[0] == '/usr/bin/insmod' for c in calls))
                     self.assertEqual(kexec_disable.read_text(), '0\n')
                     init_prov.assert_not_called()
-        # Neighbouring IRQ numbers are not the AES one.
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             with self.provider_env(Path(d), hwirqs=(0x1045c, 0x1045e)) as (cfg, _ko, calls, init_prov, _kd):
                 h.ensure_provider(cfg)
@@ -1507,8 +1476,6 @@ class ClockGateTests(unittest.TestCase):
 
 class FilesAndSocketsTests(unittest.TestCase):
     def test_writable_ancestor_and_symlink_are_refused(self):
-        # Root-private file under a world-writable ancestor is still not an
-        # approved privileged executable/config location.
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             writable=Path(d)/'writable';writable.mkdir();writable.chmod(0o777)
             p=writable/'config';p.write_bytes(b'{}')
@@ -1589,8 +1556,6 @@ class HookTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output([str(hook),'unmanaged','stopped','end'],input=b''),b'')
 
     def test_cli_started_binding_precedes_preserved_managed_followups(self):
-        # Execute only the real virt-hook case arm with fake commands, not the
-        # CLI's host initialization or an installed privileged helper.
         source=(SRC.parent.parent/'bin/omvm').read_text()
         case=source.split('\nvirt-hook) shift\n',1)[1].split('\nssh) shift;',1)[0]
         for managed,fail in [(True,False),(False,False),(True,True)]:
@@ -1607,7 +1572,6 @@ class HookTests(unittest.TestCase):
                 functions='\n'.join(name+'() { echo '+value+' >> "$TRACE"; }' for name,value in
                                     [('clip_start','clip'),('follow_start','follow'),('governor_start','governor'),
                                      ('clip_stop','clip-stop'),('governor_stop','governor-stop')])
-                # The real name check, which the case arm runs first.
                 functions+='\n'+next(l for l in source.splitlines() if l.startswith('valid_name() {'))
                 script.write_text('#!/bin/bash\nset -euo pipefail\n'+functions+'\ncase "$1" in\nvirt-hook) shift\n'+
                                   case.replace('/usr/local/libexec/omvm-apple-helpers',shlex.quote(str(helper)))+'\nesac\n')
@@ -1626,7 +1590,6 @@ class ProcessIdentityTests(unittest.TestCase):
               b'-uuid\0'+fake_uuid('one').encode()+b'\0')
         properties=b'-machine\0uuid=1234,aux-ram-share=on,identity=on\0'
         for argv in (base+properties, properties+base):
-            # The executable stays first even when options precede the type.
             if argv.startswith(properties):
                 argv=base.split(b'\0',1)[0]+b'\0'+properties+base.split(b'\0',1)[1]
             with self.subTest(order=argv.startswith(base)),patch.object(Path,'read_bytes',return_value=argv), \

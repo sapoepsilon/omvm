@@ -1,22 +1,5 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Build an iOS app in the macOS guest, sign it, install it on the passed-through
-# iPhone and launch it. Runs IN the guest (omvm ssh macos ...). See docs/xcode-device.md.
-#
-#   ios-run-on-device.sh PROJECT.xcodeproj SCHEME [DEVICE]
-#
-# DEVICE defaults to the first connected physical iOS device (devicectl).
-# Signing, first that works:
-#   1. Xcode automatic signing (xcodebuild -allowProvisioningUpdates). With
-#      ASC_KEY_PATH/ASC_KEY_ID/ASC_ISSUER_ID set it passes an App Store Connect API
-#      key, so Xcode can create the certificate/profile and register the device
-#      without an Apple Account sign-in (impossible in this VM: no anisette).
-#   2. Unsigned build + codesign with a local "Apple Development" identity and a
-#      matching provisioning profile in ~/Library/Developer/Xcode/UserData/
-#      Provisioning Profiles (an explicit one for the bundle id, else the team
-#      wildcard "iOS Team Provisioning Profile: *").
-# TEAM (default: from the profile) and LOGIN_PW (keychain unlock, default "password")
-# can be overridden in the environment.
 set -euo pipefail
 
 proj=${1:?usage: ios-run-on-device.sh PROJECT.xcodeproj SCHEME [DEVICE]}
@@ -64,8 +47,6 @@ else
     || { tail -20 "$tmp/unsigned.log"; exit 1; }
   app=$(ls -d "$dd"/Build/Products/Debug-iphoneos/*.app | head -1)
   bid=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
-  # pick a profile: explicit app id first, then the team wildcard; must list $dev
-  # and contain a certificate we hold the private key for
   ids=$(security find-identity -p codesigning | awk '/Apple Development/ {print $2}')
   [ -n "$ids" ] || { echo "no 'Apple Development' identity in the keychain (import the .p12 first)" >&2; exit 1; }
   best=""; best_rank=9; sign_id=""

@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# After the macOS step: mount VMXFER (exFAT, read-only), verify, unpack the
-# restore bundle sparsely into ~/vm-artifacts, stage AVPBooter and Xcode.dmg,
-# and write ~/Work/macos-vm/vm.env (AVPBOOTER, GFX=none, ...).
 set -euo pipefail
 
 BUNDLE=tahoe-26.4-25E246-restore
@@ -11,8 +8,6 @@ ENVF="${OMVM_ENVF:-$ART/vm.env}"
 MNT="${MNT:-/mnt/vmxfer}"
 
 die() { echo "error: $*" >&2; exit 1; }
-# MNT may already hold VMXFER, mounted read-only by omarchy-macos-vm-vmxfer.service
-# (root, at boot): then nothing here needs sudo, and the mount is left as it was.
 if ! mountpoint -q "$MNT"; then
     dev="$(lsblk -rno PATH,LABEL | awk '$2=="VMXFER"{print $1; exit}')"
     test -n "$dev" || die "no partition labelled VMXFER found"

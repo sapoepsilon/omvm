@@ -27,8 +27,6 @@ name, vmdir, qemu, fw, ecid, ssh_port = sys.argv[1:7]
 if len(sys.argv) > 8:
     cpus, ram = sys.argv[7], sys.argv[8]
 else:
-    # No size given: the same host-derived default `omvm virt` uses (vm-size.py
-    # explains it), never a fixed size that only a large host can afford.
     import importlib.util
     _spec = importlib.util.spec_from_file_location(
         "omvm_vm_size", os.path.join(os.path.dirname(os.path.abspath(__file__)), "vm-size.py"))
@@ -37,8 +35,6 @@ else:
     _cpus, _ram = _vm_size.default_size(_vm_size.host_mem_kib(), _vm_size.host_cpus())
     cpus = sys.argv[7] if len(sys.argv) > 7 else str(_cpus)
     ram = str(_ram)
-# The same rule as omvm's valid_name: the name is also a path component, a
-# systemd instance and a QEMU stream name, so refuse anything else outright.
 if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):
     sys.exit(f"libvirt-domain.py: invalid VM name {name!r} (letters, digits, '_' and '-', at most 32)")
 for label, value in (("SSH_PORT", ssh_port), ("CPUS", cpus), ("RAM_GIB", ram)):
@@ -48,25 +44,16 @@ if int(ssh_port) > 65535:
     sys.exit(f"libvirt-domain.py: SSH_PORT must be 1-65535, not {ssh_port!r}")
 qdir = os.path.dirname(qemu)
 home = os.path.expanduser("~")
-# macOS 27 guests (VMDIR/guest_major holds 27 or more): their virtio transport
-# loops forever on QEMU's descending PCI capability list, so the disks, network
-# and sound link their capabilities in address order (QEMU patches 0006, 0007).
 try:
     major = int(open(f"{vmdir}/guest_major").read().strip() or 0)
 except (OSError, ValueError):
     major = 0
 asc = major >= 27
-# Apple's vendor capability (VMDIR/apple_vendor_cap) also reorders, but it says
-# "transport encryption disabled": only for images installed with it, never for a
-# 26 image updated to 27 (its data-protected files become unreadable).
 vcap = ",apple-vendor-cap=on" if os.path.exists(f"{vmdir}/apple_vendor_cap") else ""
 blk = vcap or (",ascending-capabilities=on" if asc else "")
 virtio_asc = ",x-ascending-capabilities=on" if asc else ""
-# The Vulkan driver reims-vgpu renders with: omvm passes the configured one
-# (OMVM_VK_ICD, or the VM's current one); the packaged Mesa otherwise.
 icd = os.environ.get("VK_DRIVER_FILES") or "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json"
 aux, disk = f"{vmdir}/aux.img.trimmed", f"{vmdir}/disk.img"
-# Stable libvirt UUID per VM name.
 dom_uuid = uuid.uuid5(uuid.NAMESPACE_URL, f"omvm:{name}")
 
 _MAC_RE = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
@@ -144,8 +131,6 @@ def _resolve_mac(vm_dir, vm_uuid, from_vm_json, keep=""):
         raw = open(mac_path).read().strip()
     except OSError:
         raw = None
-    # .source: the source on its first line; for derived / vm.json, the MAC the
-    # rule gave when it was recorded on the second (absent in older records).
     try:
         src_lines = open(mac_path + ".source").read().split("\n")
     except OSError:
@@ -164,10 +149,6 @@ def _resolve_mac(vm_dir, vm_uuid, from_vm_json, keep=""):
             return raw.lower(), source or "user", False
         sys.exit(f"libvirt-domain.py: {mac_path} is not a unicast MAC (aa:bb:cc:dd:ee:ff): {raw!r}")
     if raw is not None and recorded is not None and raw.lower() != recorded:
-        # The record says which MAC its rule gave, and mac_wifi0 is no longer
-        # that one: the owner wrote it, even when it happens to be the other
-        # rule's MAC (vm.json's MAC written into a derived record is the most
-        # likely pin anyone writes). Their MAC wins, as a user pin.
         if not _valid_mac(raw):
             sys.exit(f"libvirt-domain.py: {mac_path} is not a unicast MAC (aa:bb:cc:dd:ee:ff): {raw!r}")
         print(f"libvirt-domain.py: {mac_path} ({raw.lower()}) is not the recorded {source} MAC ({recorded}); "
@@ -177,18 +158,11 @@ def _resolve_mac(vm_dir, vm_uuid, from_vm_json, keep=""):
         if not _valid_mac(raw):
             sys.exit(f"libvirt-domain.py: {mac_path} is not a unicast MAC (aa:bb:cc:dd:ee:ff): {raw!r}")
         if recorded is not None and raw.lower() == recorded:
-            # Untouched since it was recorded, but its rule now gives another
-            # MAC (vm.json's MAC changed, or the VM was renamed, which changes
-            # the derived one). An automatic MAC follows its rule: it is never
-            # turned into a permanent pin behind the owner's back.
             print(f"libvirt-domain.py: {mac_path} ({raw.lower()}) was the {source} MAC, which has changed "
                   f"since: following the rules again (to keep the old one, write user to {mac_path}.source)",
                   file=sys.stderr)
             raw = None
         else:
-            # Recorded as automatic, but no rule gives it and it is not what
-            # was recorded (or an older record does not say): the owner edited
-            # mac_wifi0 and left the old .source. Their MAC wins, as a user pin.
             print(f"libvirt-domain.py: {mac_path} ({raw.lower()}) is not the {source} MAC; "
                   f"keeping it as the owner's pin ({mac_path}.source = user)", file=sys.stderr)
             return raw.lower(), "user", True
@@ -196,8 +170,6 @@ def _resolve_mac(vm_dir, vm_uuid, from_vm_json, keep=""):
         if not _valid_mac(keep):
             sys.exit(f"libvirt-domain.py: OMVM_KEEP_MAC is not a unicast MAC: {keep!r}")
         keep = keep.strip().lower()
-        # Recorded under a rule only when this tier's rule gives that MAC;
-        # otherwise a later redefine would follow the rule away from it.
         if from_vm_json and json_mac:
             if keep == json_mac:
                 return keep, "vm.json", True
@@ -213,19 +185,6 @@ def _resolve_mac(vm_dir, vm_uuid, from_vm_json, keep=""):
 xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 AUDIODEV = f"pipewire,id=snd0,out.stream-name={name},in.stream-name={name}"
 
-# Profile tier (OMVM_TIER):
-#   basic          (default) KVM vmapple, host-passthrough CPU, reims-vgpu /
-#                  metal2vulkan / Honeykrisp GPU, NAT networking, USB input,
-#                  PipeWire audio; ZERO SEP, UID1, FairPlay, or Apple identity
-#                  devices, properties, or environment variables.
-#   apple-services experimental opt-in Apple-services alpha tier
-#                  (docs/apple-services.md): QEMU's identity device
-#                  (identity=on, serial/mlb), AVP config mailbox, ID_* payload
-#                  switches, optional FairPlay relay and SEP identity provider.
-# The tier: OMVM_TIER (what `omvm virt` always passes) decides; without it,
-# OMVM_APPLE_SERVICES=1|0, else VMDIR/apple_services (written by `omvm virt NAME
-# --experimental-apple-services`). An OMVM_APPLE_SERVICES that contradicts an
-# explicit OMVM_TIER is an error, not a silent winner.
 _tier_env = os.environ.get("OMVM_TIER", "").strip()
 if _tier_env and _tier_env not in ("basic", "apple-services"):
     sys.exit(f"libvirt-domain.py: invalid OMVM_TIER={_tier_env!r} (expected 'basic' or 'apple-services')")
@@ -259,46 +218,26 @@ def _is_identity_qemu(path):
 if not apple and _is_identity_qemu(qemu):
     sys.exit("libvirt-domain.py: basic tier must not use identity QEMU (omvm-apple-services / OMVM_APPLE_QEMU); "
              "use qemu-vmapple or OMVM_TIER=apple-services")
-# The reverse: apple-services emits identity=on, which plain qemu-vmapple has no
-# property for, so such a domain would only fail when it starts. OMVM_OWNER_QEMU=1
-# (what `omvm virt` passes when an explicit OMVM_QEMU / OMVM_QEMU27, the owner's
-# own build, wins in this tier) accepts a QEMU at any path.
 if apple and not _is_identity_qemu(qemu) and os.environ.get("OMVM_OWNER_QEMU", "0") != "1":
     sys.exit("libvirt-domain.py: apple-services tier needs the identity QEMU "
              "(/usr/lib/omvm-apple-services/qemu-system-aarch64 or OMVM_APPLE_QEMU), not " + qemu)
 mac, _mac_source, _persist_mac = _resolve_mac(vmdir, dom_uuid, apple, os.environ.get("OMVM_KEEP_MAC", "").strip())
 apple_machine = ",identity=on" if apple else ""
 
-# The SysCfg serial and MLB Apple personalised this VM with, if known. Both are
-# machine properties of the identity-enabled QEMU only (plain qemu-vmapple has
-# neither property, and basic tier emits zero Apple identity arguments).
 identity_args = ""
 if apple:
-    # Serial: at most 20, the limit omvm's valid_serial and share/qemu-v2.sh
-    # apply too (a SysCfg serial is 10-12; vz-serial.py's are 10).
     for prop, fname, most in (("serial", "serial", 20), ("mlb", "mlb", 32)):
         path = os.path.join(vmdir, fname)
         if os.path.isfile(path):
             value = open(path).read().strip()
-            # Appended to -machine: a comma would inject machine properties.
             if value and not re.fullmatch(r"[A-Z0-9]{1,%d}" % most, value):
                 sys.exit(f"libvirt-domain.py: {path} must be A-Z and 0-9 only, at most {most}, not {value!r}")
             if value:
                 identity_args += f",{prop}={value}"
 
-# These are the VM's only copy of its disks, so no cache=unsafe here (that one
-# drops guest flushes and belongs to throwaway vm-run overlays): writeback
-# honours the guest's flushes. OMVM_DISK_CACHE overrides it (none, writethrough,
-# directsync; unsafe only if you accept losing the disk on a host crash).
 cache = os.environ.get("OMVM_DISK_CACHE", "writeback")
 if cache not in ("writeback", "none", "writethrough", "directsync", "unsafe"):
     sys.exit(f"libvirt-domain.py: OMVM_DISK_CACHE={cache!r} is not a QEMU cache mode")
-# vmapple opens each image twice: once as a pflash unit (the boot path and the
-# backdoor disk interface read it there) and once behind virtio-blk. Two opens
-# of one file in one QEMU conflict on QEMU's image locks, so locking stays off
-# on the pflash opens only. The virtio-blk opens keep locking, which stops a
-# second QEMU or a qemu-img from writing a disk this VM has open.
-# OMVM_DISK_LOCKING=0 turns it off there too (the behaviour before 2026-11).
 lock = "" if os.environ.get("OMVM_DISK_LOCKING", "1") != "0" else ",file.locking=off"
 args = [
     "-machine", f"uuid={ecid},aux-ram-share=on{apple_machine}{identity_args}",
@@ -311,40 +250,17 @@ args = [
     "-device", f"vmapple-virtio-blk-pci,variant=root,drive=root,share-rw=on{blk}",
     "-netdev", f"user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
     "-device", f"virtio-net-pci,netdev=net0,mac={mac}{virtio_asc}",
-    # libvirt runs QEMU with -nodefaults, which drops vmapple's default USB
-    # keyboard and tablet: add them back.
     "-device", "qemu-xhci,id=omvm-usb",
     "-device", "usb-kbd,bus=omvm-usb.0",
     "-device", "usb-vmapple-tablet,bus=omvm-usb.0",
-    # Sound: virtio-snd (macOS's AppleVirtIOSound, "Apple Virtual Sound Device")
-    # on the host's PipeWire. Stream 0 is output (the guest's speakers), stream 1
-    # input (its microphone, the host's default source).
     "-audiodev", AUDIODEV,
     "-device", f"virtio-sound-pci,audiodev=snd0,streams=2{virtio_asc}",
 ]
-# vmapple-cfg.mac-wifi0: the Wi-Fi MAC macOS reads from the machine's config
-# (guest-visible, unlike libvirt's view of the NIC), set to the NIC's MAC. A new
-# VM gets it. A VM whose current definition never had it (defined before this
-# argument existed) keeps QEMU's default on a redefine in either tier: `omvm
-# virt` passes OMVM_CFG_MAC_WIFI0=0 then, so a redefine never changes the Wi-Fi
-# MAC an existing guest (basic, or an already registered apple-services one)
-# sees. Only an explicit switch from basic to apple-services adds it.
 if os.environ.get("OMVM_CFG_MAC_WIFI0", "1") != "0":
     nic = args.index(f"virtio-net-pci,netdev=net0,mac={mac}{virtio_asc}")
     args[nic + 1:nic + 1] = ["-global", f"vmapple-cfg.mac-wifi0={mac}"]
-# The paravirtual M2 scaler (106b:1a0b, reims-vgpu's scaler on the host GPU), which
-# a guest's VideoToolbox would use for pixel transfers instead of a Metal compute
-# fallback. Opt-in (OMVM_M2SCALER=1): the host side starts (kernels made on the M1
-# Max), but a macOS 27.2 guest's kernel collection has no AppleM2ScalerParavirtDriver,
-# so nothing binds it there (docs/graphics.md, "The M2 scaler").
 if os.environ.get("OMVM_M2SCALER", "0") == "1":
     args += ["-device", "apple-m2scaler-pci"]
-# Second NIC on a UDP socket, for kdp. A userspace UDP <-> TUN terminator (not
-# shipped with omvm) bridges it to a TUN peer: kdp's LLDB transport is
-# guest-initiated and the user-mode net0 cannot carry it. Opt-in (OMVM_KDP=1).
-# The guest UART (0x20010000) is wired to serial_hd(0). Capturing it gives the
-# AVPBooter and XNU panic text, which is otherwise only on a console we do not
-# have. Opt-in (OMVM_SERIAL=/path/to/log).
 if os.environ.get("OMVM_SERIAL"):
     args += ["-serial", f"file:{os.environ['OMVM_SERIAL']}"]
 if os.environ.get("OMVM_KDP", "0") == "1":
@@ -355,38 +271,20 @@ env = {
     "REIMS_VGPU_WINDOW": "0",
     "REIMS_VGPU_MAX_REFRESH_HZ": "60",
     "REIMS_VGPU_DRAW_LOG_PATH": "off",
-    # reims-vgpu's own error lines (a refused dispatch it skips, say) in the
-    # domain's log; silent otherwise.
     "REIMS_VGPU_LOG": "error",
     "TMPDIR": f"{home}/.cache/reims-vgpu",
-    "XDG_RUNTIME_DIR": xdg,   # the user's PipeWire socket, for sound
+    "XDG_RUNTIME_DIR": xdg,
 }
 if apple:
-    # Maps the AVP config DMA mailbox at 0x4ffff8. The identity device is
-    # useless without it: the platform expert fetches the host key (the UDID)
-    # through that mailbox, and IdentityService asserts on it and never queues.
     env["OMVM_MAILBOX"] = "1"
-    # Identity-payload experiments (docs/identity-issuance.md). ID_SELFDESC
-    # serves the 4/4 and 4/6 payload as a serialised message; the 4/3 shape and
-    # 32-byte body are what the guest accepts.
-    # (ID_BLEN64, ID_BO4 and ID_NB0 are gone: the identity device no longer
-    # reads them; the shapes they selected are its only ones, or were invalid.)
     env.update({"ID_SELFDESC": "1", "ID_S3": "1"})
     for _k in ("ID_S3", "ID_SELFDESC"):
         if os.environ.get(_k):
             env[_k] = os.environ[_k]
-    # The Linux FairPlay helper (docs/apple-helpers.md): once the root helpers
-    # are installed, the libvirt gate starts omvm-fairplay@NAME and refuses a
-    # managed domain without exactly this device. OMVM_FAIRPLAY=0 leaves it out.
     if os.environ.get("OMVM_FAIRPLAY", "") != "0" and (
             os.environ.get("OMVM_FAIRPLAY") == "1"
             or os.path.exists("/usr/local/libexec/omvm-apple-helpers")):
         args += ["-device", f"apple-fairplay-pci,relay-socket=/run/omvm-fairplay-managed-{name}/relay.sock"]
-# Experimental real-SEP identity bridge, explicitly enabled in apple-services
-# tier only. Never read or emitted in basic tier. Without a per-VM provider, an
-# opted-in VM uses the host's (one SEP key and certificate chain serve every VM
-# on the machine), which `omarchy-macos-vm apple-services import` writes to
-# $XDG_CONFIG_HOME/omvm/apple-services/identity-provider.json.
 vmdir_provider = os.path.join(vmdir, "identity-provider.json")
 if apple:
     provider_file = vmdir_provider
@@ -435,8 +333,6 @@ def _persist(vm_dir, mac_value, source):
         sys.exit(f"libvirt-domain.py: cannot read {src_path}: {e}")
     done = []
     try:
-        # An automatic source records the MAC its rule gave, so a later
-        # change of that rule is told apart from an owner's edit.
         src_text = f"{source}\n{mac_value}" if source in ("derived", "vm.json") else source
         for fname, value in (("mac_wifi0.source", src_text), ("mac_wifi0", mac_value)):
             dest = os.path.join(vm_dir, fname)
@@ -462,15 +358,11 @@ def _persist(vm_dir, mac_value, source):
         sys.exit(f"libvirt-domain.py: cannot record the network MAC in {vm_dir}/mac_wifi0: {e}")
 
 
-# Everything checked: record the chosen MAC and its source for the next
-# definition (a derived / vm.json one is worked out again then), only when the
-# caller asked (`omvm virt`, which puts the old record back if the define
-# fails); any other caller just gets the XML and VMDIR is left alone.
 if _persist_mac and os.environ.get("OMVM_RECORD_MAC") == "1" and os.path.isdir(vmdir):
     _persist(vmdir, mac, _mac_source)
 
 x = lambda s: quoteattr(str(s))
-t = lambda s: escape(str(s))   # element text
+t = lambda s: escape(str(s))
 print(f"""<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>{t(name)}</name>
   <uuid>{dom_uuid}</uuid>

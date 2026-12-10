@@ -58,56 +58,43 @@ bad()  { printf '  %s✗%s %s\n' "$c_r" "$c_0" "$*"; }
 warn() { printf '  %s!%s %s\n' "$c_y" "$c_0" "$*"; }
 die()  { printf '%serror:%s %s\n' "$c_r" "$c_0" "$*" >&2; exit 1; }
 
-# Never the 'macos' VM; never 'local' or 'remote' either, which `omvm mode`
-# would read as a mode switch for the default VM, not as a name.
 case "$VM" in ""|*/*|.*|macos|local|remote) die "OMAC_VM='$VM' is not allowed (never the 'macos' VM, nor 'local' or 'remote')" ;; esac
 DIR="$OMVM_IMAGES/vms/$VM"
 
-# The guest account of the app VM (its guest_user file), for omvm and our own ssh.
 guest_user() { cat "$DIR/guest_user" 2>/dev/null || die "$VM has no guest_user (omac init)"; }
 guest_port() { cat "$DIR/ssh_port" 2>/dev/null || die "$VM has no ssh_port (omac init)"; }
 omvm_vm() { OMVM_GUEST_USER="$(guest_user)" "$OMVM" "$@"; }
 
-ssh_opts() { # for scp/rsync: the same options omvm uses
+ssh_opts() {
     printf '%s\n' -i "$OMVM_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10
 }
-# Run a command in the guest. Arguments are quoted for the guest's shell, so
-# paths with spaces arrive intact.
 guest() { omvm_vm ssh "$VM" "$(printf '%q ' "$@")"; }
 
-# ---------------------------------------------------------------- notes + lock
-note() { # ACTION WHY RESULT
+note() {
     [ -d "$DIR" ] || return 0
     printf '%s omac %s %s %s\n' "$(date -Is)" "$1" "$2" "$3" >> "$DIR/agent-notes.log"
 }
-lock() { # take vms/VM/.agent.lock (fd 9) or stop: another agent is working on the VM
+lock() {
     exec 9>"$DIR/.agent.lock"
     flock -n 9 || die "$VM is locked by another agent ($DIR/.agent.lock); see $DIR/agent-notes.log"
 }
 unlock() { exec 9>&-; }
 
-# ---------------------------------------------------------------- state
 domstate() { "${VIRSH[@]}" domstate "$1" 2>/dev/null || echo "not defined"; }
 defined() { "${VIRSH[@]}" dominfo "$1" >/dev/null 2>&1; }
-running_guests() { # QEMU processes (libvirt domains and omvm run/gui guests alike)
+running_guests() {
     pgrep -c -f '^[^ ]*qemu-system-aarch64 ' || true
 }
 reachable() { timeout 10 env OMVM_GUEST_USER="$(guest_user)" "$OMVM" ssh "$VM" true </dev/null >/dev/null 2>&1; }
 free_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
-# Free RAM needed before a start: the VM's own memory (its libvirt definition,
-# sized for this host by omvm virt) plus a quarter of that for the host. A 16 GiB
-# guest needs 20 GiB, as before; a 4 GiB guest on an 8 GB Air needs 5. The
-# size comes from `virsh dominfo` read in the C locale (its labels are
-# translated otherwise); unknown, it is the size omvm virt would give a new VM
-# on this host (share/vm-size.py), not a fixed 16 GiB an 8 GB host never has.
 min_free_gib() {
     local g; g="$({ LC_ALL=C "${VIRSH[@]}" dominfo "$VM" 2>/dev/null || true; } | awk '/^Max memory:/ { printf "%d", ($3 + 1048575) / 1048576 }')"
     [[ $g =~ ^[0-9]+$ ]] && [ "$g" -gt 0 ] || g="$(python3 -I "$SHARE/vm-size.py" defaults 2>/dev/null | awk '{ print $2 }')"
     [[ $g =~ ^[0-9]+$ ]] && [ "$g" -gt 0 ] || die "can't work out $VM's memory size (virsh dominfo $VM)"
     echo $((g + (g + 3) / 4))
 }
-power_ok() { # AC online, or a battery at MIN_BATTERY % or more (no supplies at all: desktop, fine)
+power_ok() {
     local d seen=0 cap
     for d in /sys/class/power_supply/*; do
         case "$(cat "$d/type" 2>/dev/null)" in
@@ -118,7 +105,7 @@ power_ok() { # AC online, or a battery at MIN_BATTERY % or more (no supplies at 
     done
     [ "$seen" = 0 ]
 }
-free_port() { # a free local port that no other VM has claimed
+free_port() {
     local p used
     used="$(cat "$OMVM_IMAGES"/vms/*/ssh_port 2>/dev/null || true)"
     for _ in $(seq 1 50); do
@@ -128,16 +115,6 @@ free_port() { # a free local port that no other VM has claimed
     die "no free SSH port found"
 }
 
-# ---------------------------------------------------------------- init
-# The clone is built by hand with exactly the three files `omvm virt` itself copies
-# from an image (disk.img, aux.img.trimmed, vm.json), reflinked, then guest_major,
-# guest_user and ssh_port, and the source's apple_vendor_cap when it has one: that
-# flag describes the disk (a factory-model v2 guest installed with Apple's vendor
-# capability panics without it), and `omvm virt` only sets it for a VM whose disk
-# it clones itself. `omvm virt` sees disk.img and only (re)defines the domain.
-# Nothing else from the source (identity files, certificates, backups) is copied.
-# The display mode is omvm virt's to pick: local on a Wayland desktop, remote
-# with --remote, OMVM_MODE in gui.env, or when no window can be opened.
 vm_mode() { "${VIRSH[@]}" dumpxml --inactive "$VM" 2>/dev/null | python3 "$SHARE/libvirt-mode.py" get 2>/dev/null; }
 
 cmd_init() {
@@ -173,8 +150,6 @@ cmd_init() {
     printf '%s\n' "$user" > "$DIR/guest_user"
     port="$(free_port)"; printf '%s\n' "$port" > "$DIR/ssh_port"
     ok "$VM: disk.img, aux.img.trimmed, vm.json; guest_major $major, user $user, SSH port $port"
-    # IMAGE: omvm virt needs a valid one, but copies nothing from it while disk.img
-    # exists; with none given it resolves the newest image itself.
     local virt_args=()
     [ "$remote" = 1 ] && virt_args=(--mode remote)
     if ! "$OMVM" virt "$VM" "${virt_args[@]}"; then
@@ -188,7 +163,6 @@ cmd_init() {
     ok "$VM ready: omac up, then omac run /path/App.app"
 }
 
-# ---------------------------------------------------------------- up
 blockstats() { "${VIRSH[@]}" qemu-monitor-command "$VM" --hmp 'info blockstats' 2>&1 | tr -d '\r' || true; }
 cmd_up() {
     local st n i need
@@ -207,12 +181,9 @@ cmd_up() {
         need="$(min_free_gib)"
         [ "$(free_gib)" -ge "$need" ] || die "only $(free_gib) GiB RAM available, need $need GiB"
         note up "start for macOS apps" "starting"
-        # Plain virsh start: `omvm start` would enable the omvm-vm@ watchdog, which
-        # restarts the VM a minute after the user shuts it down.
         "${VIRSH[@]}" start "$VM" >/dev/null
         say "$VM starting; waiting for SSH (up to $((BOOT_WAIT / 60)) min)"
     fi
-    # Wall-clock deadline: each failed reachable() can itself take up to 10 s.
     local t0=$SECONDS
     while ((SECONDS - t0 < BOOT_WAIT)); do
         i=$((SECONDS - t0))
@@ -229,10 +200,7 @@ cmd_up() {
     die "$VM did not answer SSH (see docs/graphics.md \"macOS 27 updates\")"
 }
 
-# ---------------------------------------------------------------- run
-# Copy a host .app, or the apps of a .dmg, into ~/Applications in the guest.
-# Progress goes to stderr; stdout carries only the names of the installed apps.
-copy_app() { # HOST-.app
+copy_app() {
     local app="${1%/}" user port opts=()
     user="$(guest_user)"; port="$(guest_port)"
     mapfile -t opts < <(ssh_opts)
@@ -242,15 +210,13 @@ copy_app() { # HOST-.app
     guest xattr -dr com.apple.quarantine "Applications/$(basename "$app")" >&2 2>/dev/null || true
     basename "$app" .app
 }
-copy_dmg() { # HOST-.dmg
+copy_dmg() {
     local dmg="$1" user port opts=() tmp
     user="$(guest_user)"; port="$(guest_port)"
     mapfile -t opts < <(ssh_opts)
     tmp="/tmp/omac-$(date +%s)-$$.dmg"
     say "copying $(basename "$dmg") to the guest" >&2
     scp -q "${opts[@]}" -P "$port" "$dmg" "$user@127.0.0.1:$tmp" >&2
-    # In the guest: attach read-only (yes accepts a licence prompt), copy every
-    # .app found, detach and delete the image whatever happens.
     omvm_vm ssh "$VM" "/bin/bash -s -- $(printf '%q' "$tmp")" <<'GUEST'
 set -eu
 dmg="$1"; mp="$(mktemp -d /tmp/omac-mnt.XXXXXX)"
@@ -282,9 +248,6 @@ cmd_run() {
         seamless_background
         return
     fi
-    # From a terminal on the desktop (or the launcher) bring the guest to the front;
-    # over SSH or headless there is no session of ours to show it in. Either way the
-    # app is already open, so a failed show is only a warning.
     if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
         ok "$OPENED is open in $VM (no display here: omac show from the desktop)"
     elif ! omvm_vm show "$VM"; then
@@ -293,18 +256,17 @@ cmd_run() {
 }
 
 OPENED=""
-install_open() { # TARGET [ARGS...]: boot, copy in if needed, open in the guest; sets OPENED
+install_open() {
     local target="${1:?usage: omac run [--seamless] App.app|App.dmg|APP-NAME [ARGS...]}" out name names=() cmd
     shift
     case "$target" in
     *.pkg|*.mpkg) die "installer packages (.pkg) are not supported: use the .app or .dmg, or install it by hand in the guest (omac show)" ;;
     esac
-    # Check the host side before booting anything.
     if [ -e "$target" ] && ! { [ -d "$target" ] && [[ "${target%/}" == *.app ]]; } &&
         ! { [ -f "$target" ] && [[ "$target" == *.dmg ]]; }; then
         die "$target is neither an App.app directory nor a .dmg"
     elif [ ! -e "$target" ] && [[ "$target" == */* || "$target" == *.dmg ]]; then
-        die "no such file on the host: $target"   # a path, not an app name in the guest
+        die "no such file on the host: $target"
     fi
     cmd_up
     if [ -d "$target" ]; then
@@ -318,10 +280,9 @@ install_open() { # TARGET [ARGS...]: boot, copy in if needed, open in the guest;
         mapfile -t names <<<"$out"
         [ "${#names[@]}" = 1 ] || warn "installed ${names[*]}; opening ${names[0]}"
         name="${names[0]}"; ok "$name is in the guest's ~/Applications"
-        # a copied app opens from where we put it
         cmd="open -a \"\$HOME/Applications/\"$(printf '%q' "$name.app")"
     else
-        name="${target%.app}"   # already installed: LaunchServices finds it by name
+        name="${target%.app}"
         cmd="open -a $(printf '%q' "$name")"
     fi
     [ $# = 0 ] || cmd="$cmd --args $(printf '%q ' "$@")"
@@ -330,18 +291,14 @@ install_open() { # TARGET [ARGS...]: boot, copy in if needed, open in the guest;
     OPENED="$name"
 }
 
-# ---------------------------------------------------------------- seamless
-# share/omac/seamless.py: one VNC connection for the pixels and input, one
-# `omac windows --watch` for the window list, one GTK 4 window per guest app window.
-# Needs the VM in remote (VNC) mode; one instance per VM (pid in $XDG_RUNTIME_DIR).
 seamless_pidfile() { echo "${XDG_RUNTIME_DIR:-/tmp}/omac-seamless-$VM.pid"; }
-seamless_pid() { # the pid of a running instance for this VM, or fail
+seamless_pid() {
     local p
     p="$(cat "$(seamless_pidfile)" 2>/dev/null)" || return 1
     [ -n "$p" ] && kill -0 "$p" 2>/dev/null && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'omac/seamless\.py' &&
         echo "$p"
 }
-vnc_port() { # the QEMU VNC port of the running VM (remote mode), or fail
+vnc_port() {
     local d
     d="$("${VIRSH[@]}" vncdisplay "$VM" 2>/dev/null | head -1)"
     [[ $d == *:* ]] || return 1
@@ -353,7 +310,7 @@ seamless_check() {
         die "seamless mode needs python-gobject and gtk4"
     [ -f "$SHARE/omac/seamless.py" ] || die "missing $SHARE/omac/seamless.py"
 }
-seamless_background() { # start seamless mode detached, unless it already runs
+seamless_background() {
     local p log
     if p="$(seamless_pid)"; then ok "$OPENED: seamless mode already runs (pid $p), its windows appear there"; return 0; fi
     if [ -z "${WAYLAND_DISPLAY:-}" ]; then ok "$OPENED is open in $VM (no Wayland session here: omac seamless from the desktop)"; return 0; fi
@@ -386,19 +343,18 @@ cmd_seamless() {
     port="$(vnc_port)" || die "$VM has no VNC display: seamless mode needs remote mode (omvm mode remote $VM)"
     for app in "${apps[@]}"; do install_open "$app"; ok "$OPENED is open"; done
     if p="$(seamless_pid)"; then ok "seamless mode already runs for $VM (pid $p)"; return 0; fi
-    echo $$ > "$(seamless_pidfile)"   # exec keeps the pid
+    echo $$ > "$(seamless_pidfile)"
     say "seamless mode: $VM via VNC 127.0.0.1:$port (Ctrl+C or omac seamless --stop ends it)"
     exec python3 "$SHARE/omac/seamless.py" --port "$port" --omac "$SELF" --vm "$VM" "${opts[@]}"
 }
 
-# ---------------------------------------------------------------- the rest
 cmd_list() {
     [ "$(domstate "$VM")" = running ] || die "$VM is not running (omac up)"
     # shellcheck disable=SC2016  # expanded in the guest
     omvm_vm ssh "$VM" 'for d in /Applications /Applications/Utilities /System/Applications /System/Applications/Utilities "$HOME/Applications"; do [ -d "$d" ] && find "$d" -maxdepth 1 -name "*.app" -print; done | sed "s|.*/||; s|\.app\$||" | sort -fu'
 }
 
-desktop_quote() { # one quoted Exec argument, per the Desktop Entry spec (string escapes, then quoting)
+desktop_quote() {
     printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
 }
 cmd_desktop() {
@@ -428,13 +384,8 @@ cmd_desktop() {
     ok "launcher entry: $file"
 }
 
-# ---------------------------------------------------------------- windows
-# share/omac/winlist.swift is compiled once in the guest (it has Xcode) into
-# ~/Library/Application Support/omac/winlist and rebuilt whenever the host copy
-# changes (its sha256 is kept next to the binary). A plain SSH session sees the
-# logged-in user's WindowServer windows, so it runs straight over SSH.
 WINLIST_DIR="Library/Application Support/omac"
-winlist_install() { # SHA256: copy the source over SSH and compile it in the guest
+winlist_install() {
     say "building winlist in $VM (swiftc -O)" >&2
     omvm_vm ssh "$VM" "mkdir -p \"\$HOME/$WINLIST_DIR\" && cat > \"\$HOME/$WINLIST_DIR/winlist.swift\"" \
         < "$SHARE/omac/winlist.swift"
@@ -456,9 +407,6 @@ cmd_windows() {
     [ -f "$SHARE/omac/winlist.swift" ] || die "missing $SHARE/omac/winlist.swift"
     sum="$(sha256sum "$SHARE/omac/winlist.swift" | cut -d" " -f1)"
     local run="d=\"\$HOME/$WINLIST_DIR\"; [ -x \"\$d/winlist\" ] && [ \"\$(cat \"\$d/winlist.sha256\" 2>/dev/null)\" = $sum ] || exit 99; exec \"\$d/winlist\" ${args[*]}"
-    # In the background with the signal passed on, so that killing omac (a host
-    # reading --watch) also ends ssh and, through its closed stdout, winlist.
-    # Not omvm_vm: a function would run in a subshell and $! would not be ssh.
     OMVM_GUEST_USER="$(guest_user)" "$OMVM" ssh "$VM" "$run" </dev/null &
     local pid=$!
     trap 'kill -TERM "$pid" 2>/dev/null; exit 143' TERM INT HUP

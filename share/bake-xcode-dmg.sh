@@ -2,26 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Derived from scripts/bake-xcode.sh in aquarat/apple-macos-arm64-vm-guest
 # (GPL-2.0-or-later); modified for omvm to install Xcode from a .dmg.
-# Omarchy variant: install Xcode from a .dmg made on the host Mac (hdiutil -srcfolder Xcode.app).
-#
-#   bake-xcode-dmg.sh <src-golden> <dst-golden> <Xcode.dmg> [--ios-platform]
-#
-# Xcode downloads require an Apple ID, so the .xip must be fetched by the user
-# (developer.apple.com/download/all). The guest needs ~3x the .xip size free.
-# --ios-platform also runs `xcodebuild -downloadPlatform iOS` (simulator
-# runtime). Simulators run without a GPU (GFX=none); apps that draw with Metal
-# need the GPU on Honeykrisp for their UI tests (docs/NOTES.md, "Metal").
 set -euo pipefail
 
 repo_root="${OMVM_REPO:?set OMVM_REPO}"
 src="$1"; dst="$2"; xip="$3"; ios="${4:-}"
 key="${RUNNER_KEY:?set RUNNER_KEY}"
-user="${GUEST_USER:?set GUEST_USER}"   # the guest account (omvm: OMVM_GUEST_USER)
+user="${GUEST_USER:?set GUEST_USER}"
 test -f "$xip" || { echo "no such .dmg: $xip" >&2; exit 1; }
 
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 name="xcode-$$"
-# Guest size: omvm passes CPUS/RAM; run alone, the host-derived default (vm-size.py).
 if [ -z "${CPUS:-}" ] || [ -z "${RAM:-}" ]; then
     def_size="$(python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/vm-size.py" defaults)" || def_size=""
     read -r def_cpus def_ram <<<"$def_size" || true

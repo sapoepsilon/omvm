@@ -48,18 +48,11 @@ def find_cc():
 
 CC = find_cc()
 
-# The harness checks behaviour, not style, so it does not use a blanket
-# -Werror: a warning a newer gcc or clang adds for unrelated reasons would
-# fail the suite while the sources are fine (the real QEMU build already
-# compiles them with -Werror; see prerequisites/provenance.json). Only the
-# warnings that mean the extracted code or the stubs around it are wrong are
-# promoted to errors; everything else is still printed.
 CFLAGS = ["-std=gnu11", "-Wall", "-Wno-unused-function",
           "-Werror=implicit-function-declaration", "-Werror=implicit-int",
           "-Werror=incompatible-pointer-types", "-Werror=int-conversion",
           "-Werror=format", "-Werror=return-type", "-Werror=uninitialized"]
 
-# Calls that reach stderr or the QEMU log (-d guest_errors, -D file).
 QEMU_LOG_CALL = re.compile(
     r"\b(?:qemu_log(?:_mask)?|qemu_printf|error_v?report(?:_once)?|warn_v?report(?:_once)?"
     r"|info_v?report|error_printf|error_vprintf|monitor_printf|g_printerr|g_message"
@@ -148,8 +141,6 @@ class TestMailboxSource(SourceTestCase):
         self.assertIn("key_len == 0 || key_len > key_cap", self.mailbox)
 
     def test_machine_sets_no_key_without_a_uuid(self):
-        # vmapple.c gives the mailbox its key only from a nonzero machine
-        # uuid: uuid=0 would hand every such VM the same 20 zero bytes.
         vmapple = text(VMAPPLE_C)
         cfg = function(vmapple, "static bool create_cfg(")
         self.assertEqual(cfg.count("host_key_len = "), 1)
@@ -157,7 +148,6 @@ class TestMailboxSource(SourceTestCase):
         self.assertEqual(len(guarded), 2, "the host key must be set under if (vms->uuid)")
         self.assertIn("apple_identity_legacy_udid(vms->uuid, mbs->host_key);\n"
                       "            mbs->host_key_len = APPLE_IDENTITY_UDID_LEN;", guarded[1].split("} else {", 1)[0])
-        # One derivation for both users (no hand copy to drift).
         self.assertNotIn(">> ((i % 8) * 8)", vmapple)
         self.assertNotIn(">> ((i % 8) * 8)", self.identity)
         self.assertIn("apple_identity_legacy_udid(s->ecid, s->udid);", self.identity)
@@ -383,8 +373,6 @@ int main(void)
                 + marked(IDENTITY_C, "identity_syscfg_encode"))
 
     def test_legacy_udid_bytes(self):
-        # The ECID's little-endian bytes, repeated to 20: what both the legacy
-        # identity UDID and the mailbox host key are.
         src = LE_HELPERS + header_defines(IDENTITY_H) + function(
             text(IDENTITY_H), "static inline void apple_identity_legacy_udid(") + r"""
 int main(void)
@@ -420,8 +408,6 @@ int main(void)
         self.assertEqual(self.build_and_run(src), ["1", "1", "1", "1", "0", "0", "0"])
 
     def test_header_is_valid_refuses_hostile_guest_requests(self):
-        # header_is_valid guards every guest request: each rule, with a valid
-        # twin next to the hostile value so the row fails only on that rule.
         src = self.identity_prelude() + r"""
 static int check(uint32_t mlen, uint32_t blen, uint32_t nb, uint32_t boff, uint32_t tr, size_t buf_len)
 {
@@ -749,7 +735,6 @@ int main(void)
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
-            # A crash (the GnuTLS < 3.8.13 NULL x/y path) is a negative code.
             self.assertEqual(ran.returncode, 0, f"harness exited {ran.returncode}: {ran.stderr}")
             return ran.stdout.splitlines()
 

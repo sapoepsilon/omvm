@@ -1,6 +1,3 @@
-// flipwin: a fullscreen shm xdg-toplevel; each line on stdin flips it white/black and
-// commits at once; prints "<monotonic_raw ns at commit> <side>". Compositor floor for
-// pixpoll: commit -> composited frame for a plain shm client.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>

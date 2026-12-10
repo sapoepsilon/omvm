@@ -45,11 +45,10 @@ class OmacHarness:
         self.images = base / "images"
         self.log = base / "calls.log"
         self.log.write_text("")
-        self.dominfo = base / "dominfo.txt"   # what `virsh dominfo macapps` prints (C locale)
-        self.src_state = base / "src-state"   # `virsh domstate macos27` (default: shut off)
+        self.dominfo = base / "dominfo.txt"
+        self.src_state = base / "src-state"
         self.virt_fails = base / "omvm-virt-fails"
         self.hostbin = hz.host_tools_dir(base / "hostbin")
-        # A copy of bin/omac beside a share/ whose vm-size.py reports a fake host.
         self.omac = base / "pkg" / "bin" / "omac"
         self.omac.parent.mkdir(parents=True)
         shutil.copy(ROOT / "bin" / "omac", self.omac)
@@ -102,8 +101,8 @@ class OmacHarness:
             (src / f).write_bytes(b"x")
         (src / "guest_major").write_text("27\n")
         (src / "guest_user").write_text("testuser\n")
-        (src / "identity-provider.json").write_text("{}")   # never copied
-        (src / "serial").write_text("ZXXXXXXXXX\n")          # never copied
+        (src / "identity-provider.json").write_text("{}")
+        (src / "serial").write_text("ZXXXXXXXXX\n")
         if vendor_cap:
             (src / "apple_vendor_cap").touch()
         return src
@@ -122,10 +121,7 @@ class OmacHarness:
 
     def min_free_gib(self, **env):
         lib = self.omac.parent / "omac_lib.sh"
-        # The definitions without the command dispatch; a renamed dispatch line
-        # fails here instead of sourcing (and running) the whole script.
         lib.write_text(hz.split_dispatch(self.omac.read_text())[0] + "\n")
-        # As cmd_up calls it: need="$(min_free_gib)" under set -euo pipefail.
         return subprocess.run([hz.HOST["bash"] or "bash", "-c", f'source "{lib}"\nneed="$(min_free_gib)"\necho "$need"'],
                               env=self.env(**env),
                               capture_output=True, text=True, timeout=60)
@@ -149,7 +145,6 @@ class OmacInitTests(unittest.TestCase):
                          ["agent-notes.log", "apple_vendor_cap", "aux.img.trimmed", "disk.img",
                           "guest_major", "guest_user", "ssh_port", "vm.json"])
         self.assertEqual((d / "guest_major").read_text(), "27\n")
-        # omvm virt picks the display mode: no --mode unless --remote.
         self.assertIn("omvm virt macapps\n", self.h.log.read_text())
 
     def test_init_without_apple_vendor_cap_does_not_invent_one(self):
@@ -226,7 +221,6 @@ class OmacMinFreeTests(unittest.TestCase):
     def test_size_from_virsh_dominfo_in_the_c_locale(self):
         with tempfile.TemporaryDirectory() as td:
             h = self.harness(td)
-            # 8388609 KiB is just over 8 GiB: rounded up to 9, plus a quarter (3).
             for kib, want in ((8388608, "10"), (16777216, "20"), (4194304, "5"), (8388609, "12")):
                 with self.subTest(kib=kib):
                     h.dominfo.write_text(f"Id:             -\nName:           macapps\nMax memory:     {kib} KiB\n"
@@ -241,7 +235,6 @@ class OmacMinFreeTests(unittest.TestCase):
                                     (int(15.4 * KIB), 8, "10")):
             with self.subTest(mem_kib=mem_kib), tempfile.TemporaryDirectory() as td:
                 h = self.harness(td, mem_kib=mem_kib, ncpu=ncpu)
-                # no dominfo at all (not defined), then one without Max memory
                 r = h.min_free_gib()
                 self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stderr)
                 h.dominfo.write_text("Name:           macapps\nState:          shut off\n")

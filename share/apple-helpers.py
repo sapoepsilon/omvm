@@ -44,22 +44,13 @@ KERNEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]*\Z')
 REVIEWED_DIAGNOSTIC_SHA256 = {
     '4c016ac4e28d2dd65f4405ca32859dd5daa2fe3757f736edab6beb30d38a0b11',
     'b6c0543eae149de5eb1c0e24c0cd0c39d9a33d0ab00c9a903eee1845179c5fcc',
-    # The multi-client build pinned in contrib/apple-services/patches/
-    # standalone-fairplay/multi-client-provenance.json (artifacts).
     'fafb4669df93ba421233ec309ae7ca41bead4dc6e25212de00cfde48f0676528',
 }
 SEEDS_SHA256 = '1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d'
-# The UID1 module the unified kernel package builds and installs (outside
-# /usr/lib/modules, so depmod never autoloads it). A kernel update replaces it,
-# and `repin` follows it there, but only to a file that pacman's own database
-# says that package installed with exactly these bytes. Any other module path
-# (an imported legacy build) is never re-pinned automatically.
 PACKAGED_MODULE_IN_PACKAGE = 'usr/lib/omvm-apple-services/omvm-uid1-provider.ko'
 PACKAGED_MODULE = Path('/' + PACKAGED_MODULE_IN_PACKAGE)
 MODULE_PACKAGES = ('linux-aurora',)
 PACMAN_LOCAL = Path('/var/lib/pacman/local')
-# omarchy-mac-pkgs' `omarchy-macos-vm apple-services import` keeps the provider
-# pins for later `enable` runs here; `repin` keeps it in step with the manifest.
 TEMPLATE = Path('/etc/omvm/apple-helpers.template.json')
 BACKUPS = Path('/var/lib/omvm/apple-helpers/install-backups')
 REPIN_HINT = ('sudo omarchy-macos-vm apple-services repin '
@@ -75,8 +66,6 @@ def require(value, message):
         raise Failure(message)
 
 
-# The owners secure_file trusts: root only. A module constant so the unprivileged
-# test suite can run the real checks in a directory it owns; nothing else changes it.
 TRUSTED_UIDS = frozenset({0})
 
 
@@ -175,8 +164,6 @@ def validate_provider(p):
     try:
         artifact(p['module'])
     except Failure as exc:
-        # A kernel package update replaces the packaged module: say how to
-        # follow it instead of only failing (still closed until re-pinned).
         if (str(exc) == 'artifact digest mismatch' and isinstance(p['module'], dict)
                 and p['module'].get('path') == str(PACKAGED_MODULE)):
             raise Failure('UID1 module changed since it was pinned (kernel package update?); '
@@ -314,8 +301,6 @@ def provider_status(cfg):
     data = json.loads(command([cfg['provider']['diagnostic']['path'], '-device',str(DEVICE),'-action','status']))
     status = data['status']
     require(status['state'] in (0,1,2,3), 'unknown UID1 provider state')
-    # A read-only status can race a sibling transaction. The backend's device
-    # flock, not a snapshot of this flag, arbitrates actual hardware work.
     require(not status['flags'] & 1 or (max_active_vms(cfg) == 2 and status['state'] == 2),
             'UID1 provider is busy')
     return status
@@ -327,9 +312,6 @@ def require_ready(status):
     require(status['flags'] & 6 == 6, 'READY provider has not retained its resources')
 
 
-# The UID1 AES provider, SEP identity and FairPlay helpers are only verified on
-# J314c (14-inch MacBook Pro, M1 Max). Its AES block, IRQ (0x1045d) and SEP
-# resources are board-specific, so every other board is refused: no override.
 SUPPORTED_BOARD = b'apple,j314c'
 
 
@@ -521,8 +503,6 @@ def repin():
         updated = dict(cfg, provider=provider)
         if changed:
             validate(updated)
-        # Everything is read and checked before either file is written, so a
-        # bad template leaves the manifest as it was too.
         template = template_mode = None
         if TEMPLATE.exists():
             template = json.loads(secure_file(TEMPLATE, 1024 * 1024))
@@ -536,13 +516,10 @@ def repin():
                 template = None
         if changed:
             old = secure_file(CONFIG, 1024 * 1024)
-            # Only the backup directory itself must be private: its parent is
-            # created by plain `mkdir -p` paths (0755) and holds nothing secret.
             private_dir(BACKUPS)
             atomic_write(BACKUPS / ('manifest.' + hashlib.sha256(old).hexdigest()[:12] + '.json'), old)
             atomic_write(CONFIG, (json.dumps(updated, indent=2) + '\n').encode())
         if template is not None:
-            # The template belongs to omarchy-mac-pkgs' import: keep its mode.
             atomic_write(TEMPLATE, (json.dumps(template, indent=2) + '\n').encode(), template_mode)
             changed = True
     release = os.uname().release
@@ -626,8 +603,6 @@ def service_pid(name):
 
 
 def sep_peer(cfg):
-    # The SEP signer intentionally gives the client UID ownership of its 0600
-    # socket. SO_PEERCRED must still identify the root systemd service process.
     peer(SEP,service_pid('omvm-sep-identity.service'),owner_uid=cfg['allow_uid'])
 
 
@@ -662,7 +637,6 @@ def verify_running_backends(cfg, expected, starting=None):
         require(properties.get('ActiveState') in ('active', 'activating'),
                 'a FairPlay service is stopping; wait for it to stop')
         pid = int(properties.get('MainPID', '0'))
-        # A unit waiting on the provider dependency has no executable yet.
         if properties['ActiveState'] == 'activating' and pid == 0:
             continue
         require(pid > 0, 'a FairPlay service has no main process')
@@ -681,13 +655,7 @@ def verify_running_backends(cfg, expected, starting=None):
     return admitted
 
 
-# The FairPlay backend's first start can spend up to a minute initialising its
-# durable state; 75 s covers that and stays inside the unit's TimeoutStartSec=120.
 READY_WAIT = 75
-# A gate holds guest.lock across the clock wait, `systemctl start` (at most
-# SERVICE_START_TIMEOUT) and the readiness wait, so a second VM's gate waits for
-# the lock longer than all of them together: a slow first start must not make
-# the second VM's start fail on the lock.
 SERVICE_START_TIMEOUT = 120
 CLOCK_WAIT = 30
 GUEST_LOCK_WAIT = CLOCK_WAIT + SERVICE_START_TIMEOUT + READY_WAIT + 60
@@ -804,9 +772,6 @@ def guest_process(proc):
         identities = qemu_options(args, ('-uuid',))
         if len(identities) == 1:
             guest['uuid_sha256'] = uuid_digest(identities[0])
-        # libvirt supplies the type; omvm adds a separate -machine clause
-        # containing only identity/storage properties. Those do not select
-        # another type. Duplicate or conflicting explicit types still fail.
         guest['machine_verified'] = [types for types in machine_types(args) if types] == [['vmapple']]
     except Failure:
         guest = {'pid': pid, 'name': None}
@@ -815,7 +780,6 @@ def guest_process(proc):
     except (Failure, OSError):
         after = None
     if before is None or after != before:
-        # Retain the physical slot without binding old argv to a recycled PID.
         return {'pid': pid, 'name': None}
     guest['start'] = before
     return guest
@@ -838,7 +802,6 @@ def process_start(pid):
         value = Path(f'/proc/{pid}/stat').read_text()
     except (FileNotFoundError, ProcessLookupError):
         return None
-    # comm can contain whitespace and parentheses; the last ')' ends it.
     fields = value.rsplit(')', 1)
     require(len(fields) == 2, 'cannot verify process identity')
     try:
@@ -911,10 +874,6 @@ def reservation_slots(directory, running):
             and guest.get('machine_verified') is True
             for guest in running)
         if not represented:
-            # Daemon death/PID reuse does not prove that an orphaned pre-exec
-            # launch child is gone. Only started/begin binds an exact QEMU;
-            # an old/unbound record remains pending until its owning release
-            # or explicit all-off cleanup.
             pending.add(record['vm'])
     return len(running) + len(pending), set(names), pending
 
@@ -974,7 +933,6 @@ def pid_file_locked(st, pid):
     """A number alone is not provenance: QEMU must own the inode's POSIX lock."""
     for line in Path('/proc/locks').read_text().splitlines():
         fields = line.split()
-        # Blocked waiter lines have an extra '->'; they do not own a lock.
         if len(fields) != 8 or fields[1:4] != ['POSIX', 'ADVISORY', 'WRITE']:
             continue
         try:
@@ -1093,8 +1051,6 @@ def gate_two(cfg, name, operation, root, managed):
     if managed:
         command(['/usr/bin/systemctl', 'start', unit(name)], timeout=SERVICE_START_TIMEOUT)
         ready(cfg, name, acl=True)
-    # Another reserved launch can become a QEMU while this hook waits. Count
-    # again, still under guest.lock, before admitting this pending prepare.
     slots, names, pending = reservation_slots(directory, running_guest_processes())
     require(name not in names and name not in pending, 'this macOS guest is already running or reserved')
     require(slots < 2, 'two macOS guests or pending starts already occupy the two-VM limit')
@@ -1177,7 +1133,6 @@ def wait_for_clock(timeout=CLOCK_WAIT):
                                  timeout=min(5,remaining)).strip()
             if synchronized==b'yes':return
         except (Failure,OSError,subprocess.TimeoutExpired):
-            # Unavailable time service is not evidence of a synchronized clock.
             pass
         remaining=deadline-time.monotonic()
         if remaining<=0:break
@@ -1222,12 +1177,8 @@ def gate(cfg,name,operation,phase,xml):
         require(not running, 'another macOS guest is running; stop it before starting this VM')
         if reservation.exists():
             active=json.loads(secure_file(reservation,4096))
-            # release/end owns clearing successful or aborted prepares. Never time out
-            # an uncertain reservation while the same libvirt daemon could still start.
             require(not Path('/proc/'+str(active['daemon_pid'])).exists(),
                     'another VM start is reserved; wait for release/end or inspect the daemon')
-        # Only guest launch depends on clock synchronization. Existing helpers
-        # can start at boot without network access and are never reinitialized here.
         wait_for_clock()
         if reservation.exists():
             reservation.unlink()
@@ -1235,8 +1186,6 @@ def gate(cfg,name,operation,phase,xml):
             command(['/usr/bin/systemctl','start',unit(name)],timeout=SERVICE_START_TIMEOUT)
             ready(cfg,name,acl=True)
         record={'vm':name,'daemon_pid':os.getppid()}
-        # sudo's parent may be the hook shell, which is short-lived. Record the
-        # nearest virtqemud ancestor instead so a crashed hook cannot clear a live start.
         pid=os.getppid()
         command_line=''
         for _ in range(12):
@@ -1270,8 +1219,6 @@ def main():
         validate(cfg); print('manifest verified')
     elif a.action=='provider':
         if provider_pin_stale(cfg):
-            # The pacman hook that follows kernel updates did not run (an older
-            # omvm, or hooks skipped): re-pin, fully verified, then go on.
             repin()
             cfg=config()
         ensure_provider(cfg)

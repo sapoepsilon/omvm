@@ -1,5 +1,3 @@
-// metalbench: per-command-buffer round trip and throughput on the guest's Metal device.
-// usage: metalbench [iterations]   prints one line per test: median / p90 / max ms or a rate.
 import Metal
 import Foundation
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -78,13 +76,11 @@ rt("compute 1 group") { cb in let e = cb.makeComputeCommandEncoder()!; e.setComp
 rt("render clear 64x64") { cb in render(cb, small, 0) }
 rt("render 1 tri 64x64") { cb in render(cb, small, 1) }
 rt("blit 4KB") { cb in let e = cb.makeBlitCommandEncoder()!; e.copy(from: bp, sourceOffset: 0, to: bq, destinationOffset: 0, size: 4096); e.endEncoding() }
-// shared-buffer readback: CPU write, GPU saxpy, CPU read (a frame of compute in an app)
 rt("compute+cpu touch 64KB") { cb in
     by.contents().storeBytes(of: 1, as: Float.self)
     let e = cb.makeComputeCommandEncoder()!; e.setComputePipelineState(saxpy)
     e.setBuffer(by, offset: 0, index: 0); e.setBuffer(bx, offset: 0, index: 1); e.setBytes(&a, length: 4, index: 2)
     e.dispatchThreads(MTLSize(width: 16384, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)); e.endEncoding() }
-// pipelined: many command buffers in flight, wait for the last
 func pipelined(_ name: String, _ k: Int, _ body: (MTLCommandBuffer) -> Void) {
     var best = Double.infinity
     for _ in 0..<3 {
@@ -96,8 +92,6 @@ func pipelined(_ name: String, _ k: Int, _ body: (MTLCommandBuffer) -> Void) {
 }
 pipelined("pipelined empty", 500) { _ in }
 pipelined("pipelined render 1080p", 300) { cb in render(cb, big, 1) }
-// cold pipelines: a shader the host has never seen, compiled in the guest, then its first use
-// (the host translates it then); and the same pipeline's second use
 do {
     let salt = UInt64(Date().timeIntervalSince1970 * 1000)
     var mk: [Double] = [], first: [Double] = [], second: [Double] = []
@@ -129,7 +123,6 @@ do {
     }
     stats("new pipeline: guest compile", mk); stats("new pipeline: first use rt", first); stats("new pipeline: second use rt", second)
 }
-// throughput
 func timed(_ name: String, _ reps: Int, _ unit: Double, _ uname: String, _ body: (MTLCommandBuffer) -> Void) {
     var best = Double.infinity
     for _ in 0..<4 { let cb = q.makeCommandBuffer()!; for _ in 0..<reps { body(cb) }

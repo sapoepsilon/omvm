@@ -37,23 +37,17 @@ import xml.etree.ElementTree as ET
 
 QEMU_NS = "http://libvirt.org/schemas/domain/qemu/1.0"
 ET.register_namespace("qemu", QEMU_NS)
-# omvm's <metadata> element. Domains defined before 2026-11 carry the old
-# namespace; both are read and each is written back as it was found.
 OMVM_NS = "urn:omvm:domain:1"
 OMVM_NS_OLD = "https://github.com/sapoepsilon/omvm"
 OMVM_NAMESPACES = {"omvm": OMVM_NS, "omvmold": OMVM_NS_OLD}
 for _prefix, _ns in OMVM_NAMESPACES.items():
     ET.register_namespace(_prefix, _ns)
 Q = "{%s}" % QEMU_NS
-# Environment that local mode adds (and remote mode removes).
 LOCAL_ENV = ("REIMS_VGPU_WINDOW_REFRESH", "REIMS_VGPU_WINDOW_BORDERLESS",
              "WAYLAND_DISPLAY", "REIMS_VGPU_STATS", "REIMS_VGPU_TRACE",
              "REIMS_VGPU_TRACE_GATE", "REIMS_VGPU_TUNE")
 RES_PREFIX = "apple-gfx-mmio.resolution="
 SAVED_ICD = "OMVM_REMOTE_VK_DRIVER_FILES"
-# reims-vgpu's cap on the display modes and VBL it offers the guest (qemu-fleet's
-# reims; steelbrain's ignores it and offers the window's rate). `omvm virt`
-# writes 60 for the headless remote mode; local mode runs at the panel's rate.
 MAX_REFRESH = "REIMS_VGPU_MAX_REFRESH_HZ"
 REMOTE_MAX_REFRESH = "60"
 
@@ -101,7 +95,6 @@ def drop_resolution(c):
 
 
 def add_arg_pair(c, flag, value):
-    # args must precede env elements in libvirt's schema
     envs = c.findall(Q + "env")
     idx = list(c).index(envs[0]) if envs else len(c)
     for off, v in enumerate((flag, value)):
@@ -160,19 +153,15 @@ def main():
         set_env(c, "REIMS_VGPU_WINDOW_BORDERLESS", "1")
         set_env(c, "WAYLAND_DISPLAY", wl)
         set_env(c, "XDG_RUNTIME_DIR", xdg)
-        # Latency tooling (docs/graphics.md "Pointer latency"): reims-vgpu writes its
-        # trace only while the gate file exists, and reads run-time settings (the
-        # window's present mode) from the tune file.
         cache = os.path.expanduser("~/.cache/reims-vgpu")
         set_env(c, "REIMS_VGPU_TRACE", f"{cache}/trace.log")
         set_env(c, "REIMS_VGPU_TRACE_GATE", f"{cache}/trace.on")
         set_env(c, "REIMS_VGPU_TUNE", f"{cache}/tune")
-        if len(sys.argv) > 7 and sys.argv[7] == "1":   # frame rates, once a second, in the libvirt log
+        if len(sys.argv) > 7 and sys.argv[7] == "1":
             set_env(c, "REIMS_VGPU_STATS", "1")
     elif what == "remote":
         g = ET.Element("graphics", type="vnc", autoport="yes", listen="127.0.0.1")
         ET.SubElement(g, "listen", type="address", address="127.0.0.1")
-        # keep libvirt's device order: graphics right after the emulator
         emu = devices.find("emulator")
         devices.insert(list(devices).index(emu) + 1 if emu is not None else 0, g)
         set_env(c, "REIMS_VGPU_WINDOW", "0")
@@ -184,8 +173,6 @@ def main():
 
 def write(dom):
     out = ET.tostring(dom, encoding="unicode")
-    # ElementTree prefixes omvm's metadata (omvm:omvm); give it back its default
-    # namespace, as `omvm virt` wrote it, so a round trip leaves the XML as it was
     for prefix, ns in OMVM_NAMESPACES.items():
         if ' xmlns:%s="%s"' % (prefix, ns) not in out:
             continue

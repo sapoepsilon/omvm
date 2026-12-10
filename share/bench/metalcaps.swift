@@ -48,9 +48,7 @@ f["maxTransferRate"] = d.maxTransferRate
 f["architecture"] = d.architecture.name
 o["features"] = f
 
-// Functional probes of Metal 3 features: does the device actually make the objects?
 var p: [String: Any] = [:]
-// mesh shader pipeline
 let src = """
 #include <metal_stdlib>
 using namespace metal;
@@ -77,7 +75,6 @@ do {
     p["meshPipeline"] = "ok \(st)".prefix(40).description
   } catch { p["meshPipeline"] = "error: \(error.localizedDescription)" }
 } catch { p["meshLibrary"] = "error: \(error.localizedDescription)" }
-// sparse heap: the paravirtual driver asserts on it, so it runs in a child process
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "sparse" {
   let hd = MTLHeapDescriptor()
   hd.type = .sparse
@@ -95,12 +92,10 @@ do {
   let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
   p["sparseHeap"] = text.contains("sparse-ok") ? "ok" : (c.terminationReason == .uncaughtSignal ? "driver assertion (signal \(c.terminationStatus))" : "nil")
 } catch { p["sparseHeap"] = "error: \(error.localizedDescription)" }
-// IO command queue (fast resource loading)
 do {
   let q = try d.makeIOCommandQueue(descriptor: MTLIOCommandQueueDescriptor())
   p["ioCommandQueue"] = "ok \(type(of: q))"
 } catch { p["ioCommandQueue"] = "error: \(error.localizedDescription)" }
-// acceleration structure sizes (ray tracing)
 if d.supportsRaytracing {
   let g = MTLAccelerationStructureTriangleGeometryDescriptor()
   g.triangleCount = 1

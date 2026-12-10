@@ -29,7 +29,7 @@ if 1 not in types:
 s.sendall(b"\x01")
 if struct.unpack(">I", recv(4))[0] != 0:
     sys.exit("security failed")
-s.sendall(b"\x01")  # shared
+s.sendall(b"\x01")
 try:
     fw, fh = struct.unpack(">HH", recv(4))
 except EOFError:
@@ -38,12 +38,11 @@ except EOFError:
 recv(16)
 recv(struct.unpack(">I", recv(4))[0])
 print(f"server desktop {fw}x{fh}")
-encs = [0, -223, -308]  # raw, DesktopSize, ExtendedDesktopSize
+encs = [0, -223, -308]
 s.sendall(struct.pack(">BxH", 2, len(encs)) + b"".join(struct.pack(">i", e) for e in encs))
-if w == 0:  # only report the current size
+if w == 0:
     sys.exit(0)
 s.sendall(struct.pack(">BxHHBx", 251, w, h, 1) + struct.pack(">IHHHHI", 0, 0, 0, w, h, 0))
-# Read the replies: framebuffer updates carrying ExtendedDesktopSize rects.
 s.settimeout(1.0)
 deadline = time.time() + float(sys.argv[4]) if len(sys.argv) > 4 else time.time() + 8
 reasons = {0: "ok", 1: "by admin", 2: "out of resources", 3: "invalid layout", 4: "forwarded"}

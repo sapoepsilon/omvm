@@ -85,7 +85,7 @@ def main():
     lib.libusb_close(h)
     if rc < 0:
         sys.exit(f"usb-apple-mode: mode switch failed (libusb {rc})")
-    for _ in range(40):  # the phone drops off and comes back with a new device number
+    for _ in range(40):
         time.sleep(0.25)
         now = devnum(bp)
         if now and now != before:

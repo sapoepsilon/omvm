@@ -17,8 +17,6 @@ if count==0:
     if len(re.findall(r'(?m)^exec .+ virt-hook "\$1" "\$2" "\$3"$',text))!=1:
         raise SystemExit('unrecognized hook; preserve it and merge the readiness call manually')
 elif count!=1:raise SystemExit('ambiguous hook; not modified')
-# All vmapple guests share the hardware owner, including a VM outside IMAGES.
-# The root gate parses XML and ignores non-vmapple guests.
 guard=r'(?m)^(\[ -f .+/vms/\$1/ssh_port" \] \|\| exit 0)$'
 new=re.sub(guard,r'case "$2/$3" in prepare/begin|started/begin|release/end) ;; *) \1 ;; esac',new)
 new=new.replace('case "$2/$3" in prepare/begin|release/end) ;; *) ',

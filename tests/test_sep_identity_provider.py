@@ -288,7 +288,6 @@ class ProviderTest(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "Linux anonymous fds required")
     def test_openssl_independently_verifies_signature_and_rejects_tampering(self):
-        # Ephemeral software test key exists only in memory and anonymous fds.
         key = subprocess.check_output(["/usr/bin/openssl", "genpkey", "-algorithm", "EC",
                                        "-pkeyopt", "ec_paramgen_curve:P-256", "-outform", "DER"])
         fd = os.memfd_create("ephemeral-provider-test", os.MFD_CLOEXEC)
@@ -303,8 +302,6 @@ class ProviderTest(unittest.TestCase):
             point = public[-65:]
             PROVIDER.verify_signature(point, payload, signature)
             digest = PROVIDER.hashlib.sha256(payload).digest()
-            # An ECDSA-SHA256(message) signature also verifies directly over
-            # SHA256(message), but must fail if that digest is hashed again.
             PROVIDER.verify_signature(point, digest, signature, prehashed=True)
             with self.assertRaises(OSError):
                 PROVIDER.verify_signature(point, digest, signature)
@@ -330,7 +327,6 @@ class ProviderTest(unittest.TestCase):
                 while not path.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertTrue(path.exists())
-                # Wait for post-bind ownership before inspecting it.
                 while path.stat().st_uid != allowed_uid and time.monotonic() < deadline:
                     time.sleep(0.01)
                 info = path.stat()

@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# One-shot macOS step for the macOS-VM-on-Omarchy project. Run from native
-# macOS on this MacBook:
-#
-#   (staged by `omvm macos-step`, which prints the exact command)
-#
-# It:
-#  1. shrinks the macOS APFS container to (used + HEADROOM_GB) and creates an
-#     exFAT partition VMXFER in the freed space (asks first);
-#  2. restores a pristine macOS 26.4 Tahoe VM bundle with Virtualization.framework
-#     (aquarat/apple-macos-arm64-vm-guest images/host/macos-restore.sh);
-#  3. writes to VMXFER: the bundle (tar.gz), AVPBooter, a disk image of the
-#     installed Xcode.app, host info, checksums;
-#  4. reboots (back into Omarchy, since macOS was a one-time boot).
-# Rerunnable: finished steps are skipped.
 set -euo pipefail
 
 REPO=https://github.com/aquarat/apple-macos-arm64-vm-guest.git
@@ -20,7 +6,7 @@ REPO_COMMIT=2ec3cb8745e81c368276852b0a2a8688875e5325
 WORK="${WORK:-$HOME/vmwork}"
 XFER=/Volumes/VMXFER
 BUNDLE=tahoe-26.4-25E246-restore
-HEADROOM_GB="${HEADROOM_GB:-100}"   # free space left inside macOS after the shrink
+HEADROOM_GB="${HEADROOM_GB:-100}"
 MIN_XFER_GB=60
 
 die() { echo; echo "ERROR: $*" >&2; echo "Nothing was rebooted. Take a photo of this and keep it for troubleshooting." >&2; exit 1; }
@@ -37,7 +23,6 @@ say "sudo (password once; kept alive while this runs)"
 sudo -v
 while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done 2>/dev/null &
 
-# ---------- 1. shared exFAT partition ----------
 if ! test -d "$XFER"; then
     info="$(diskutil info -plist / )"
     container="$(printf '%s' "$info" | "$PY" -c 'import plistlib,sys;print(plistlib.loads(sys.stdin.buffer.read())["APFSContainerReference"])')"
@@ -66,7 +51,6 @@ else
 fi
 df -h "$XFER" | tail -1
 
-# ---------- 2. restore the VM bundle ----------
 free_gb=$(df -g "$HOME" | awk 'NR==2{print $4}')
 say "free inside macOS: ${free_gb} GB (restore needs ~60)"
 mkdir -p "$WORK"
@@ -82,7 +66,6 @@ else
 fi
 ls "$WORK/$BUNDLE"/extras/
 
-# ---------- 3. copy to VMXFER ----------
 say "AVPBooter on this Mac: $(cd "$WORK/$BUNDLE/extras" && ls AVPBooter.vmapple2.*.bin)"
 cp "$WORK/$BUNDLE"/extras/AVPBooter.vmapple2.*.bin "$XFER/"
 sw_vers > "$XFER/host-sw_vers.txt"

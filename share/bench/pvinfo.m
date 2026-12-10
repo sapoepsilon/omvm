@@ -1,4 +1,3 @@
-// Dump what the guest's paravirtual Metal driver holds about the host device.
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
@@ -27,13 +26,11 @@ int main(void) {
       @try { printf("%s = %s\n", k.UTF8String, [[[o valueForKey:k] description] UTF8String]); }
       @catch (NSException *e) { printf("%s: (no key)\n", k.UTF8String); }
     }
-    // The device-info struct: named u32 slots in the host's key order.
     Ivar iv = class_getInstanceVariable(object_getClass(o), "_deviceInfo");
     if (iv) {
       const char *enc = ivar_getTypeEncoding(iv);
       ptrdiff_t off = ivar_getOffset(iv);
       const uint32_t *p = (const uint32_t *)((const uint8_t *)(__bridge void *)o + off);
-      // The encoding lists "Name"(?="u"I"f"f) per slot.
       const char *s = enc; int i = 0;
       while ((s = strchr(s, '"'))) {
         const char *e = strchr(s + 1, '"'); if (!e) break;

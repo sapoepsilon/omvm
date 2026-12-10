@@ -37,24 +37,23 @@ gi.require_version("Graphene", "1.0")
 from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
 APP_ID = "org.omvm.omac"
-MENUBAR_FALLBACK = 24  # points; the real height comes from `omac windows --all`
-MENU_MARGIN = 75  # transparent shadow margin around menus (layer 101) on macOS 27
-CORNER = 10  # guest window corner radius, points
+MENUBAR_FALLBACK = 24
+MENU_MARGIN = 75
+CORNER = 10
 
 T0 = time.monotonic()
-faulthandler.register(signal.SIGUSR1, all_threads=True)  # kill -USR1: Python stacks to stderr
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 
 
 def die_with_parent():
     """preexec_fn: children get SIGTERM when this process dies, even by SIGKILL."""
-    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)
 
 
 def log(*a):
     print(f"[seamless {time.monotonic() - T0:8.3f}]", *a, file=sys.stderr, flush=True)
 
 
-# ------------------------------------------------------------------ RFB client
 class RFB:
     """Minimal RFB 3.8 client: no auth, 32-bit BGRX, Raw/CopyRect/DesktopSize/Cursor.
 
@@ -110,14 +109,13 @@ class RFB:
         self.sock.sendall(b"\x01")
         if struct.unpack(">I", self._recv(4))[0] != 0:
             raise RuntimeError("VNC security handshake failed")
-        self.sock.sendall(b"\x01")  # shared: other viewers stay connected
+        self.sock.sendall(b"\x01")
         w, h = struct.unpack(">HH", self._recv(4))
         self._recv(16)
         ln = struct.unpack(">I", self._recv(4))[0]
         self.name = self._recv(ln).decode(errors="replace")
         self.w, self.h = w, h
         self.fb = bytearray(w * h * 4)
-        # 32 bpp, depth 24, little endian, true colour, red<<16 green<<8 blue: bytes B G R X
         pf = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
         self.sock.sendall(b"\x00\x00\x00\x00" + pf)
         encs = [self.ENC_COPYRECT, self.ENC_RAW, self.ENC_DESKTOPSIZE, self.ENC_CURSOR]
@@ -152,12 +150,12 @@ class RFB:
                 t = self._recv(1)[0]
                 if t == 0:
                     self._update()
-                elif t == 1:  # SetColourMapEntries (not used with true colour)
+                elif t == 1:
                     _, _, n = struct.unpack(">BHH", self._recv(5))
                     self._recv(6 * n)
-                elif t == 2:  # Bell
+                elif t == 2:
                     pass
-                elif t == 3:  # ServerCutText
+                elif t == 3:
                     self._recv(3)
                     self._recv(struct.unpack(">I", self._recv(4))[0])
                 else:
@@ -227,14 +225,10 @@ class RFB:
         return out
 
 
-# ------------------------------------------------------------------ key mapping
-# GDK keyvals are X keysyms, which QEMU's VNC server maps to guest key codes.
-# Like omvm's VNC viewer (docs/omac.md): Super -> Command, Alt -> Option,
-# Ctrl -> Control, all sent as they are (QEMU maps Super_L/Meta_L to the HID GUI key).
 KEYSYM_REMAP = {
-    0xFFE7: 0xFFEB,  # Meta_L  -> Super_L (Command)
-    0xFFE8: 0xFFEC,  # Meta_R  -> Super_R
-    0xFE03: 0xFFEA,  # ISO_Level3_Shift (AltGr) -> Alt_R (right Option)
+    0xFFE7: 0xFFEB,
+    0xFFE8: 0xFFEC,
+    0xFE03: 0xFFEA,
 }
 SHIFT_L, SUPER_L = 0xFFE1, 0xFFEB
 
@@ -249,7 +243,6 @@ def intersects(a, b):
     return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
 
 
-# ------------------------------------------------------------------ painting
 class Crop(Gtk.Widget):
     """Paints guest rectangles (the window and, above it, the menu bar strip) scaled
     to fit with letterboxing, and maps host widget coordinates back to the guest."""
@@ -259,15 +252,14 @@ class Crop(Gtk.Widget):
     def __init__(self, app, owner):
         super().__init__()
         self.app = app
-        self.owner = owner  # HostWindow or Overlay: provides parts() and round_corners
-        self.tex = []  # [(texture, canvas rect)]
+        self.owner = owner
+        self.tex = []
         self.dirty = True
         self.draws = 0
         self.set_focusable(True)
         self.set_hexpand(True)
         self.set_vexpand(True)
 
-    # canvas = the parts laid out unscaled; geometry = scale + offset in the widget
     def geometry(self):
         cw, ch = self.owner.canvas_size()
         W, H = max(1, self.get_width()), max(1, self.get_height())
@@ -280,12 +272,10 @@ class Crop(Gtk.Widget):
         for gx, gy, w, h, cx0, cy0 in self.owner.parts():
             if cx0 <= cx < cx0 + w and cy0 <= cy < cy0 + h:
                 return gx + (cx - cx0), gy + (cy - cy0)
-        # outside every part (letterbox): clamp into the main part
         gx, gy, w, h, cx0, cy0 = self.owner.parts()[-1]
         return gx + min(max(cx - cx0, 0), w - 1), gy + min(max(cy - cy0, 0), h - 1)
 
     def do_size_allocate(self, w, h, baseline):
-        # a custom parent must place its popovers (the guest's menus) itself
         for o in getattr(self.owner, "overlays", {}).values():
             o.place()
             o.pop.present()
@@ -331,7 +321,7 @@ class Input:
     the GTK event and call the input_* methods, which --selftest and the control
     socket call too."""
 
-    BUTTONS = {1: 1, 2: 2, 3: 4}  # GDK button -> RFB mask bit (left, middle, right)
+    BUTTONS = {1: 1, 2: 2, 3: 4}
 
     def __init__(self, app, crop):
         self.app, self.crop = app, crop
@@ -372,11 +362,11 @@ class Input:
         self.app.stat_input(pressed)
 
     def input_scroll(self, dx, dy, unit=Gdk.ScrollUnit.WHEEL):
-        step = 1.0 if unit == Gdk.ScrollUnit.WHEEL else 20.0  # touchpad: ~20 px per click
+        step = 1.0 if unit == Gdk.ScrollUnit.WHEEL else 20.0
         self.sx += dx / step
         self.sy += dy / step
         gx, gy = self.last
-        for acc, neg, pos in (("sy", 8, 16), ("sx", 32, 64)):  # wheel up/down, left/right
+        for acc, neg, pos in (("sy", 8, 16), ("sx", 32, 64)):
             v = getattr(self, acc)
             while abs(v) >= 1:
                 bit = pos if v > 0 else neg
@@ -390,7 +380,7 @@ class Input:
         if pressed:
             self.keys.add(ks)
         elif ks not in self.keys:
-            return  # a release without our press (focus came in with the key down)
+            return
         else:
             self.keys.discard(ks)
         self.app.rfb.key(ks, pressed)
@@ -413,7 +403,6 @@ def attach_keys(widget, inp):
     widget.add_controller(k)
 
 
-# ------------------------------------------------------------------ windows
 class Overlay:
     """A guest menu/popover/sheet/prompt shown as a popover of its app's host window."""
 
@@ -464,7 +453,6 @@ class Overlay:
         s = self.host.crop.geometry()[0]
         self.crop.set_size_request(max(1, int(w * s)), max(1, int(h * s)))
         hx, hy = self.host.guest_to_host(x, y)
-        # anchor inside the parent, the rest as offset (xdg anchor rects must stay inside)
         W, H = max(1, self.host.crop.get_width()), max(1, self.host.crop.get_height())
         ax, ay = int(min(max(hx, 0), W - 1)), int(min(max(hy - 1, 0), H - 1))
         r = Gdk.Rectangle()
@@ -485,9 +473,7 @@ class HostWindow:
     def __init__(self, app, info):
         self.app, self.info = app, info
         self.id = info["id"]
-        self.closing = False  # we close it (guest window gone): no Cmd+W
-        # Popovers (xdg_popup) only once the compositor has mapped us: GDK waits for
-        # a popup's first configure, which never comes for an unmapped parent.
+        self.closing = False
         self.ready = False
         self.pending_overlays = None
         self.close_sent = 0.0
@@ -616,7 +602,6 @@ class HostWindow:
         self.win.destroy()
 
 
-# ------------------------------------------------------------------ the app
 class Seamless:
     def __init__(self, a):
         self.a = a
@@ -627,8 +612,8 @@ class Seamless:
         self.loop = GLib.MainLoop()
         self.rfb = None
         self.cursor = None
-        self.windows = {}  # guest window id -> HostWindow
-        self.closed_by_user = {}  # guest window id -> time the user closed it on the host
+        self.windows = {}
+        self.closed_by_user = {}
         self.snapshot = None
         self.watch = None
         self.shell = None
@@ -640,10 +625,9 @@ class Seamless:
         self.pending_damage = []
         self.damage_scheduled = False
         self.ctl_clients = []
-        self.probe = None  # (time, window id): key sent, waiting for its pixels
+        self.probe = None
         self.probes = []
 
-    # ---- startup
     def run(self):
         GLib.set_prgname(APP_ID)
         GLib.set_application_name("macOS (omac)")
@@ -704,12 +688,10 @@ class Seamless:
         GLib.io_add_watch(ch, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.watch_line)
 
     def start_shell(self):
-        # one long-lived guest shell for `open -b` (focus sync): no SSH handshake per focus change
         self.shell = subprocess.Popen(self.omac("shell", "/bin/sh"), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, env=self.env(), text=True,
                                       preexec_fn=die_with_parent)
 
-    # ---- guest window list
     def watch_line(self, ch, cond):
         try:
             status, line, _, _ = ch.read_line()
@@ -747,7 +729,6 @@ class Seamless:
                 top.append(w)
             else:
                 sheets.append(dict(w, parent=parent["id"]))
-        # a sheet of a sheet belongs to the outermost window
         ids = {w["id"] for w in top}
         by_id = {w["id"]: w for w in sheets}
         for sh in sheets:
@@ -769,7 +750,7 @@ class Seamless:
             if hw:
                 hw.update(w)
             elif w["id"] in self.closed_by_user and now - self.closed_by_user[w["id"]] < 3:
-                continue  # Cmd+W sent; give the app a moment (a save sheet keeps it open)
+                continue
             else:
                 if w["id"] in self.closed_by_user:
                     log(f"window {w['id']} still open in the guest after close: showing it again")
@@ -777,7 +758,6 @@ class Seamless:
                 self.map_times[w["id"]] = (now, snap.get("t"))
                 log(f"window {w['id']} {w.get('owner')} ({w.get('bundle')}) {w['bounds']}: new host window")
                 self.windows[w["id"]] = HostWindow(self, w)
-        # overlays go to the frontmost host window of the same pid; prompts to the frontmost window
         by_pid = {}
         for w in wins:
             if w["id"] in self.windows:
@@ -800,7 +780,6 @@ class Seamless:
             log(f"window {hw.id} mapped {1000 * (time.monotonic() - t[0]):.0f} ms after its watch line"
                 f" (guest t={t[1]}, host now={int(time.time() * 1000)})")
 
-    # ---- VNC callbacks (reader thread -> main loop)
     def vnc_update(self, rects):
         with self.rfb.fblock:
             self.pending_damage.extend(rects)
@@ -851,7 +830,6 @@ class Seamless:
     def vnc_closed(self, why):
         GLib.idle_add(self.quit, f"vnc closed: {why}")
 
-    # ---- focus and close (no guest permissions needed)
     def guest_cmd(self, cmd):
         if self.shell and self.shell.poll() is None:
             try:
@@ -870,14 +848,13 @@ class Seamless:
         if not wins or wins[0]["id"] == hw.id or wins[0]["id"] in hw.overlays:
             return
         if wins[0]["pid"] != hw.info["pid"] and hw.info.get("bundle"):
-            # another app is in front: activate this one (LaunchServices, no Automation grant)
             self.guest_cmd("open -b " + sh_quote(hw.info["bundle"]))
         else:
             self.click_titlebar(hw)
 
     def click_titlebar(self, hw):
         x, y, w, h = hw.bounds()
-        gx, gy = x + w // 2, y + 4  # top edge of the title bar: draggable, no controls
+        gx, gy = x + w // 2, y + 4
         self.rfb.pointer(gx, gy, 0)
         self.rfb.pointer(gx, gy, 1)
         self.rfb.pointer(gx, gy, 0)
@@ -900,7 +877,7 @@ class Seamless:
             return False
         GLib.timeout_add(150, cmd_w)
 
-        def recheck():  # still there (a save sheet, an app without Cmd+W): show it again
+        def recheck():
             if self.snapshot and not self.quitting:
                 self.apply(self.snapshot)
             return False
@@ -909,7 +886,6 @@ class Seamless:
             o.destroy()
         hw.overlays.clear()
 
-    # ---- stats, control, selftest
     def stat_input(self, pressed):
         self.n_input += 1
 
@@ -962,7 +938,7 @@ class Seamless:
                                 for hw in self.windows.values()], "menubar_h": self.menubar_h if self.menubar else 0}
         if op == "stats":
             return self.stats()
-        if op == "drag":  # guest coordinates, raw: {"from": [x, y], "to": [x, y]} (test setup)
+        if op == "drag":
             (x0, y0), (x1, y1) = req["from"], req["to"]
             self.rfb.pointer(x0, y0, 0)
             self.rfb.pointer(x0, y0, 1)
@@ -977,7 +953,7 @@ class Seamless:
         hw = self.find(req)
         if hw is None:
             return {"error": "no such window"}
-        if op == "click":  # host widget coordinates, through the GTK handlers' methods
+        if op == "click":
             x, y = req["x"], req["y"]
             hw.input.input_motion(x, y)
             hw.input.input_button(req.get("button", 1), True, x, y)
@@ -998,7 +974,7 @@ class Seamless:
                 if shift:
                     hw.input.input_key(SHIFT_L, False)
             return {"ok": True}
-        if op == "key":  # {"keyval": 0x77, "mods": [0xffeb]}
+        if op == "key":
             for m in req.get("mods", []):
                 hw.input.input_key(m, True)
             hw.input.input_key(req["keyval"], True)
@@ -1006,7 +982,7 @@ class Seamless:
             for m in reversed(req.get("mods", [])):
                 hw.input.input_key(m, False)
             return {"ok": True}
-        if op == "probe":  # key in, time until VNC sends pixels of that window (input-to-photon over VNC)
+        if op == "probe":
             self.probe = (time.monotonic(), hw.id)
             hw.input.input_key(req.get("keyval", 0x78), True)
             hw.input.input_key(req.get("keyval", 0x78), False)
@@ -1016,7 +992,7 @@ class Seamless:
         if op == "focus":
             self.focus_guest(hw)
             return {"ok": True}
-        if op == "close":  # as if the user closed the host window
+        if op == "close":
             hw.win.close()
             return {"ok": True}
         return {"error": f"unknown op {op}"}
@@ -1089,7 +1065,6 @@ class Seamless:
         print(json.dumps({"selftest": "sent", "window": hw["id"], "host_click": [W / 2, H * 0.6],
                           "guest_click": click.get("guest"), "typed": text, "ok": typed}), flush=True)
 
-    # ---- exit
     def quit(self, why="quit"):
         if not self.quitting:
             self.quitting = True

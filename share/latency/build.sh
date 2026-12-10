@@ -1,7 +1,4 @@
 #!/bin/bash
-# Build the host helpers of the latency rig into ~/.cache/omvm-latency:
-# pixpoll (a persistent wlr-screencopy pixel poller) and flipwin (a fullscreen shm
-# window that flips colour per stdin line and reports wp_presentation times).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; out=~/.cache/omvm-latency; mkdir -p "$out"; cd "$out"
 sc="$(ls ~/.cargo/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-screencopy-unstable-v1.xml 2>/dev/null | head -1)"

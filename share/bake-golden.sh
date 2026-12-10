@@ -3,21 +3,12 @@
 # Derived from scripts/bake-golden.sh in aquarat/apple-macos-arm64-vm-guest
 # (GPL-2.0-or-later); modified for omvm to log in as the configured guest
 # account (upstream's always logs in as aquarat).
-#
-#   bake-golden.sh <src-golden-dir> <dst-golden-dir> "<note>" <command...>
-#
-# Derive a new golden bundle by running a provisioning command (over SSH as
-# GUEST_USER, stdin passed through) in a guest booted from an existing one,
-# then shutting it down cleanly. On success the guest's disk/AUX/vm.json are
-# reflinked into <dst>/guest, made read-only, and a manifest and README note
-# are written.
 set -euo pipefail
 
 repo_root="${OMVM_REPO:?set OMVM_REPO}"
 src="$1"; dst="$2"; note="$3"; shift 3
 key="${RUNNER_KEY:?set RUNNER_KEY}"
-user="${GUEST_USER:?set GUEST_USER}"   # the guest account (omvm: OMVM_GUEST_USER)
-# Guest size: omvm passes CPUS/RAM; run alone, the host-derived default (vm-size.py).
+user="${GUEST_USER:?set GUEST_USER}"
 if [ -z "${CPUS:-}" ] || [ -z "${RAM:-}" ]; then
     def_size="$(python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/vm-size.py" defaults)" || def_size=""
     read -r def_cpus def_ram <<<"$def_size" || true
@@ -37,8 +28,6 @@ ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
           -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
           -p "$port" "$user@127.0.0.1")
 
-# Boot with retries: some macOS 26 boots stall before networking (upstream
-# docs/NOTES.md, early-boot stall). A stalled guest is quit and a fresh clone booted.
 booted=0
 for attempt in 1 2 3; do
     GOLDEN="$src" SSH_PORT="$port" "$repo_root/scripts/vm-run.sh" start "$name"

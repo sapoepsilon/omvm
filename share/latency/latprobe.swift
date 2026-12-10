@@ -1,8 +1,3 @@
-// latprobe: full-screen window that turns white when the pointer is on the right half and
-// black on the left, the moment the mouse-moved event arrives; prints "m <wall> <x> <side>"
-// per event, and answers "p" on stdin with "t <wall>" (for host/guest clock offset).
-// "a <seconds> [hz]" on stdin flips the colour on a timer (120 Hz unless given) for that long:
-// guest frames with no pointer motion on the host (prints "a done").
 import AppKit
 import QuartzCore
 setvbuf(stdout, nil, _IOLBF, 0)

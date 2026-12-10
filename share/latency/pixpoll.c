@@ -1,7 +1,3 @@
-// pixpoll X Y: keeps one wlr-screencopy request for a 1x1 region of the first output
-// outstanding, and prints "<monotonic_raw ns> <ready ns monotonic> <red>" whenever the
-// red byte crosses 128 (and "first" on the first frame). One persistent connection,
-// so the sampling is the compositor's frames, not a process spawn per sample.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +50,6 @@ int main(int argc, char **argv) {
         uint64_t t = now(CLOCK_MONOTONIC_RAW);
         zwlr_screencopy_frame_v1_destroy(f);
         if (failed) { fprintf(stderr, "failed\n"); usleep(10000); continue; }
-        // XRGB/ARGB8888 little endian: byte 2 is red; bgr formats: byte 0
         unsigned char *p = data; int red = (bfmt == WL_SHM_FORMAT_XBGR8888 || bfmt == WL_SHM_FORMAT_ABGR8888) ? p[0] : p[2];
         int side = red > 128;
         if (last < 0) printf("first %llu %d fmt %x\n", (unsigned long long)t, red, bfmt);

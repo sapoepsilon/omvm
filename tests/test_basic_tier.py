@@ -170,7 +170,6 @@ class SyntaxAndPackagingTests(unittest.TestCase):
         opts = self.bash_array(pkgbuild, "optdepends")
         self.assertIsNotNone(deps)
         self.assertIsNotNone(opts)
-        # The whole arrays, past the comments with parentheses in them.
         for dep in ("bash", "sudo", "jq", "gum", "libvirt", "qemu-img", "zstd", "exfatprogs", "libusb",
                     "vulkan-driver", "tigervnc", "wl-clipboard", "hyprland"):
             self.assertIn(dep, deps)
@@ -192,13 +191,9 @@ class SyntaxAndPackagingTests(unittest.TestCase):
         code = "\n".join(l.split("#", 1)[0] for l in body.splitlines())
         for unit in ("omvm-uid1-provider.service", "omvm-sep-identity.service", "omvm-fairplay@.service"):
             self.assertNotIn(unit, code)
-        # Nothing goes into a system unit directory, by name or by glob; the one
-        # user unit is omvm-power.service.
         self.assertNotRegex(code, r"systemd/system\b")
         self.assertEqual(re.findall(r"systemd/user/[^\s\"']+", code), ["systemd/user/omvm-power.service"])
         self.assertNotRegex(code, r"\*\.service|\.service\*|systemd/user\"?\s*$")
-        # share/ (which holds the opt-in Apple helper units) is copied whole, but
-        # only to omvm's private share directory, where systemd never looks.
         copies = re.findall(r"^\s*cp\s.*$", code, re.M)
         self.assertTrue(any(re.search(r"\bshare\s+\"\$pkgdir/usr/lib/omvm/share\"", c) for c in copies), copies)
         for c in copies:
@@ -214,7 +209,7 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
             "XDG_CONFIG_HOME": str(vmdir.parent / "config"),
             "XDG_RUNTIME_DIR": str(vmdir.parent / "run"),
             "VK_DRIVER_FILES": HEADLESS_ICD,
-            "OMVM_RECORD_MAC": "1",   # as `omvm virt` runs it
+            "OMVM_RECORD_MAC": "1",
         }
         self.scrub = vmdir.parent
         if env_extra:
@@ -255,11 +250,9 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
         emu = root.findtext("devices/emulator")
         self.assertIn("qemu-vmapple", emu)
 
-        # Machine args: strictly uuid + aux-ram-share=on (no identity=on, serial=, mlb=).
         m_idx = args.index("-machine")
         self.assertEqual(args[m_idx + 1], "uuid=1234567890,aux-ram-share=on")
 
-        # Disks: vmapple-virtio-blk-pci aux + root, with apple-vendor-cap only for v2.
         blk_devs = [a for a in args if a.startswith("vmapple-virtio-blk-pci,")]
         self.assertEqual(len(blk_devs), 2)
         for dev in blk_devs:
@@ -268,7 +261,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
             else:
                 self.assertNotIn("apple-vendor-cap", dev)
 
-        # NAT networking, USB input, PipeWire audio.
         self.assertTrue(any(a.startswith("user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:42541-:22") for a in args))
         self.assertTrue(any(a.startswith("virtio-net-pci,netdev=net0,mac=") for a in args))
         self.assertIn("qemu-xhci,id=omvm-usb", args)
@@ -277,7 +269,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
         self.assertIn("pipewire,id=snd0,out.stream-name=macos,in.stream-name=macos", args)
         self.assertTrue(any(a.startswith("virtio-sound-pci,audiodev=snd0,streams=2") for a in args))
 
-        # reims-vgpu / Honeykrisp GPU environment.
         self.assertIn("asahi_icd.aarch64.json", envs["VK_DRIVER_FILES"])
         self.assertEqual(envs["REIMS_VGPU_WINDOW"], "0")
         self.assertEqual(envs["REIMS_VGPU_MAX_REFRESH_HZ"], "60")
@@ -285,7 +276,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
         self.assertTrue(envs["TMPDIR"].endswith("/.cache/reims-vgpu"))
         self.assertEqual(envs["XDG_RUNTIME_DIR"], str(self.scrub / "run"))
 
-        # Zero SEP / UID1 / FairPlay / Apple-identity leakage anywhere in XML.
         assert_no_identity_tokens(self, xml_text, self.scrub)
 
     def test_legacy_v1_basic_tier_default_and_explicit(self):
@@ -294,7 +284,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
             vmdir = base / "vm"
             vmdir.mkdir()
             (vmdir / "vm.json").write_text(make_vm_json(version=1))
-            # Even if host has Apple-services provider staged, basic tier ignores it.
             write_fake_provider(base / "config" / "omvm" / "apple-services")
             for extra in ({}, {"OMVM_TIER": "basic", "OMVM_FAIRPLAY": "1"}):
                 with self.subTest(extra=extra):
@@ -387,8 +376,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
                 ["python3", str(ROOT / "share" / "libvirt-mode.py"), "remote"],
                 input=loc, capture_output=True, text=True, check=True,
             ).stdout
-            # Back in remote mode: exactly the original remote ICD, not the
-            # local one, and no saved copy left behind.
             _, _, rem_env = parse_domain_xml(rem)
             self.assertEqual(rem_env["VK_DRIVER_FILES"], HEADLESS_ICD)
             self.assertNotIn("OMVM_REMOTE_VK_DRIVER_FILES", rem_env)
@@ -417,15 +404,12 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
     def test_mac_wifi0_derived_in_basic_tier_ignores_vm_json(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            # Basic tier carries no identity values: neither vm.json's own MAC
-            # nor its QEMU one; a2:<dom_uuid[:5]>, persisted.
             for name, json_mac in (("vm1", "52:54:00:76:61:71"), ("vm2", "D2:11:22:33:44:55")):
                 with self.subTest(json_mac=json_mac):
                     vmdir = self.vm_with_json_mac(base, name, json_mac)
                     mac = self.mac_of(self.run_domain(vmdir, {"OMVM_TIER": "basic"}))
                     self.assertEqual(mac, "a2:c4:07:46:92:d5")
                     self.assertEqual((vmdir / "mac_wifi0").read_text(), "a2:c4:07:46:92:d5\n")
-            # The domain UUID is per VM name, so a clone gets its own MAC.
             vm3 = self.vm_with_json_mac(base, "vm3", "D2:11:22:33:44:55")
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(base / "home"),
                    "XDG_RUNTIME_DIR": str(base / "run"), "OMVM_TIER": "basic"}
@@ -444,7 +428,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
                                   qemu="/usr/lib/omvm-apple-services/qemu-system-aarch64")
             self.assertEqual(self.mac_of(res), "d2:11:22:33:44:55")
             self.assertEqual((vmdir / "mac_wifi0").read_text(), "d2:11:22:33:44:55\n")
-            # A QEMU (52:54:00) MAC in vm.json is never adopted from there.
             vm2 = self.vm_with_json_mac(base, "vm2", "52:54:00:76:61:71")
             res = self.run_domain(vm2, {"OMVM_TIER": "apple-services", "OMVM_FAIRPLAY": "0"},
                                   qemu="/usr/lib/omvm-apple-services/qemu-system-aarch64")
@@ -462,7 +445,7 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
                              else "/usr/lib/qemu-vmapple/qemu-system-aarch64")
                         res = self.run_domain(vmdir, {"OMVM_TIER": tier, "OMVM_FAIRPLAY": "0"}, qemu=q)
                         self.assertEqual(self.mac_of(res), pin.lower())
-                    self.assertEqual((vmdir / "mac_wifi0").read_text(), pin + "\n")   # not rewritten
+                    self.assertEqual((vmdir / "mac_wifi0").read_text(), pin + "\n")
 
     def test_invalid_mac_wifi0_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
@@ -483,9 +466,7 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             cases = [
-                # basic tier, a per-VM provider file without the opt-in
                 ("provider", {}, lambda d: write_fake_provider(d)),
-                # apple-services tier, a serial that would inject machine properties
                 ("serial", {"OMVM_TIER": "apple-services"}, lambda d: (d / "serial").write_text("Z01,foo=on\n")),
                 ("mlb", {"OMVM_TIER": "apple-services"}, lambda d: (d / "mlb").write_text("c02-lower\n")),
             ]
@@ -509,18 +490,15 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
             (vmdir / "vm.json").write_text(make_vm_json(version=1))
             tier = lambda res: (self.assertEqual(res.returncode, 0, res.stderr),
                                 ET.fromstring(res.stdout).findtext(f"metadata/{O}omvm/{O}tier"))[1]
-            # OMVM_APPLE_SERVICES=1/0 without OMVM_TIER.
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_APPLE_SERVICES": "1", "OMVM_FAIRPLAY": "0"},
                                                   qemu=apple_q)), "apple-services")
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_APPLE_SERVICES": "0"})), "basic")
-            # The VM's flag file opts in implicitly; OMVM_APPLE_SERVICES=0 or OMVM_TIER=basic wins.
             (vmdir / "apple_services").touch()
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_FAIRPLAY": "0"}, qemu=apple_q)), "apple-services")
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_APPLE_SERVICES": "0"})), "basic")
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_TIER": "basic"})), "basic")
             (vmdir / "apple_services").unlink()
             self.assertEqual(tier(self.run_domain(vmdir, {})), "basic")
-            # Agreeing combinations are fine, contradicting ones are errors.
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_TIER": "apple-services", "OMVM_APPLE_SERVICES": "1",
                                                           "OMVM_FAIRPLAY": "0"}, qemu=apple_q)), "apple-services")
             self.assertEqual(tier(self.run_domain(vmdir, {"OMVM_TIER": "basic", "OMVM_APPLE_SERVICES": "0"})), "basic")
@@ -543,7 +521,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
             r = self.run_domain(vmdir, {})
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("identity-provider.json needs the experimental Apple services", r.stderr)
-            # An explicit basic choice ignores it; the opt-in uses it.
             self.assertEqual(self.run_domain(vmdir, {"OMVM_TIER": "basic"}).returncode, 0)
             self.assertEqual(self.run_domain(vmdir, {"OMVM_APPLE_SERVICES": "0"}).returncode, 0)
             r = self.run_domain(vmdir, {"OMVM_APPLE_SERVICES": "1", "OMVM_FAIRPLAY": "0"},
@@ -569,7 +546,6 @@ class LibvirtDomainBasicTierTests(unittest.TestCase):
                     r = self.run_domain(vmdir, {"OMVM_TIER": "basic", "OMVM_APPLE_QEMU": str(real)}, qemu=str(q))
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn("basic tier must not use identity QEMU", r.stderr)
-            # Some other QEMU is fine.
             other = base / "qemu-vmapple" / "qemu-system-aarch64"
             other.parent.mkdir()
             other.write_text("")
@@ -588,7 +564,6 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
                 "-device", "vmapple-virtio-blk-pci,variant=aux,drive=aux",
                 "-device", "vmapple-virtio-blk-pci,variant=root,drive=root",
             ]
-            # Basic tier: ONLY apple-vendor-cap=on, no identity=on or serial=.
             r_basic = subprocess.run(
                 [str(ROOT / "share" / "qemu-v2.sh"), *sample_args],
                 env={"PATH": os.environ["PATH"], "OMVM_V2_QEMU": str(fake_qemu), "OMVM_V2_IDENTITY": "0"},
@@ -601,7 +576,6 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
             self.assertNotIn("identity=on", r_basic.stdout)
             self.assertNotIn("serial=", r_basic.stdout)
 
-            # Apple-services tier: adds identity=on,serial=... AND apple-vendor-cap=on.
             r_apple = subprocess.run(
                 [str(ROOT / "share" / "qemu-v2.sh"), *sample_args],
                 env={
@@ -628,7 +602,6 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
             write_executable(basic_qemu, hz.VENDOR_CAP_QEMU)
             write_fake_provider(base / "config" / "omvm" / "apple-services")
 
-            # Run v2_setup_env inside a subshell sourcing functions from bin/omvm.
             omvm_lib = hz.omvm_lib(base)
             env = {
                 "PATH": os.environ["PATH"],
@@ -638,7 +611,6 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
                 "OMVM_SHARE": str(ROOT / "share"),
                 "OMVM_QEMU": str(basic_qemu),
                 "OMVM_APPLE_QEMU": str(base / "missing-apple-qemu"),
-                # Poison env with Apple-services vars to verify basic tier strips them.
                 "OMVM_MAILBOX": "1",
                 "OMVM_IDENTITY_SIGNER": "/run/omvm-identity/sep.sock",
             }
@@ -660,8 +632,6 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
             self.assertEqual(kv["OMVM_MAILBOX"], "")
             self.assertEqual(kv["OMVM_IDENTITY_SIGNER"], "")
 
-            # In apple-services tier without OMVM_APPLE_QEMU, fails with explicit message.
-            # (on the one verified board: elsewhere the J314c gate stops it first)
             dt = base / "dt-compatible"
             dt.write_bytes(hz.J314C)
             probe_apple = (f'source "{omvm_lib}"\n'
@@ -687,9 +657,7 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
             self.assertIn("v2 hardware model, apple-vendor-cap on", res.stdout)
             self.assertTrue((vmdir / "apple_vendor_cap").exists())
             self.assertFalse((vmdir / "apple_services").exists())
-            # The staged native serial is kept on disk but never emitted in basic tier.
             self.assertEqual((vmdir / "serial").read_text(), "Z012345678\n")
-            # omvm-uid1-provider must never be touched by basic-tier virt.
             self.assertNotIn("omvm-uid1-provider", h.calls())
             xml_text = h.domain_xml("basicvm")
             self.assertEqual(xml_text, (vmdir / "domain.xml").read_text())
@@ -703,9 +671,6 @@ class FactoryV2WrapperAndSetupTests(unittest.TestCase):
             assert_no_identity_tokens(self, xml_text, h.base, what="Defined basic-tier XML")
 
     def test_cmd_virt_decides_v1_vs_v2_from_vm_json(self):
-        # Real vm.json fixtures (base64 plists: hardwareModel's
-        # DataRepresentationVersion, machineId's ECID) through cmd_virt's own
-        # decision; the v1 bundle even carries a staged serial file.
         with tempfile.TemporaryDirectory() as td:
             h, res = self.virt_bundle(Path(td), make_vm_json(version=1))
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -755,8 +720,6 @@ class FreshInstallPR3Tests(unittest.TestCase):
 
             r_doc = subprocess.run(["bash", str(ROOT / "bin" / "omvm"), "doctor"],
                                    env=env, capture_output=True, text=True)
-            # Doctor runs every check and prints output: 0 on a healthy host, 1
-            # for missing host pieces, never a silent exit 2.
             self.assertIn(r_doc.returncode, (0, 1), r_doc.stdout + r_doc.stderr)
             self.assertIn("host check", r_doc.stdout)
             self.assertIn("profile tier: basic", r_doc.stdout)
@@ -770,9 +733,7 @@ class FreshInstallPR3Tests(unittest.TestCase):
                     and "pacman -Syu" not in doc_out),
                 doc_out,
             )
-            # The exit status says whether any check failed (✗), nothing else.
             self.assertEqual(r_doc.returncode, 1 if "✗" in r_doc.stdout else 0, doc_out)
-            # The side kernel is named only in the missing-patches advice.
             if "linux-aurora-" + "vmapple" in doc_out:
                 self.assertIn("keep linux-aurora-vmapple installed until then", doc_out)
             self.assertNotIn("omvm " + "kernel", doc_out)

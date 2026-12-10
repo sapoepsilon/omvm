@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-# omvm-gui: an optional GTK4/libadwaita window for the omvm CLI.
-#
-# Every action shells out to `omvm`, `virsh -c qemu:///session`, `systemctl`,
-# `hyprctl`, `vncviewer` or `lsusb`; the CLI stays the source of truth and works
-# without GTK installed. Needs: sudo pacman -S --needed python-gobject gtk4 libadwaita
-# It follows the current Omarchy theme (colors.toml, monospace font, Hyprland
-# corner rounding) and floats centered like other Omarchy tools. Esc closes, Ctrl+R refreshes.
-#
-#   omvm-gui                 open the window (VM: $OMVM_VM, saved default, the one running
-#                            domain, then "macos"); the header menu switches between domains
-#   omvm-gui --install       add "macOS VM" to the app launcher, link ~/.local/bin/omvm-gui,
-#                            float it in Hyprland, remember this shell's OMVM_* variables
-#   omvm-gui --uninstall     remove the launcher entry, the link and the window rule
-#   omvm-gui --selftest      check the read-only paths headlessly (no window, no changes)
 import json
 import os
 import re
@@ -27,13 +13,12 @@ from pathlib import Path
 
 try:
     import tomllib
-except ModuleNotFoundError:  # Python < 3.11 fallback
+except ModuleNotFoundError:
     tomllib = None
 
 SELF = Path(os.path.realpath(__file__))
 HOME = Path.home()
 VIRSH = ["virsh", "-q", "-c", "qemu:///session"]
-# redact() and last_line() sit up here: import-time pick_vm() -> domain_lookup() uses them
 SECRET = re.compile(r"(password|passwd|creds|omvm-webui-login|credentials|-u \S+:\S+)", re.I)
 
 
@@ -86,11 +71,10 @@ DESKTOP = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "applic
 LINK = HOME / ".local/bin/omvm-gui"
 APP_ID = "dev.omvm.Gui"
 HYPR_RULES = XDG_CONFIG / "hypr" / "looknfeel.lua"
-APP_RE = APP_ID.replace(".", "\\\\.")  # Lua string for the regex ^dev\.omvm\.Gui$
+APP_RE = APP_ID.replace(".", "\\\\.")
 HYPR_RULE = (f'o.window("^{APP_RE}$", {{ tag = "+floating-window" }})'
              "  -- omvm-gui: float + center like other Omarchy tools")
 THEME_DIRS = [HOME / ".local/state/omarchy/current", XDG_CONFIG / "omarchy/current"]
-# libvirt domstate -> (label, badge kind)
 STATES = {
     "running": ("Running", "success"),
     "paused": ("Paused", "warning"),
@@ -100,7 +84,6 @@ STATES = {
     "pmsuspended": ("Suspended", "warning"),
     "blocked": ("Blocked", "warning"),
 }
-# omvm verb -> (in-progress text, done text, timeout s, confirm (heading, body) or None)
 POWER = {
     "start": ("Starting…", "Started", 180, None),
     "stop": ("Stopping…", "Stopped", 300,
@@ -163,9 +146,7 @@ VM = pick_vm()
 WATCHDOG = f"omvm-vm@{VM}.timer"
 
 
-# ---------------------------------------------------------------- install
 def install():
-    # merge: a shell without the OMVM_* (ssh, another terminal) must not wipe the saved ones
     ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
     saved = {}
     try:
@@ -211,7 +192,6 @@ def uninstall():
     print(f"removed {DESKTOP}, {LINK} and the window rule")
 
 
-# ---------------------------------------------------------------- helpers (no GTK)
 def run_sync(argv, timeout=30):
     """-> (rc, stdout, stderr). Own process group, so a timeout also kills ssh & co."""
     try:
@@ -280,7 +260,7 @@ def parse_lsusb(rc, out):
         return devs, None
     if rc == 127:
         return [], "lsusb not found (sudo pacman -S usbutils)"
-    if rc in (0, 1) and not out.strip():  # lsusb exits 1 with no output when there are no devices
+    if rc in (0, 1) and not out.strip():
         return [], "no USB devices on this host"
     return [], "lsusb failed: see log" if rc not in (0, 1) else "no USB devices listed"
 
@@ -299,13 +279,8 @@ def terminal_argv(shell_cmd, env=None):
     return None
 
 
-# ---------------------------------------------------------------- Apple Services (SEP) status
-# The readiness logic lives in the CLI (`omvm apple-services status NAME`, share/
-# apple-services-status.py); the card only shows its JSON and runs the one action it names.
-SEP_ACTIONS = ("enable", "disable", "enroll", "import")   # the ones the card's button can run
-SEP_TOOL = "omarchy-macos-vm"   # runs enroll/import; ships with omarchy-mac-pkgs, not omvm
-# docs/apple-services.md: `omarchy-macos-vm apple-services import old-root|SRC`. The source is
-# asked for in the terminal (never assumed) and passed as one quoted argument.
+SEP_ACTIONS = ("enable", "disable", "enroll", "import")
+SEP_TOOL = "omarchy-macos-vm"
 SEP_IMPORT_CMD = (f'printf "Import Apple services from (old-root or a path): "; read -r src && '
                   f'[ -n "$src" ] && {SEP_TOOL} apple-services import "$src"')
 
@@ -341,7 +316,6 @@ def sep_tool_missing(env=None):
     return shutil.which(SEP_TOOL, path=(env or ENV).get("PATH", "")) is None
 
 
-# ---------------------------------------------------------------- Omarchy theme & contrast
 HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 
 
@@ -449,7 +423,6 @@ def resolve_palette(raw_colors, theme_dir=None):
         if nh:
             c[k] = nh
 
-    # Legacy short-name aliases (canonical wins if both exist)
     for canon, short in (
         ("background", "bg"),
         ("dark_background", "dark_bg"),
@@ -463,7 +436,6 @@ def resolve_palette(raw_colors, theme_dir=None):
         if canon not in c and short in c:
             c[canon] = c[short]
 
-    # ANSI base fallbacks
     if "background" not in c:
         c["background"] = c.get("color0", DEFAULT_PALETTE["background"])
     if "foreground" not in c:
@@ -734,7 +706,6 @@ def notify(head, body="", urgent=False):
         pass
 
 
-# ---------------------------------------------------------------- self-test
 def selftest():
     """Exercise the read-only paths without a window. Exit 1 if a required one fails."""
     fails = 0
@@ -780,7 +751,6 @@ def selftest():
     rc, out, err = run_sync(["lsusb"], 10)
     devs, note = parse_lsusb(rc, out)
     check("lsusb", rc != 127, f"{len(devs)} devices" + (f", '{note}'" if note else ""), required=False)
-    # parser edge cases
     check("parse lsusb empty", parse_lsusb(1, "") == ([], "no USB devices on this host"), "rc 1, no output")
     check("parse lsusb line", parse_lsusb(0, "Bus 001 Device 002: ID 05ac:024f Apple Keyboard")[0]
           == [("001", "002", "05ac:024f", "Apple Keyboard")], "one device")
@@ -788,17 +758,14 @@ def selftest():
     check("parse features", {"start", "stop", "restart", "show"} <= parse_features(
         "  omvm start|stop|restart|pause|resume NAME\n  omvm show [NAME]\n"), "a|b|c verbs")
 
-    # SEP / Apple Services probe (read-only, zero sudo prompt)
     sep = probe_sep(VM)
     check("SEP status", sep["action"] != "error" and sep["tier"] in ("basic", "apple-services"),
           f"tier={sep['tier']}, action={sep['action']} ({sep['subtitle']})", required=on_linux)
 
-    # Zero legacy streaming references in omvm-gui
     self_text = SELF.read_text()
     legacy_pat = re.compile("moon" + "light|sun" + "shine|paired_" + "clients", re.I)
     check("no legacy streaming code", not legacy_pat.search(self_text), "clean")
 
-    # Theme palette & WCAG contrast checks across dark, light, and flat-bg palettes
     rep_palettes = {
         "dark (tokyo-night)": {"mode": "dark", "background": "#1a1b26", "foreground": "#a9b1d6",
                                "accent": "#7aa2f7", "red": "#f7768e", "green": "#9ece6a", "yellow": "#e0af68"},
@@ -854,7 +821,6 @@ def selftest():
     return 1 if fails else 0
 
 
-# ---------------------------------------------------------------- GUI
 def main_gui():
     try:
         import gi
@@ -920,15 +886,15 @@ def main_gui():
         def __init__(self, app):
             super().__init__(application=app, title="macOS VM", default_width=875, default_height=600)
             self.features = set()
-            self.state = None          # libvirt domstate
-            self.mode = None           # local | remote
-            self.tier = None           # basic | apple-services
-            self.sep_info = None       # latest probe_sep dict
-            self.action = None         # verb of the lifecycle action in progress
-            self.action_text = ""      # what the state badge says meanwhile
-            self._action_btn = None    # button owned by the lifecycle action
-            self.opening = False       # True while open_desktop (`omvm show`) is running
-            self._btn_orig = {}        # btn -> (orig_label, orig_child, orig_tooltip)
+            self.state = None
+            self.mode = None
+            self.tier = None
+            self.sep_info = None
+            self.action = None
+            self.action_text = ""
+            self._action_btn = None
+            self.opening = False
+            self._btn_orig = {}
             self._setting_mode = False
             self._poll_src = None
             self._polling = False
@@ -945,7 +911,7 @@ def main_gui():
             names = domains()
             if VM not in names:
                 names.insert(0, VM)
-            if len(names) > 1:  # switch VM: window state is bound to one name
+            if len(names) > 1:
                 self.vm_pick = Gtk.DropDown.new_from_strings(names)
                 self.vm_pick.set_selected(names.index(VM))
                 self.vm_pick.set_tooltip_text("Which VM this window controls")
@@ -956,7 +922,6 @@ def main_gui():
             header.pack_end(refresh)
             view.add_top_bar(header)
 
-            # 2-column flat Omarchy layout filling 875x600 without overflowing at larger fonts
             root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True,
                            margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
             left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, hexpand=True)
@@ -1011,7 +976,6 @@ def main_gui():
             card.append(head)
             return card
 
-        # ---------------------------------------------------------- runner
         def run(self, argv, label=None, done=None, timeout=120, log=True, ok=(0,), quiet=False):
             """Run argv off the UI thread; log it; call done(rc, out, err) on the UI thread."""
             if not quiet:
@@ -1080,7 +1044,6 @@ def main_gui():
                 os.environ["OMVM_VM"] = name
                 os.execv(sys.executable, [sys.executable, str(SELF)])
 
-        # ---------------------------------------------------------- 1. VM
         def build_vm(self):
             self.watchdog_label = Gtk.Label(label=f"{VM} · watchdog …", xalign=1, css_classes=["omvm-muted"])
             card = self.make_card("VM", subtitle_widget=self.watchdog_label)
@@ -1291,7 +1254,6 @@ def main_gui():
                     self.toast(f"Open failed: {e}")
             self.run(VIRSH + ["vncdisplay", VM], done=got_port, log=False)
 
-        # ---------------------------------------------------------- 2. Display
         def build_display(self):
             self.display_status_label = Gtk.Label(label="local · native · remote · VNC", xalign=1,
                                                   css_classes=["omvm-muted"])
@@ -1375,7 +1337,7 @@ def main_gui():
                 return
             old = self.mode
             self._setting_mode = True
-            self.mode_group.set_active_name(old)  # revert visually until confirmed
+            self.mode_group.set_active_name(old)
             self._setting_mode = False
             if self.action:
                 return
@@ -1407,7 +1369,6 @@ def main_gui():
                      done=lambda rc, out, err: self.toast(f"asked macOS for {v}" if rc == 0 else
                                                           f"Resolution failed: {last_line(err, out)}"))
 
-        # ---------------------------------------------------------- 3. Apple Services (SEP)
         def build_sep(self):
             self.sep_badge = Gtk.Label(label="…", css_classes=["omvm-badge", "badge-muted"])
             card = self.make_card("Apple Services (SEP)", header_end=self.sep_badge)
@@ -1439,7 +1400,7 @@ def main_gui():
             def work():
                 try:
                     info = probe_sep(VM)
-                except Exception as e:  # never leave the card at "Checking…" with the spinner on
+                except Exception as e:
                     info = sep_unavailable(VM, f"{type(e).__name__}: {e}")
                 GLib.idle_add(finish, info)
 
@@ -1504,7 +1465,6 @@ def main_gui():
                         "Opened terminal for SEP enrollment — click Refresh when done"),
                 )
             elif act == "import":
-                # The source (old-root or a path) is the user's to name: the terminal asks for it.
                 cmd = SEP_IMPORT_CMD
                 self.confirm(
                     "Import Apple Services from another install?",
@@ -1565,7 +1525,6 @@ def main_gui():
                 self.log(f"$ {shlex.join(argv)}", str(e), 1, label)
                 self.toast(f"Failed to open terminal: {e}", timeout=0)
 
-        # ---------------------------------------------------------- 4. USB + Shares
         def build_usb(self):
             self.usb_subtitle = Gtk.Label(label="host devices", xalign=1, css_classes=["omvm-muted"])
             card = self.make_card("USB Devices", subtitle_widget=self.usb_subtitle)
@@ -1659,7 +1618,6 @@ def main_gui():
             self.run([omvm_bin(), "share", verb, path], f"Share {verb}",
                      done=lambda rc, out, err: self.toast(f"share {verb}: " + ("done" if rc == 0 else last_line(err, out))))
 
-        # ---------------------------------------------------------- 5. Log
         def build_log(self):
             clear = Gtk.Button(label="Clear", tooltip_text="Clear command log", valign=Gtk.Align.CENTER)
             card = self.make_card("Log", subtitle_widget=Gtk.Label(label="command output", xalign=1,
@@ -1677,7 +1635,6 @@ def main_gui():
             card.append(sw)
             return card
 
-        # ---------------------------------------------------------- misc
         def confirm(self, heading, body, verb, action, destructive=False):
             d = Adw.AlertDialog(heading=heading, body=body)
             d.add_response("cancel", "Cancel")
@@ -1710,12 +1667,12 @@ def main_gui():
             super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
             self.css = None
             self.err_color = None
-            self._font, self._rounding = "monospace", 0  # until the first async lookup lands
+            self._font, self._rounding = "monospace", 0
 
         def do_startup(self):
             Adw.Application.do_startup(self)
             self.apply_theme()
-            for d in THEME_DIRS:  # follow `omarchy theme set`
+            for d in THEME_DIRS:
                 if d.exists():
                     self.mon = Gio.File.new_for_path(str(d)).monitor_directory(Gio.FileMonitorFlags.NONE, None)
                     self.mon.connect("changed", self.on_theme_changed)
@@ -1747,7 +1704,7 @@ def main_gui():
                 GLib.idle_add(finish, font, rounding)
 
             def finish(font, rounding):
-                if gen != self._theme_gen:  # a newer apply_theme() owns the CSS now
+                if gen != self._theme_gen:
                     return False
                 if (font, rounding) != (self._font, self._rounding):
                     self._font, self._rounding = font, rounding

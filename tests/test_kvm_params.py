@@ -111,7 +111,6 @@ class KvmParamsCommandTests(unittest.TestCase):
         text = self.h.limine_dropin.read_text()
         self.assertEqual(cmdline_words(text), ON.split())
         self.assertEqual(self.h.calls().count("limine-update"), 1)
-        # Nothing changed and the last limine-update succeeded: not run again.
         r = self.h.run("kvm-params", "apply")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("already has both", r.stdout)
@@ -137,9 +136,6 @@ class KvmParamsCommandTests(unittest.TestCase):
         self.assertEqual(self.h.limine_dropin.read_text(), 'KERNEL_CMDLINE[default]+="mine=1"\n')
 
     def test_a_failed_limine_update_is_retried_by_the_next_apply(self):
-        # The drop-in is written, then limine-update fails: the boot entries
-        # still have the old line, so a second apply must run it again (not
-        # report "already has both"), and status must say so meanwhile.
         self.h.limine_fails.touch()
         r = self.h.run("kvm-params", "apply")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -149,13 +145,11 @@ class KvmParamsCommandTests(unittest.TestCase):
         r = self.h.run("kvm-params", "status")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("the last limine-update failed", r.stdout)
-        # Still failing: still pending, still an error.
         r = self.h.run("kvm-params", "apply")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("last limine-update failed: running it again", r.stdout)
         self.assertTrue(self.pending.exists())
         self.assertEqual(self.h.calls().count("limine-update"), 2)
-        # Fixed: the retry runs it and clears the marker.
         self.h.limine_fails.unlink()
         r = self.h.run("kvm-params", "apply")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -165,7 +159,6 @@ class KvmParamsCommandTests(unittest.TestCase):
         self.assertFalse(self.pending.exists())
         r = self.h.run("kvm-params", "status")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # And now nothing to do.
         r = self.h.run("kvm-params", "apply")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.h.calls().count("limine-update"), 3)
@@ -179,8 +172,6 @@ class KvmParamsCommandTests(unittest.TestCase):
         self.assertFalse(self.h.limine_dropin.exists())
         self.assertTrue(self.pending.exists())
         self.assertEqual(self.h.calls().count("limine-update"), 2)
-        # The drop-in is gone, but the boot entries still have the switches:
-        # not "nothing to undo".
         self.h.limine_fails.unlink()
         r = self.h.run("kvm-params", "undo")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -220,8 +211,6 @@ class KvmParamsCommandTests(unittest.TestCase):
         self.assertIn("dmesg | grep -i pauth", r.stdout)
 
     def test_status_exit_code(self):
-        # 0 only when both switches read Y; off or missing is 1 (scripts and
-        # the GUI can test it).
         r = self.h.run("kvm-params", "status")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for name, value in (("emulate_nisv_ldst", "N"), ("emulate_nisv_ldst", None), ("apple_pauth", "N")):
@@ -230,9 +219,6 @@ class KvmParamsCommandTests(unittest.TestCase):
                 r = self.h.run("kvm-params", "status")
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.h.set_kvm(name, "Y")
-        # A kernel from before kvm.apple_pauth existed (the public
-        # vmapple/kvm-macos-guest head, an older omvm's side kernel): nothing
-        # to set there, so 0 with a warning.
         self.h.set_kvm("apple_pauth", None)
         r = self.h.run("kvm-params", "status")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -271,20 +257,14 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("kvm.emulate_nisv_ldst: Y", out)
         out = self.doctor(apple_pauth=None, emulate_nisv_ldst=None)
         self.assertIn("lacks the Apple PAuth KVM patch", out)
-        # A kernel with the NISV switch but none for PAuth predates the
-        # opt-in: accepted, with a warning.
         out = self.doctor(apple_pauth=None)
         self.assertIn("predates the switch", out)
         self.assertNotIn("lacks the Apple PAuth KVM patch", out)
-        # On the running command line, yet N: the kernel refused it.
         out = self.doctor(cmdline=f"root=UUID=0 rw {ON}\n", apple_pauth="N")
         self.assertIn("the kernel refused it", out)
         self.assertIn("dmesg | grep -i pauth", out)
 
     def test_any_enabled_spelling_on_the_command_line_counts(self):
-        # The kernel reads kvm.apple_pauth=Y (or y, 1, on, a bare name, or
-        # kvm.apple-pauth) as on: N then means it refused it, not that it is
-        # missing from the command line. The last occurrence wins.
         for word in ("kvm.apple_pauth=1", "kvm.apple_pauth=Y", "kvm.apple_pauth=y", "kvm.apple_pauth=on",
                      "kvm.apple_pauth=true", "kvm.apple_pauth", "kvm.apple-pauth=Y",
                      "kvm.apple_pauth=0 kvm.apple_pauth=Y"):
@@ -370,7 +350,6 @@ class StartGateTests(unittest.TestCase):
         self.assertEqual(self.h.state("macos"), "running")
         self.assertNotIn("virsh shutdown", self.h.calls())
         self.assertIn("identity=on", self.h.domain_path("macos").read_text())
-        # With the switch on the same call goes through: the refusal above was the gate.
         self.h.set_kvm("emulate_nisv_ldst", "Y")
         r = self.h.run("tier", "macos", "basic", OMVM_FAIRPLAY="0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -383,12 +362,10 @@ class StartGateTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("kvm.emulate_nisv_ldst is N", r.stderr)
         self.assertNotIn("vm-run.sh", self.h.calls())
-        # setup: past its earlier checks (a restored bundle exists), the switch stops it.
         (self.h.images / (hz.BUNDLE.rsplit("-v", 1)[0] + "-restore")).mkdir(parents=True)
         r = self.h.run("setup", OMVM_GUEST_USER="testuser")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("kvm.emulate_nisv_ldst is N", r.stderr)
-        # With the switch on both get past the gate.
         self.h.set_kvm("emulate_nisv_ldst", "Y")
         r = self.h.run("gui", "macos")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -403,8 +380,6 @@ class StartGateTests(unittest.TestCase):
         self.assertEqual(self.h.state("macos"), "running")
 
     def test_kernel_from_before_the_pauth_switch_starts_guests(self):
-        # The README's kernel (vmapple/kvm-macos-guest at 5cff73a) and an older
-        # omvm's side kernel have kvm.emulate_nisv_ldst but no kvm.apple_pauth.
         self.h.set_kvm("apple_pauth", None)
         r = self.h.run("start", "macos")
         self.assertEqual(r.returncode, 0, r.stderr)

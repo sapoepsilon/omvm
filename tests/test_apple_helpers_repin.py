@@ -95,7 +95,6 @@ class Host:
         self.config.parent.mkdir(parents=True)
         self.backups = root / 'var/lib/omvm/apple-helpers/install-backups'
         self.package('linux-aurora', pkgver, kver, ko)
-        # Another package whose name shares the prefix must not be mistaken for it.
         self.package('linux-aurora-headers', pkgver, kver, None, files=[f'usr/lib/modules/{kver}/build/Makefile'])
         self.old_provider = {
             'kernel': OLD_KVER,
@@ -148,7 +147,6 @@ def patched(host: Host, *, running=NEW_KVER, validate=None):
         raise AssertionError(f'unexpected command: {args}')
 
     def fake_validate(cfg):
-        # The new pin must match the file it names, as the real validate checks.
         module = cfg['provider']['module']
         if sha(Path(module['path']).read_bytes()) != module['sha256']:
             raise h.Failure('artifact digest mismatch')
@@ -174,7 +172,6 @@ def patched(host: Host, *, running=NEW_KVER, validate=None):
          patch.object(h, 'command', side_effect=fake_command), \
          patch.object(h, 'validate', side_effect=validate or fake_validate) as validated, \
          patch.object(h, 'os', OsProxy(uname=lambda: SimpleNamespace(release=running))):
-        # The manifest pins the module by its real path: point it at the fake one.
         for path in (host.config, host.template):
             data = json.loads(path.read_text())
             if data['provider']['module']['path'] == '/usr/lib/omvm-apple-services/omvm-uid1-provider.ko':
@@ -270,10 +267,7 @@ class RepinTests(unittest.TestCase):
         for key in ('backend', 'cache', 'vms', 'allow_uid', 'version'):
             self.assertEqual(cfg[key], host.cfg[key])
         self.assertEqual(oct(host.config.stat().st_mode & 0o777), '0o600')
-        # The manifest it replaced is kept, and the new one validated first.
         self.assertEqual([b.read_bytes() for b in host.backups.iterdir()], [before])
-        # Only the backup directory itself is held to root 0700: its parent is
-        # made by plain `mkdir -p` (0755) on a real host and must not fail this.
         self.assertEqual(p.dirs, [host.backups])
         p.validate.assert_called_once()
         tpl = json.loads(host.template.read_text())
@@ -356,7 +350,6 @@ class RepinTests(unittest.TestCase):
         self.assertIn('re-pinned', out)
         self.assertEqual(host.config.read_bytes(), manifest)
         self.assertEqual(json.loads(host.template.read_text())['provider']['kernel'], NEW_KVER)
-        # The template belongs to the import: its mode is kept.
         self.assertEqual(oct(host.template.stat().st_mode & 0o777), '0o644')
 
     def test_bad_template_leaves_the_manifest_as_it_was(self):
@@ -392,10 +385,6 @@ class RepinTests(unittest.TestCase):
                 h.packaged_module()
 
     def test_real_pacman_entry_reads_through_secure_file(self):
-        # secure_file as written (root-owned, no writable ancestors) on the
-        # package database, with this user trusted: the parser sees the same.
-        # secure_file also checks every ancestor's owner: only a home this
-        # user (or root) owns all the way up, none of it group/world-writable.
         base = None
         try:
             p = Path.home().resolve()
@@ -437,7 +426,6 @@ class ProviderAndCheckTests(unittest.TestCase):
             self.assertFalse(h.provider_pin_stale(json.loads(host.config.read_text())))
             legacy = dict(cfg, provider=dict(cfg['provider'], module={'path': '/var/lib/x.ko', 'sha256': '0' * 64}))
             self.assertFalse(h.provider_pin_stale(legacy))
-        # validate_provider's own message for the packaged path names the fix.
         with patch.object(h, 'PACKAGED_MODULE', host.ko), \
              patch.object(h, 'secure_file', side_effect=lambda path, limit=None: Path(path).read_bytes()):
             with self.assertRaisesRegex(h.Failure, r'UID1 module changed since it was pinned.*apple-services repin'):
@@ -554,7 +542,6 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual((self.units / 'omvm-uid1-provider.service').read_bytes(),
                          (SHARE / 'omvm-uid1-provider.service').read_bytes())
         self.assertTrue((self.units / 'omvm-fairplay@.service').is_file())
-        # The SEP signer was never installed here: not created by a refresh.
         self.assertFalse(self.sep.exists())
         self.assertFalse(self.sep_unit.exists())
         backups = sorted(p.read_text() for p in (self.root / 'backups').iterdir())
@@ -568,7 +555,6 @@ class RefreshTests(unittest.TestCase):
         self.assertIn('No service was started, stopped or restarted', out)
         self.assertFalse(any(c[:2] == ['/usr/bin/systemctl', 'restart'] or c[:2] == ['/usr/bin/systemctl', 'start']
                              for c in self.calls))
-        # Second run: nothing to copy, no reload, the pin still checked.
         self.calls.clear()
         with self.env():
             rc, out = self.refresh()
@@ -634,7 +620,6 @@ class RefreshTests(unittest.TestCase):
             rc, out = self.refresh()
         self.assertEqual(rc, 1)
         self.assertIn('UID1 provider not re-pinned: UID1 module is built for kernel X', out)
-        # The copies were still refreshed.
         self.assertEqual(self.helper.read_bytes(), (SHARE / 'apple-helpers.py').read_bytes())
 
     def test_other_boards_refuse_before_copying(self):
@@ -682,7 +667,6 @@ class DoctorTierTests(unittest.TestCase):
         (h.vmdir('macos') / 'apple_services').touch()
         r = h.run('doctor', OMVM_TIER='basic', OMVM_HELPERS_ROOT=str(root))
         self.assertIn('profile tier: basic for new VMs; apple-services (experimental opt-in) VMs: macos', r.stdout)
-        # A failure (✗), not a warning: doctor exits 1 for other reasons too.
         self.assertTrue(any(l.lstrip().startswith('✗') and 'only verified on J314c' in l
                             for l in r.stdout.splitlines()), r.stdout)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -715,7 +699,6 @@ class DoctorTierTests(unittest.TestCase):
         self.install_helpers(root, stale=True)
         r = h.run('doctor', OMVM_TIER='basic', OMVM_HELPERS_ROOT=str(root))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        # Both are failures (✗), not warnings: doctor exits 1 for other reasons too.
         lines = r.stdout.splitlines()
         self.assertTrue(any(l.lstrip().startswith('✗') and 'installed Apple helpers differ from omvm' in l
                             for l in lines), r.stdout)
@@ -776,16 +759,11 @@ class PackagingTests(unittest.TestCase):
         wait = pre[1]
         self.assertTrue(wait.startswith("/bin/sh -c '"), wait)
         self.assertIn('/dev/sep-bio', wait)
-        # The ExecStart still opens the same device.
         self.assertIn('--device /dev/sep-bio', text)
-        # As systemd runs it ($$ -> $), with the device and a short limit swapped in.
         script = wait[len("/bin/sh -c '"):-1].replace('$$', '$')
-        # 120 polls of 0.5 s: the 60 s the unit's comment states.
         self.assertIn('-le 120', script)
         self.assertIn('sleep 0.5', script)
         self.assertIn('wait up to 60 s', text)
-        # Each failed start (60 s wait + RestartSec) must fit StartLimitBurst
-        # times into StartLimitIntervalSec, or the limit can never trip.
         limits = dict(re.findall(r'^(StartLimitIntervalSec|StartLimitBurst|RestartSec)=(\d+)$', text, re.M))
         self.assertLess((60 + int(limits['RestartSec'])) * int(limits['StartLimitBurst']),
                         int(limits['StartLimitIntervalSec']))

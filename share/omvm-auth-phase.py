@@ -34,8 +34,6 @@ TIMESTAMP = re.compile(
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?"
     r"(?:Z|[+-]\d{2}:?\d{2})\Z", re.ASCII,
 )
-# Only the outer, typed NSError code is eligible. Never search descriptions,
-# UserInfo, nested errors, arbitrary numbers, or input-provided parsed fields.
 NSERROR = re.compile(
     r'Error Domain=[A-Za-z0-9_.-]+ Code=(-?[0-9]{1,10})(?= |$)', re.ASCII,
 )
@@ -181,7 +179,6 @@ def observe(records, since):
 
 class SafeArgumentParser(argparse.ArgumentParser):
     def error(self, message):
-        # argparse's usual errors echo command arguments, potentially secrets.
         self.exit(2, "Invalid arguments; use --help for input requirements.\n")
 
 

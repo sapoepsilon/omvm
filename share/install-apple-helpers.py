@@ -23,19 +23,15 @@ spec.loader.exec_module(helpers)
 HELPER=Path('/usr/local/libexec/omvm-apple-helpers')
 SUDOERS=Path('/etc/sudoers.d/omvm-apple-helpers')
 BACKUPS=Path('/var/lib/omvm/apple-helpers/install-backups')
-# Installed by this installer from share/, outside the package.
 DESTINATIONS={
     HELPER:('apple-helpers.py',0o755),
     Path('/etc/systemd/system/omvm-uid1-provider.service'):('omvm-uid1-provider.service',0o644),
     Path('/etc/systemd/system/omvm-fairplay@.service'):('omvm-fairplay@.service',0o644),
 }
-# Installed from share/ by omarchy-mac-pkgs' apple-services import (the SEP
-# signer): refreshed only where they are already installed.
 SEP_DESTINATIONS={
     Path('/usr/local/libexec/omvm-sep-identity-provider.py'):('sep-identity-provider.py',0o755),
     Path('/etc/systemd/system/omvm-sep-identity.service'):('omvm-sep-identity.service',0o644),
 }
-# systemd is the running init (not a chroot or an image being built).
 SYSTEMD_RUNNING=Path('/run/systemd/system')
 
 
@@ -86,8 +82,6 @@ def refresh():
         print('omvm Apple helpers are not installed here; nothing to refresh')
         return 0
     helpers.require_supported_board()
-    # Read and check the manifest before anything is copied: a malformed one
-    # fails here, with nothing changed, and never reaches the sudo rule.
     cfg=None
     if helpers.CONFIG.exists():
         cfg=helpers.config()
@@ -110,8 +104,6 @@ def refresh():
     module=provider.get('module') if isinstance(provider,dict) else None
     pinned=module.get('path') if isinstance(module,dict) else None
     if isinstance(pinned,str) and pinned!=str(helpers.PACKAGED_MODULE):
-        # An imported (non-packaged) module is never re-pinned automatically;
-        # that is the expected state of such a host, not a failed update.
         print(f'UID1 provider pins the imported module {pinned}, which kernel updates do not '
               'replace: not re-pinned (import the Apple services again to follow the kernel package)')
     elif cfg is not None:
@@ -163,9 +155,6 @@ def main():
         helpers.private_dir(helpers.paths(name)[1].parent)
     helpers.command(['/usr/bin/systemctl','daemon-reload'])
     helpers.command(['/usr/bin/systemctl','enable','omvm-uid1-provider.service','omvm-sep-identity.service'])
-    # Eager sibling startup bypasses the configured admission/readiness gate.
-    # The libvirt gate starts and checks each helper under its lifecycle lock.
-    # Remove old boot links without --now: running helper state stays intact.
     helpers.command(['/usr/bin/systemctl','disable']+[helpers.unit(n) for n in sorted(managed_names)])
     print('Installed helpers. Host prerequisites enabled; VM helpers start at guest launch.')
     print('No service was started, stopped or restarted.')

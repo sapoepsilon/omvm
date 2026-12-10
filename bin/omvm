@@ -42,8 +42,6 @@
 #                               name) into a running VM; trust pairs an attached iPhone
 set -euo pipefail
 
-# A privileged entry (__priv, below) must not resolve helpers from a caller's
-# PATH or validate under a caller's locale; pkexec resets both, sudo may not.
 if ((EUID == 0)); then
     export PATH=/usr/bin:/usr/sbin:/bin:/sbin
     export LC_ALL=C.UTF-8
@@ -56,36 +54,17 @@ DATA="${OMVM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/omvm}"
 UPSTREAM="${OMVM_UPSTREAM:-$DATA/upstream}"
 IMAGES="${OMVM_IMAGES:-$DATA/images}"
 KEY="${OMVM_KEY:-$HOME/.ssh/omvm_ed25519}"
-# The guest account omvm logs in as (vm_user NAME): the VM's own guest_user file
-# ($IMAGES/vms/NAME/ or the run directory), else OMVM_GUEST_USER (environment or
-# ~/.config/omvm/gui.env, which services also read; `omvm setup` asks for it and
-# saves it there), else, for a VM that already exists from before any of this
-# was configured, the account upstream's create-account.sh made by default.
-# omvm writes guest_user for each VM it creates, so new VMs never guess.
-# Note: an existing VM without a guest_user file follows OMVM_GUEST_USER when that
-# is set; give such a VM its own guest_user file if its account differs.
-# Known gap: share/stream-host.sh resolves the account on its own
-# (OMVM_STREAM_GUEST_USER, OMVM_GUEST_USER/gui.env, then the legacy name).
 CFG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omvm/gui.env"
 cfg_env() { sed -n "s/^$1=//p" "$CFG_FILE" 2>/dev/null | tail -1 || true; }
-cfg() { local v="${!1:-}"; [ -n "$v" ] || v="$(cfg_env "$1")"; echo "${v:-${2:-}}"; }  # VAR [DEFAULT]: env, gui.env, default
-cfg_save() { # VAR VALUE: set VAR in gui.env, keeping every other line
+cfg() { local v="${!1:-}"; [ -n "$v" ] || v="$(cfg_env "$1")"; echo "${v:-${2:-}}"; }
+cfg_save() {
     mkdir -p "$(dirname "$CFG_FILE")"; touch "$CFG_FILE"
     local tmp; tmp="$(mktemp "$CFG_FILE.XXXXXX")"
     { grep -v "^$1=" "$CFG_FILE" || true; echo "$1=$2"; } > "$tmp" && mv "$tmp" "$CFG_FILE"
 }
 GUEST_USER="${OMVM_GUEST_USER:-$(cfg_env OMVM_GUEST_USER)}"
-LEGACY_GUEST_USER=aquarat   # upstream create-account.sh's default; existing VMs only
+LEGACY_GUEST_USER=aquarat
 OMVM_VM="${OMVM_VM:-$(cfg_env OMVM_VM)}"
-# Runtime profile tier (OMVM_TIER, env or gui.env): the tier of throwaway guests
-# (setup, run, start NAME IMAGE, gui) and the default for a VM `omvm virt`
-# defines for the first time. An existing virt VM keeps its own tier
-# (VMDIR/apple_services) until `omvm virt NAME --tier T` or `omvm tier NAME T`.
-#   basic          (default) KVM vmapple, host-passthrough CPU, reims-vgpu /
-#                  metal2vulkan / Honeykrisp GPU, NAT networking, USB input,
-#                  PipeWire audio; zero SEP signer, Apple cert, UID1,
-#                  FairPlay, or OMVM_APPLE_QEMU requirements.
-#   apple-services opt-in experimental alpha tier (docs/apple-services.md).
 valid_tier() { case "${1:-}" in basic|apple-services) return 0 ;; *) return 1 ;; esac; }
 valid_mode() { case "${1:-}" in local|remote) return 0 ;; *) return 1 ;; esac; }
 omvm_tier() {
@@ -95,11 +74,6 @@ omvm_tier() {
 }
 SHARE="${OMVM_SHARE:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../share" && pwd)}"
 BUNDLE=tahoe-26.4-25E246
-# The packaged stack (sapoepsilon/omarchy-mac-pkgs macos-vm: qemu-vmapple,
-# mesa-honeykrisp-vmapple) stands in for a local build; a build under
-# $UPSTREAM/build or ~/opt, OMVM_QEMU and OMVM_QEMU27 still win. OMVM_PKG_QEMU
-# points at another packaged QEMU, like OMVM_PKG_MESA (tests pin it, so a host
-# with qemu-vmapple installed never stands in for "no usable QEMU").
 PKG_QEMU="${OMVM_PKG_QEMU:-/usr/lib/qemu-vmapple/qemu-system-aarch64}"
 APPLE_QEMU=/usr/lib/omvm-apple-services/qemu-system-aarch64
 PKG_MESA="${OMVM_PKG_MESA:-/usr/lib/mesa-honeykrisp-vmapple}"
@@ -110,16 +84,8 @@ sb27_qemu() { [ -n "${OMVM_QEMU27:-}" ] && { echo "$OMVM_QEMU27"; return; }
     local q="$UPSTREAM/build/qemu-sb-bdifw/build/qemu-system-aarch64"
     if [ ! -x "$q" ] && [ -x "$PKG_QEMU" ]; then echo "$PKG_QEMU"; else echo "$q"; fi; }
 
-# The Vulkan driver (ICD) the paravirtual GPU renders with (icd_for KIND):
-#   sb     OMVM_VK_ICD      headless/VNC VMs and `omvm gui`
-#   oop    OMVM_OOP_VK_ICD  `omvm gui`'s out-of-process stack
-#   local  OMVM_LOCAL_ICD   local mode's window (needs Wayland WSI)
-# from the environment or gui.env; else the patched Honeykrisp build that
-# docs/graphics.md puts in ~/opt, if it is there; else the packaged Mesa.
-# The system Asahi driver, the last resort. OMVM_SYS_ICD points elsewhere, like
-# OMVM_PKG_MESA (so a test on an Asahi host never picks up the real one).
 SYS_ICD="${OMVM_SYS_ICD:-/usr/share/vulkan/icd.d/asahi_icd.aarch64.json}"
-icd_for() { # sb|oop|local -> ICD path
+icd_for() {
     local var build v legacy pkg
     case "$1" in
     sb) var=OMVM_VK_ICD build=mesa-honeykrisp-sb ;;
@@ -143,13 +109,11 @@ bad()  { printf '  %s✗%s %s\n' "$c_r" "$c_0" "$*"; }
 warn() { printf '  %s!%s %s\n' "$c_y" "$c_0" "$*"; }
 die()  { printf '%serror:%s %s\n' "$c_r" "$c_0" "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "missing '$1' (sudo pacman -S --needed $2)"; }
-# VM names end up in paths (rm -rf of a run directory), systemd unit names and
-# libvirt XML, so every command that takes one checks it first.
 valid_name() { [[ $1 =~ ^[A-Za-z0-9_-]{1,32}$ ]]; }
 need_guest_user() {
     [ -n "$GUEST_USER" ] || die "no guest account configured: set OMVM_GUEST_USER=NAME in $CFG_FILE (or put NAME in $IMAGES/vms/VM/guest_user)"
 }
-vm_user() { # NAME -> its guest account (fails when there is none to be had)
+vm_user() {
     local n="$1" f u
     for f in "$IMAGES/vms/$n/guest_user" "$UPSTREAM/artifacts/runs/$n/guest_user"; do
         [ -s "$f" ] || continue
@@ -158,23 +122,15 @@ vm_user() { # NAME -> its guest account (fails when there is none to be had)
         echo "$u"; return 0
     done
     [ -n "$GUEST_USER" ] && { echo "$GUEST_USER"; return 0; }
-    # An existing VM with nothing configured predates the setting.
     { [ -d "$IMAGES/vms/$n" ] || [ -d "$UPSTREAM/artifacts/runs/$n" ]; } && { echo "$LEGACY_GUEST_USER"; return 0; }
     return 1
 }
-need_vm_user() { # NAME -> its guest account, or stop with the fix
+need_vm_user() {
     vm_user "$1" || die "no guest account for $1: set OMVM_GUEST_USER=NAME in $CFG_FILE (or put NAME in $IMAGES/vms/$1/guest_user)"
 }
 need_name() { valid_name "${1:-}" || die "invalid VM name '${1:-}' (letters, digits, '_' and '-', at most 32)"; }
-valid_busport() { [[ $1 =~ ^[0-9]{1,3}-[0-9]{1,3}(\.[0-9]{1,3}){0,6}$ ]]; }   # a USB device's sysfs name, e.g. 3-1.2
+valid_busport() { [[ $1 =~ ^[0-9]{1,3}-[0-9]{1,3}(\.[0-9]{1,3}){0,6}$ ]]; }
 
-# ---------------------------------------------------------------- supported hardware
-# macOS guests run under KVM on the vmapple machine with omvm's KVM patches,
-# which are made and tested for the M1 and M2 families only: t8103 (M1),
-# t6000/t6001/t6002 (M1 Pro/Max/Ultra), t8112 (M2), t6020/t6021/t6022 (M2
-# Pro/Max/Ultra). Matched against the device tree's top-level compatible strings
-# like omarchy-hw-match-device-tree (which is used when present).
-# OMVM_UNSUPPORTED_HW=1 goes ahead anyway, for porting work.
 OMVM_SOCS=(apple,t8103 apple,t6000 apple,t6001 apple,t6002 apple,t8112 apple,t6020 apple,t6021 apple,t6022)
 hw_supported() {
     if command -v omarchy-hw-match-device-tree >/dev/null; then
@@ -198,60 +154,40 @@ need_hw() {
     die "omvm needs an Apple M1 or M2 Mac running Omarchy (macOS guests run under KVM on the vmapple machine)"
 }
 
-# The experimental apple-services tier (SEP signer, UID1 AES provider, FairPlay;
-# docs/apple-services.md) is only verified on one board: J314c, the 14-inch
-# MacBook Pro with M1 Max (device tree "apple,j314c"). Its AES/SEP resources and
-# IRQs are board-specific, so it stays gated to that board and fails closed
-# everywhere else: no override, and the root helpers (share/apple-helpers.py)
-# refuse other boards too. The basic tier runs on every supported M1/M2 Mac.
 APPLE_SERVICES_BOARD=apple,j314c
-compatible_words() { # FILE: a device-tree compatible property (NUL-separated) as space-separated words
+compatible_words() {
     tr '\0' ' ' <"$1"
 }
-dt_compatible_file() { # the running device tree's compatible property, if readable
+dt_compatible_file() {
     local f
     for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible; do
         [ -r "$f" ] && { echo "$f"; return 0; }
     done
     return 1
 }
-board_compatible() { # the running device tree's compatible strings, space-separated
+board_compatible() {
     local f; f="$(dt_compatible_file)" || return 1
     compatible_words "$f"
 }
-has_compatible() { # ENTRY: an exact entry of the running device tree's compatible property
-    # Exact NUL-separated entries, as share/apple-helpers.py's
-    # require_supported_board compares them: "apple,j314c\n" or
-    # "vendor apple,j314c x" is not "apple,j314c". An unreadable file matches nothing.
+has_compatible() {
     local f e; f="$(dt_compatible_file)" || return 1
     { while IFS= read -r -d '' e || [ -n "$e" ]; do [ "$e" = "$1" ] && return 0; done < "$f"; } 2>/dev/null
     return 1
 }
-board_name() { # the device tree's first compatible entry (the board), for messages
+board_name() {
     local f e=""; f="$(dt_compatible_file)" || return 1
     { IFS= read -r -d '' e < "$f" || true; } 2>/dev/null
     [ -n "$e" ] && printf '%s' "$e"
 }
-need_apple_services_board() { # [NAME]: stop unless this is the verified board
+need_apple_services_board() {
     local board
     has_compatible "$APPLE_SERVICES_BOARD" && return 0
     board="$(board_name 2>/dev/null || true)"; board="${board:-unknown, no device tree}"
     die "${1:+$1: }the apple-services tier (SEP/UID1/FairPlay) is only verified on J314c (14-inch MacBook Pro, M1 Max), not on this board ($board). Use the basic tier: --tier basic or OMVM_TIER=basic"
 }
 
-# ---------------------------------------------------------------- privileged actions
-# What omvm needs root for at run time (CPU governor, access to one USB device)
-# goes through one validated entry point, `omvm __priv ACTION ARGS`, as in
-# omarchy-windows-vm: pkexec re-executes the packaged, root-owned omvm, never a
-# checkout or anything on PATH. libvirt hooks and systemd units (OMVM_BATCH=1)
-# cannot answer a polkit prompt; there the same entry point runs through
-# `sudo -n`, which works only where the administrator allowed it, e.g.
-#   USER ALL=(root) NOPASSWD: /usr/lib/omvm/bin/omvm __priv governors *
-# and otherwise warns and leaves the governor alone.
-# TODO: a packaged polkit rule for the hook case instead of sudo.
-# Static udev rules ship in the package (packaging/udev), never written at run time.
 PRIV_BIN=/usr/lib/omvm/bin/omvm
-priv_target() { # the packaged omvm, if it and every parent directory are root-owned and not group/world-writable
+priv_target() {
     local candidate="$PRIV_BIN" canonical probe owner mode
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] || return 1
     canonical="$(realpath -e -- "$candidate" 2>/dev/null)" || return 1
@@ -266,26 +202,21 @@ priv_target() { # the packaged omvm, if it and every parent directory are root-o
     done
     printf '%s\n' "$candidate"
 }
-priv() { # ACTION ARGS...: run one privileged action as root
+priv() {
     local target
     target="$(priv_target)" || { warn "'$1' needs root through the packaged omvm ($PRIV_BIN, root-owned): install the omvm package"; return 1; }
     if [ -n "${OMVM_BATCH:-}" ]; then sudo -n "$target" __priv "$@"
     else pkexec "$target" __priv "$@"; fi
 }
-# The only actions __priv dispatches. A function name with a slash in it would
-# run a file, so the action is checked here, not just put into "__priv_$1".
 valid_priv_action() { case "$1" in governors|usb_grant|usb_revoke) return 0 ;; *) return 1 ;; esac; }
-priv_caller_uid() { # the (non-root) user who authorized this, from whichever elevated us
-    # sudo stays our parent process; pkexec execs us in its own place (so our
-    # parent is whatever ran pkexec) and sets PKEXEC_UID. Each variable is
-    # trusted only from its own elevator.
+priv_caller_uid() {
     local u parent
     parent="$(cat "/proc/$PPID/comm" 2>/dev/null || true)"
     if [ "$parent" = sudo ]; then u="${SUDO_UID:-}"; else u="${PKEXEC_UID:-}"; fi
     [[ $u =~ ^[0-9]{1,10}$ ]] && ((10#$u > 0)) || return 1
     echo $((10#$u))
 }
-__priv_governors() { # POLICY=GOVERNOR...: cpufreq governors, each one the policy offers
+__priv_governors() {
     local kv pol g p
     [ $# -gt 0 ] && [ $# -le 64 ] || die "governors: expected POLICY=GOVERNOR pairs"
     for kv in "$@"; do
@@ -299,17 +230,14 @@ __priv_governors() { # POLICY=GOVERNOR...: cpufreq governors, each one the polic
         echo "${kv#*=}" > "$p/scaling_governor"
     done
 }
-usb_node() { # BUS-PORT -> its /dev/bus/usb/BBB/DDD node
+usb_node() {
     local d="/sys/bus/usb/devices/$1" b n
     valid_busport "$1" && [ -e "$d/idVendor" ] || return 1
     b="$(cat "$d/busnum")"; n="$(cat "$d/devnum")"
     [[ $b =~ ^[0-9]{1,3}$ && $n =~ ^[0-9]{1,3}$ ]] || return 1
     printf '/dev/bus/usb/%03d/%03d\n' "$((10#$b))" "$((10#$n))"
 }
-# Access to one attached device for the user whose QEMU opens it: an ACL on
-# that device node only, revoked on detach and gone when the device goes away
-# (iPhones and iPads re-enumerate, so the packaged 70-omvm-apple-usb.rules covers them).
-__priv_usb_grant() { # BUS-PORT
+__priv_usb_grant() {
     local uid node
     valid_busport "${1:-}" || die "usb_grant: invalid BUS-PORT"
     [ "$(cat "/sys/bus/usb/devices/$1/bDeviceClass" 2>/dev/null)" != 09 ] || die "usb_grant: $1 is a hub"
@@ -317,18 +245,14 @@ __priv_usb_grant() { # BUS-PORT
     node="$(usb_node "$1")" && [ -c "$node" ] || die "usb_grant: no USB device at $1"
     setfacl -m "u:$uid:rw" -- "$node"
 }
-__priv_usb_revoke() { # BUS-PORT
+__priv_usb_revoke() {
     local uid node
     valid_busport "${1:-}" || die "usb_revoke: invalid BUS-PORT"
     uid="$(priv_caller_uid)" || die "usb_revoke: cannot identify the calling user"
-    node="$(usb_node "$1")" && [ -c "$node" ] || return 0   # unplugged: the node and its ACL are gone
+    node="$(usb_node "$1")" && [ -c "$node" ] || return 0
     setfacl -x "u:$uid" -- "$node" 2>/dev/null || true
 }
 
-# Temporary files, removed however omvm exits (die included).
-# Also starts a watchdog timer again that an interrupted `virt rm` had stopped.
-# OMVM_FRESH: what a failed `omvm virt` of a new VM must not leave behind (the
-# cloned disk, or the whole VM directory it created).
 OMVM_TMPS=() OMVM_RESTORE_TIMER="" OMVM_FRESH=()
 omvm_exit() {
     [ ${#OMVM_TMPS[@]} -eq 0 ] || rm -f -- "${OMVM_TMPS[@]}"
@@ -336,7 +260,7 @@ omvm_exit() {
     [ -z "$OMVM_RESTORE_TIMER" ] || systemctl --user start "$OMVM_RESTORE_TIMER" >/dev/null 2>&1 || true
 }
 trap omvm_exit EXIT
-mktemp_var() { # VAR: a new temporary file in VAR, cleaned up on exit
+mktemp_var() {
     local f; f="$(mktemp)"; OMVM_TMPS+=("$f"); printf -v "$1" '%s' "$f"
 }
 
@@ -356,20 +280,11 @@ latest_image() { ls -d "$IMAGES/$BUNDLE"-v* 2>/dev/null | sort -V | tail -1 || t
 
 guest_env() {
     local booter
-    # The 27-era AVPBooter (AVPBooter.vmapple2.macos27*) is only for macOS 27 guests (cmd_virt).
     booter="$(ls "$UPSTREAM"/artifacts/firmware/AVPBooter.vmapple2.*.bin 2>/dev/null | grep -v '/AVPBooter\.vmapple2\.macos27' | head -1 || true)"
     test -n "$booter" || die "no AVPBooter yet: run 'omvm ingest'"
     export AVPBOOTER="$booter" RUNNER_KEY="$KEY" GFX="${GFX:-none}"
 }
 
-# Guest vCPUs and RAM. Unset, they come from this host (share/vm-size.py: half
-# its RAM between 4 and 16 GiB, all CPUs but two up to 8) instead of the
-# 8 vCPU / 16 GiB a 64 GB M1 Max could afford, which overcommits an 8 GB Air.
-# Explicit CPUS, RAM (vm-run style, QEMU's -m: 16G, 16384M, or a bare number of
-# MiB) and RAM_GIB (whole GiB) are used exactly as given, with a warning when they
-# are more than the host has; one of RAM / RAM_GIB sizes every command (run,
-# start, setup, gui, virt and doctor alike). Nonsense (CPUS=0, RAM=lots, RAM=16GiB)
-# and a RAM and RAM_GIB that disagree (RAM=8G RAM_GIB=64) stop.
 G_CPUS="" G_RAM="" G_RAM_GIB=""
 guest_size() {
     [ -z "$G_CPUS" ] || return 0
@@ -383,12 +298,6 @@ guest_size() {
         < <(python3 -I "$SHARE/vm-size.py" check "${CPUS:-}" "${RAM:-}" "${RAM_GIB:-}" || true)
 }
 
-# Upstream's headless launchers (vm-run.sh -> launch-kvm.sh and check-host.sh,
-# under create-account.sh, bake-golden.sh, vm-job.sh and bake-xcode-dmg.sh)
-# look for QEMU only under $UPSTREAM/build and default the Vulkan driver to
-# lavapipe. A packaged install has neither: hand them the QEMU sb_qemu picks
-# and, without lavapipe, the Honeykrisp ICD. An upstream build, QEMU_BIN and
-# VK_DRIVER_FILES still win.
 headless_env() {
     local q; q="$(sb_qemu)"
     if [ -z "${QEMU_BIN:-}" ] && [ ! -x "$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64" ] && [ -x "$q" ]; then
@@ -399,50 +308,24 @@ headless_env() {
     fi
 }
 
-# ---------------------------------------------------------------- KVM switches
-# The macOS-guest KVM patches keep both of their behaviours off unless the
-# kernel command line turns them on: kvm.emulate_nisv_ldst=1 (also writable at
-# run time) and kvm.apple_pauth=1 (boot time only: the parameter reads Y only
-# when it took effect, N when the kernel refused it, and dmesg says why).
-# Without apple_pauth QEMU's KVM_SET_ONE_REG on the Apple PAuth registers fails
-# with ENOENT, so every path that starts a guest checks both first. A kernel
-# from before the switch existed (pauth_predates_switch) passes: it has none.
-# OMVM_SYS_KVM_PARAMS points at another sysfs directory and OMVM_PROC_CMDLINE at
-# another running command line (tests).
 KVM_PARAMS_DIR="${OMVM_SYS_KVM_PARAMS:-/sys/module/kvm/parameters}"
 KVM_SWITCHES=(emulate_nisv_ldst apple_pauth)
-# `omvm kvm-params apply` keeps both in one limine-entry-tool drop-in (the form
-# omarchy-settings' omarchy-defaults.conf uses), which extends the default
-# command line of every Limine entry, linux-aurora-vmapple's included: a
-# kernel's own KERNEL_CMDLINE key would replace its whole line. A kernel without
-# the patches ignores both. share/kvm-cmdline.py edits the file.
 LIMINE_DROPIN="${OMVM_LIMINE_DROPIN:-/etc/limine-entry-tool.d/omvm-kvm.conf}"
-kvm_param() { # NAME -> its sysfs value (Y, N, ...), or "missing"
+kvm_param() {
     local f="$KVM_PARAMS_DIR/$1" v
     [ -e "$f" ] || { echo missing; return 0; }
     v="$(cat "$f" 2>/dev/null || true)"; echo "${v:-unreadable}"
 }
 kvm_on() { case "$1" in Y|y|1) return 0 ;; *) return 1 ;; esac; }
-pauth_predates_switch() { # the running kernel has the KVM patches from before kvm.apple_pauth existed
-    # The public sapoepsilon/linux-aurora vmapple/kvm-macos-guest head
-    # (5cff73a, README "Kernel") and the side kernel an older omvm built carry
-    # the NISV switch but no kvm.apple_pauth: their Apple PAuth handling has no
-    # switch and is always on. Only the later opt-in commit added the switch
-    # (default N). Such a kernel is accepted; if it lacked Apple PAuth support
-    # altogether, QEMU's KVM_SET_ONE_REG would fail at start and say so.
+pauth_predates_switch() {
     [ "$(kvm_param apple_pauth)" = missing ] && [ "$(kvm_param emulate_nisv_ldst)" != missing ]
 }
-kvm_ok_line() { # NAME: the line for a switch kvm_problem passes
+kvm_ok_line() {
     if [ "$1" = apple_pauth ] && pauth_predates_switch; then
         warn "kvm.apple_pauth: not in this kernel ($(uname -r)), which predates the switch: its Apple PAuth handling is always on, nothing to set"
     else ok "kvm.$1: Y"; fi
 }
-cmdline_enables() { # PARAM (e.g. kvm.apple_pauth): the running command line turns this bool on
-    # As the kernel reads it: '-' and '_' are the same in a parameter name, the
-    # last occurrence wins, and a bool is on for a bare name or a value that
-    # kstrtobool reads as true (1, y, Y, t, T, on, ...: `omvm kvm-params apply`
-    # writes =1, but the owner may have typed =Y). Quoted values are not
-    # handled: no bool takes one.
+cmdline_enables() {
     local c w k v want="${1//-/_}" st="" words=()
     c="$(cat "${OMVM_PROC_CMDLINE:-/proc/cmdline}" 2>/dev/null || true)"
     read -ra words <<<"$c" || true
@@ -454,7 +337,7 @@ cmdline_enables() { # PARAM (e.g. kvm.apple_pauth): the running command line tur
     done
     [ "$st" = on ]
 }
-kvm_problem() { # NAME: nothing when it reads Y; else what is wrong and the fix (exit 1)
+kvm_problem() {
     local p="$1" v; v="$(kvm_param "$1")"
     kvm_on "$v" && return 0
     [ "$p" = apple_pauth ] && pauth_predates_switch && return 0
@@ -474,26 +357,22 @@ kvm_problem() { # NAME: nothing when it reads Y; else what is wrong and the fix 
     esac
     return 1
 }
-need_kvm_switches() { # stop before QEMU would: both switches on in the running kernel
+need_kvm_switches() {
     local p msg
     for p in "${KVM_SWITCHES[@]}"; do
         msg="$(kvm_problem "$p")" || die "$msg (omvm kvm-params)"
     done
 }
-as_root_for() { # PATH CMD...: run CMD, through sudo unless PATH's directory is ours to write
+as_root_for() {
     local d; d="$(dirname -- "$1")"; shift
     while [ ! -d "$d" ] && [ "$d" != / ]; do d="$(dirname -- "$d")"; done
     if [ -w "$d" ]; then "$@"; else sudo "$@"; fi
 }
-# A drop-in written (or removed) but not yet in the boot entries: set before the
-# file changes, cleared only once limine-update succeeds, so a retry after a
-# failed limine-update runs it again instead of finding the file already right.
 KVM_PENDING="$DATA/kvm-params.pending"
 cmd_kvm_params() {
     local verb="${1:-status}" p v cur="" new rc=0 again=0
     case "$verb" in
     status)
-        # Exit 1 unless both switches read Y and no limine-update is pending.
         for p in "${KVM_SWITCHES[@]}"; do
             if v="$(kvm_problem "$p")"; then kvm_ok_line "$p"; else bad "$v"; rc=1; fi
         done
@@ -540,13 +419,8 @@ cmd_kvm_params() {
     ok "Limine entries regenerated: reboot for the change to take effect (kvm.apple_pauth is read at boot only)"
 }
 
-# ---------------------------------------------------------------- doctor
-# The opt-in Apple helpers (docs/apple-helpers.md): installed by
-# share/install-apple-helpers.py outside the package, so a package update leaves
-# them behind until its pacman hook (packaging/pacman) or a --refresh copies
-# them again. OMVM_HELPERS_ROOT prefixes the installed paths (tests only).
 HELPERS_BIN=/usr/local/libexec/omvm-apple-helpers
-helpers_installed_copies() { # "installed-path share-file" pairs
+helpers_installed_copies() {
     local r="${OMVM_HELPERS_ROOT:-}"
     printf '%s %s\n' \
         "$r$HELPERS_BIN" apple-helpers.py \
@@ -555,7 +429,7 @@ helpers_installed_copies() { # "installed-path share-file" pairs
         "$r/usr/local/libexec/omvm-sep-identity-provider.py" sep-identity-provider.py \
         "$r/etc/systemd/system/omvm-sep-identity.service" omvm-sep-identity.service
 }
-helpers_stale() { # the installed copies that differ from this omvm's share/ (none: helpers not installed or current)
+helpers_stale() {
     local dst src
     while read -r dst src; do
         [ -f "$dst" ] || continue
@@ -563,8 +437,6 @@ helpers_stale() { # the installed copies that differ from this omvm's share/ (no
     done < <(helpers_installed_copies)
 }
 HELPERS_REFRESH="sudo $SHARE/install-apple-helpers.py --refresh"
-# The VMs in the apple-services tier, as need_start_board decides: a VMDIR/apple_services
-# flag, or identity=on in the libvirt definition (one defined before the flag existed).
 apple_services_vms() {
     local d n
     {
@@ -580,8 +452,6 @@ apple_services_vms() {
     } | sort -u
     return 0
 }
-# doctor's Apple helper checks (J314c only): installed copies against this omvm,
-# then the root manifest's UID1 module pin (`omvm-apple-helpers check`, sudo -n).
 doctor_apple_helpers() {
     local stale out rc=0 rc_check=0 r="${OMVM_HELPERS_ROOT:-}"
     if [ ! -e "$r$HELPERS_BIN" ]; then
@@ -614,11 +484,8 @@ cmd_doctor() {
     avms="$(apple_services_vms | tr '\n' ' ')"; avms="${avms% }"
     if [ "$tier" = basic ] && [ -z "$avms" ]; then ok "profile tier: basic (KVM vmapple, no SEP/UID1/FairPlay required)"
     else
-        # A VM's own tier counts as much as OMVM_TIER (the tier only of new VMs):
-        # start and status check an enrolled VM whatever the global setting.
         if [ "$tier" = basic ]; then warn "profile tier: basic for new VMs; apple-services (experimental opt-in) VMs: $avms"
         else warn "profile tier: apple-services (experimental opt-in)${avms:+; VMs: $avms}"; fi
-        # The same gate setup, run and virt apply: fail here, not at the first start.
         local board
         if has_compatible "$APPLE_SERVICES_BOARD"; then
             ok "apple-services board: J314c ($APPLE_SERVICES_BOARD)"
@@ -629,8 +496,6 @@ cmd_doctor() {
             fails=1
         fi
     fi
-    # A bad CPUS / RAM is one failed check, not the end of the report
-    # (guest_size dies, so ask it in a subshell first).
     if ( guest_size ) >/dev/null 2>&1; then
         guest_size; ok "guest size: $G_CPUS vCPUs, $G_RAM_GIB GiB RAM (CPUS / RAM_GIB override; share/vm-size.py)"
     else
@@ -664,8 +529,6 @@ cmd_doctor() {
     return $fails
 }
 
-# Everything a user needs before the macOS step, without sudo and without a guest:
-# the SSH key, the pinned guest harness, gui.env, virt-manager's session URI.
 cmd_prepare() {
     mkdir -p "$DATA" "$IMAGES" "$(dirname "$KEY")"
     test -f "$KEY" || ssh-keygen -q -t ed25519 -N '' -C omvm -f "$KEY"
@@ -681,7 +544,6 @@ cmd_prepare() {
     ok "next: omvm macos-step (boots macOS once), then omvm ingest && omvm setup --xcode"
 }
 
-# ---------------------------------------------------------------- qemu
 cmd_qemu() {
     [ "${1:-}" = build ] || die "usage: omvm qemu build"
     need_hw
@@ -692,7 +554,6 @@ cmd_qemu() {
     (cd "$UPSTREAM" && scripts/build-qemu.sh) && (cd "$UPSTREAM" && scripts/check-host.sh)
 }
 
-# ---------------------------------------------------------------- macOS step
 cmd_macos_step() {
     need_hw
     sudo mkdir -p /boot/efi/omvm
@@ -711,19 +572,12 @@ framework; Linux cannot do this part, and Linux cannot read macOS's encrypted di
 EOF
 }
 
-# ---------------------------------------------------------------- ingest
 cmd_ingest() {
     need_hw; upstream
     OMVM_ART="$IMAGES" OMVM_REPO="$UPSTREAM" OMVM_ENVF="$DATA/vm.env" OMVM_KEY="$KEY" bash "$SHARE/ingest-vmxfer.sh"
 }
 
-# ---------------------------------------------------------------- setup
-# Whether a bundle directory holds a factory-model (DataRepresentationVersion 2)
-# restore. guest/vm.json decides when it is there (share/vz-serial.py: exit 0 v2,
-# exit 2 legacy v1, anything else an unreadable file, which stops here rather
-# than guess: a wrong answer either panics a v2 guest or puts Apple's vendor
-# capability on a v1 one); a staged guest/serial file only without a vm.json.
-vm_json_is_v2() { # VM_JSON
+vm_json_is_v2() {
     local rc=0
     python3 -I "$SHARE/vz-serial.py" "$1" >/dev/null 2>&1 || rc=$?
     case "$rc" in
@@ -737,36 +591,17 @@ is_v2_bundle() {
     if [ -f "$img/guest/vm.json" ]; then vm_json_is_v2 "$img/guest/vm.json"; return; fi
     [ -s "$img/guest/serial" ]
 }
-valid_serial() { [[ ${1:-} =~ ^[A-Z0-9]{1,20}$ ]]; }   # a SysCfg serial: goes into -machine, so no commas
+valid_serial() { [[ ${1:-} =~ ^[A-Z0-9]{1,20}$ ]]; }
 
-# A factory-model (v2) restore has no Virtualization.framework keystore under
-# QEMU, so its data volume stays unencrypted and its kernel panics ("unencrypted
-# data volume is not allowed") unless both vmapple-virtio-blk-pci disks carry
-# Apple's vendor capability (apple-vendor-cap=on, supported by basic-tier
-# qemu-vmapple via patches/graphics/qemu/0004).
-#
-# In basic tier (default), share/qemu-v2.sh wraps the basic-tier QEMU to add
-# ONLY apple-vendor-cap=on — zero OMVM_APPLE_QEMU, identity=on, serial=, SEP,
-# Apple certs, or UID1/FairPlay requirements.
-#
-# In apple-services tier (explicit opt-in), share/qemu-v2.sh wraps
-# OMVM_APPLE_QEMU with identity=on + the native serial and exports the AVP
-# mailbox, ID_* payload switches, and optional host identity-provider config.
-# QEMU: does its vmapple-virtio-blk-pci take apple-vendor-cap? (captured, not
-# piped into grep -q: under pipefail an early grep exit fails the pipeline)
 qemu_has_vendor_cap() {
     local o; o="$(timeout 20 "$1" -device vmapple-virtio-blk-pci,help 2>/dev/null || true)"
     grep -q 'apple-vendor-cap' <<<"$o"
 }
-v2_setup_env() { # BUNDLE_DIR [TIER]: no-op for a legacy (v1) restore
+v2_setup_env() {
     local img="$1" tier="${2:-}" base_q serial aq provider penv
-    # Resolved here, not in a `local` default: a die inside $(...) there only
-    # ends the subshell, and an invalid OMVM_TIER would fall through to the
-    # apple-services branch below.
     if [ -z "$tier" ]; then tier="$(omvm_tier)" || exit 1; fi
     valid_tier "$tier" || die "invalid tier '$tier' (expected 'basic' or 'apple-services')"
     if ! is_v2_bundle "$img"; then
-        # Like `omvm gui`: say so instead of quietly dropping the tier.
         [ "$tier" = basic ] || warn "$(basename "$img") is a legacy (v1) restore: it runs in the basic tier (the apple-services tier needs a factory-model (v2) restore; tier '$tier' ignored)"
         return 0
     fi
@@ -777,12 +612,8 @@ v2_setup_env() { # BUNDLE_DIR [TIER]: no-op for a legacy (v1) restore
              qemu_has_vendor_cap "$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64"; then
             base_q="$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64"
         else
-            # The upstream fleet build (omvm qemu build) has no apple-vendor-cap
-            # unless it carries patches/graphics/qemu/0004: skip it then.
             base_q="$(sb_qemu)"
         fi
-        # Whichever it is (an explicit QEMU_BIN too): without the property the
-        # guest panics ("unencrypted data volume is not allowed"), so refuse.
         { [ -x "$base_q" ] && qemu_has_vendor_cap "$base_q"; } ||
             die "$(basename "$img") is a factory-model (v2) restore: no basic-tier QEMU with apple-vendor-cap at $base_q${QEMU_BIN:+ (QEMU_BIN)} (install qemu-vmapple; an 'omvm qemu build' fleet QEMU lacks it without patches/graphics/qemu/0004)"
         export OMVM_V2_QEMU="$base_q" OMVM_V2_IDENTITY=0 QEMU_BIN="$SHARE/qemu-v2.sh"
@@ -793,8 +624,6 @@ v2_setup_env() { # BUNDLE_DIR [TIER]: no-op for a legacy (v1) restore
     fi
     [ "$tier" = apple-services ] || die "invalid tier '$tier'"
     need_apple_services_board
-    # An empty (or blank) guest/serial counts as none, as in cmd_virt and
-    # is_v2_bundle: the serial then comes from the ECID (share/vz-serial.py).
     serial=""
     if [ -s "$img/guest/serial" ]; then serial="$(head -1 "$img/guest/serial" | tr -d '[:space:]')"; fi
     if [ -z "$serial" ]; then
@@ -809,8 +638,6 @@ v2_setup_env() { # BUNDLE_DIR [TIER]: no-op for a legacy (v1) restore
     export OMVM_MAILBOX=1 ID_SELFDESC=1 ID_S3=1
     provider="${XDG_CONFIG_HOME:-$HOME/.config}/omvm/apple-services/identity-provider.json"
     if [ -f "$provider" ]; then
-        # The same checks as share/libvirt-domain.py; a malformed file stops
-        # here instead of booting without the identity settings.
         penv="$(python3 -I - "$provider" <<'PY'
 import json, os, shlex, sys
 p = sys.argv[1]
@@ -865,10 +692,10 @@ cmd_setup() {
     local src="$IMAGES/$BUNDLE-restore" v0="$IMAGES/$BUNDLE-v0" v1="$IMAGES/$BUNDLE-v1" v2="$IMAGES/$BUNDLE-v2"
     test -d "$src" || die "no restored bundle: run 'omvm ingest' first"
     v2_setup_env "$src" "$setup_tier"
-    guest_size; export CPUS="$G_CPUS" RAM="$G_RAM"   # for bake-golden.sh / bake-xcode-dmg.sh
+    guest_size; export CPUS="$G_CPUS" RAM="$G_RAM"
     need_kvm_switches
     if [ -z "$GUEST_USER" ] && test -d "$v0"; then
-        GUEST_USER="$LEGACY_GUEST_USER"   # made before the account was configurable
+        GUEST_USER="$LEGACY_GUEST_USER"
         cfg_save OMVM_GUEST_USER "$GUEST_USER"
         warn "no OMVM_GUEST_USER: assuming the existing image's account is '$GUEST_USER' (saved in $CFG_FILE)"
     elif [ -z "$GUEST_USER" ]; then
@@ -879,8 +706,6 @@ cmd_setup() {
     fi
     local pwf="$GUEST_PASSWORD_FILE"
     if ! test -d "$v0"; then
-        # The password is whatever is in $pwf (omarchy-macos-vm writes the one
-        # the owner chose); without one, a random one is made and kept there.
         (umask 077; mkdir -p "$DATA"; test -s "$pwf" || python3 -c 'import secrets;print(secrets.token_urlsafe(18))' > "$pwf")
         chmod 600 "$pwf"
         valid_guest_password "$(head -1 "$pwf")" || die "$pwf: the password must be 1-64 printable characters without '"
@@ -891,13 +716,10 @@ cmd_setup() {
         say "headless settings + Command Line Tools (~5 min)"
         local tz note login=""; tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
         note="headless settings, CLT, TZ $tz"
-        # Layer 10, then (unless OMVM_AUTOLOGIN=0) the automatic login for the
-        # account, made before the bake so a failure cannot promote half a layer.
         if autologin_on; then
             login="$(guest_login_script "$GUEST_USER" "$pwf")" || die "cannot prepare the automatic login"
             note="$note, automatic login"
         fi
-        # omvm's bake-golden.sh: upstream's logs in as aquarat, not the configured account.
         { cat "$UPSTREAM/images/10-headless-clt.sh"; printf '%s\n' "$login"; } | OMVM_REPO="$UPSTREAM" GUEST_USER="$GUEST_USER" bash "$SHARE/bake-golden.sh" "$v0" "$v1" "$note" \
             "env CLT_VERSION=any GUEST_TZ=$tz bash -s"
     fi
@@ -909,18 +731,10 @@ cmd_setup() {
     ok "ready: omvm run -- 'sw_vers; xcodebuild -version'"
 }
 
-# ---------------------------------------------------------------- automatic login
-# The guest account's password: chosen by the owner (omarchy-macos-vm writes it)
-# or generated by omvm setup; one line, 0600. omvm setup types it on the guest's
-# serial console inside single quotes, hence no '.
 GUEST_PASSWORD_FILE="$DATA/guest-password"
 valid_guest_password() { [[ $1 =~ ^[[:print:]]{1,64}$ && $1 != *"'"* ]]; }
-# OMVM_AUTOLOGIN=0 (environment or gui.env) leaves the guest at the login window.
 autologin_on() { [ "$(cfg OMVM_AUTOLOGIN 1)" != 0 ]; }
 
-# USER PASSWORD_FILE -> the guest script that turns on the automatic login
-# (share/guest-login.sh behind its two settings). The password travels only
-# kcpassword-encoded, on the script's stdin over SSH, never in an argv.
 guest_login_script() {
     local user="$1" pwf="$2" kc
     [[ $user =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] || { echo "invalid account name '$user'" >&2; return 1; }
@@ -930,8 +744,6 @@ guest_login_script() {
     cat "$SHARE/guest-login.sh"
 }
 
-# omvm autologin NAME: turn the automatic login on in a running VM (one made
-# before omvm setup did it, or after a macOS update brought Setup Assistant back).
 cmd_autologin() {
     local n="${1:?usage: omvm autologin NAME}" u; need_name "$n"
     u="$(need_vm_user "$n")"
@@ -941,12 +753,9 @@ cmd_autologin() {
     ok "$n logs '$u' in automatically from its next start"
 }
 
-# ---------------------------------------------------------------- run/start/ssh/stop
 resolve_image() { local i="${1:-}"; [ -z "$i" ] && i="$(latest_image)"; [ -d "$i" ] || i="$IMAGES/$i"; [ -d "$i" ] || die "no such image: ${1:-<none>}"; echo "$i"; }
 
 cmd_run() {
-    # stdout is the guest command's output alone (x=$(omvm run -- cmd)): omvm's
-    # own status and warning lines go to stderr.
     upstream >&2; guest_env; headless_env
     local img=""; [ "${1:-}" != -- ] && { img="$1"; shift; }; [ "${1:-}" = -- ] && shift
     [ $# -gt 0 ] || die "usage: omvm run [IMAGE] -- COMMAND"
@@ -989,29 +798,18 @@ cmd_stop() {
     rm -rf "$run"; ok "stopped $n"
 }
 
-# ---------------------------------------------------------------- virt power
-# start|stop|restart|pause|resume for libvirt VMs (omvm virt). Stop holds off the
-# watchdog (omvm-vm@NAME.timer), which would start the VM again within a minute;
-# start turns it back on. Pause keeps the guest in memory (virsh suspend).
-# Every omvm path that boots a libvirt VM (start, restart, show, mode, tier)
-# calls this first: an apple-services VM (identity=on in its definition, also
-# one defined before the gate existed, or its VMDIR/apple_services flag) starts
-# only on the verified board. The definition is captured first: `virsh | grep -q`
-# under pipefail fails (141) when grep stops reading early, which would skip it.
-need_start_board() { # NAME (also: the KVM switches every guest needs)
+need_start_board() {
     need_kvm_switches
     local sxml; sxml="$("${VIRSH[@]}" dumpxml --inactive "$1" 2>/dev/null || true)"
     if grep -q 'identity=on' <<<"$sxml" || [ -e "$IMAGES/vms/$1/apple_services" ]; then
         need_apple_services_board "$1"
-        # Version skew after an omvm update whose pacman hook did not run: say
-        # so (the root gate still decides whether the guest may start).
         local stale; stale="$(helpers_stale | tr '\n' ' ')"
         [ -z "$stale" ] || warn "$1: installed Apple helpers differ from omvm $VERSION's (${stale% }): $HELPERS_REFRESH" >&2
     fi
 }
 is_virt() { valid_name "$1" && [ ! -d "$UPSTREAM/artifacts/runs/$1" ] && command -v virsh >/dev/null &&
             virsh -q -c qemu:///session dominfo "$1" >/dev/null 2>&1; }
-cmd_power() { # start|stop|restart|pause|resume NAME
+cmd_power() {
     local verb="$1" n="${2:-${OMVM_VM:-macos}}" s
     need_name "$n"
     is_virt "$n" || die "no libvirt VM '$n' (omvm virt $n)"
@@ -1028,7 +826,7 @@ cmd_power() { # start|stop|restart|pause|resume NAME
         systemctl --user start "omvm-vm@$n.timer" 2>/dev/null || true ;;
     stop)
         systemctl --user stop "omvm-vm@$n.timer" "omvm-vm@$n.service" 2>/dev/null || true
-        if [ "$s" = paused ]; then "${VIRSH[@]}" resume "$n" >/dev/null; fi  # paused guests can't shut down
+        if [ "$s" = paused ]; then "${VIRSH[@]}" resume "$n" >/dev/null; fi
         vm_shutdown "$n"
         ok "$n: watchdog off until omvm start $n" ;;
     restart) need_start_board "$n"; cmd_power stop "$n"; cmd_power start "$n" ;;
@@ -1043,12 +841,9 @@ cmd_power() { # start|stop|restart|pause|resume NAME
 }
 
 cmd_gui() {
-    # Paravirtual GPU (Reims, out of process) on the host GPU + QEMU VNC.
     upstream
     local name="${1:?usage: omvm gui NAME [IMAGE]}" img v2=0 tier; need_name "$name"; img="$(resolve_image "${2:-}")"
     need_kvm_switches
-    # omvm gui runs the basic tier only (no identity QEMU): say so instead of
-    # quietly dropping an apple-services setting.
     tier="$(omvm_tier)" || exit 1
     [ "$tier" = basic ] || warn "omvm gui runs the basic tier only (OMVM_TIER=$tier is ignored here; Apple services: omvm virt NAME --tier apple-services)"
     is_v2_bundle "$img" && v2=1
@@ -1057,16 +852,13 @@ cmd_gui() {
         say "building the GPU-path QEMU + Reims backend (once, ~15 min)"
         (cd "$UPSTREAM" && MODE=oop scripts/build-qemu.sh) >/dev/null
     fi
-    local icd="${VK_DRIVER_FILES:-$(icd_for oop)}"   # the out-of-process stack's Mesa
+    local icd="${VK_DRIVER_FILES:-$(icd_for oop)}"
     local disp="${VNC_DISPLAY:-}"
     if [ -z "$disp" ]; then for disp in $(seq 10 40); do ss -ltn | grep -q ":$((5900+disp)) " || break; done; fi
     local port; port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
     export GFX=reims; guest_env; guest_size
-    # Upstream reims-vgpu stack (in-process apple-gfx-mmio + interlock-patched Honeykrisp):
-    # renders the desktop without artifacts. See docs/graphics.md.
     local sb sbicd; sb="$(dirname "$(sb_qemu)")"; sbicd="$(icd_for sb)"
     if [ "${OMVM_GFX_STACK:-sb}" = sb ] && [ -x "$sb/qemu-system-aarch64" ] && [ -f "$sbicd" ]; then
-        # OMVM_MODE=local: reims-vgpu's own window on this screen instead of VNC (see omvm mode)
         local window=0 view="-vnc 127.0.0.1:$disp" res="${RESOLUTION:-}"
         if [ "${OMVM_MODE:-remote}" = local ]; then
             window=1 view=""; [ -n "$res" ] || res="$(local_screen | cut -d' ' -f1)"
@@ -1074,8 +866,6 @@ cmd_gui() {
         fi
         local gui_qemu="$sb/qemu-system-aarch64"
         if [ "$v2" = 1 ]; then
-            # As v2_setup_env: a local build without patches/graphics/qemu/0004
-            # would boot the guest into the "unencrypted data volume" panic.
             qemu_has_vendor_cap "$gui_qemu" ||
                 die "$(basename "$img") is a factory-model (v2) restore: $gui_qemu has no apple-vendor-cap (install qemu-vmapple, or rebuild with patches/graphics/qemu/0004)"
             export OMVM_V2_QEMU="$gui_qemu" OMVM_V2_IDENTITY=0
@@ -1097,8 +887,6 @@ cmd_gui() {
         follow_start "$name"
         return
     fi
-    # The out-of-process stack's QEMU has no apple-vendor-cap (qemu-vmapple's
-    # patches/graphics/qemu/0004): a v2 guest would panic there, so refuse.
     [ "$v2" = 0 ] || die "$(basename "$img") is a factory-model (v2) restore: it needs qemu-vmapple's apple-vendor-cap, which the out-of-process GPU stack lacks (install qemu-vmapple and mesa-honeykrisp-vmapple, and leave OMVM_GFX_STACK unset)"
     (cd "$UPSTREAM" && GOLDEN="$img" SSH_PORT="$port" INJECT=0 CPUS="$G_CPUS" RAM="$G_RAM" \
         VK_DRIVER_FILES="$icd" QEMU_BIN="$oop/qemu/build/qemu-system-aarch64" \
@@ -1111,9 +899,6 @@ cmd_gui() {
     echo "    viewer:  vncviewer 127.0.0.1:$((5900+disp))   (stop: omvm stop $name)"
 }
 
-# The guest's LaunchAgent that keeps the desktop at the size the VNC viewer asks for
-# (share/omvm-display-follow.*): installed over SSH once the guest is up, in the background.
-# A VM's state directory: a throwaway run, or a persistent (virt) VM.
 run_dir() {
     need_name "$1"
     local d="$UPSTREAM/artifacts/runs/$1"
@@ -1137,7 +922,6 @@ follow_start() {
     ' _ "$port" "$SHARE" "$u" "${ssh_opts[@]}" >"$run/logs/display-follow.log" 2>&1 </dev/null &
 }
 
-# Two-way text clipboard with the host (Wayland), over SSH; runs until the VM stops.
 clip_start() {
     local n="$1" run; run="$(run_dir "$1")"
     command -v wl-paste >/dev/null || { warn "no wl-clipboard: clipboard sharing off"; return 0; }
@@ -1151,7 +935,6 @@ clip_start() {
 clip_stop() {
     local f pid; f="$(run_dir "$1")/clip.pid"
     pid="$(cat "$f" 2>/dev/null)" || return 0
-    # Only our bridge: after a host reboot the PID may belong to something else.
     if { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -q omvm-clip; then kill "$pid" 2>/dev/null || true; fi
     rm -f "$f"
 }
@@ -1160,24 +943,11 @@ cmd_clip() {
     if [ "${2:-}" = off ]; then clip_stop "$n"; ok "$n: clipboard sharing off"; else clip_start "$n"; ok "$n: clipboard shared with the host"; fi
 }
 
-# A persistent VM managed by libvirt (qemu:///session): shows up in virt-manager,
-# which starts/stops it and shows its screen. Disk lives in $IMAGES/vms/NAME.
-# Basic tier (OMVM_TIER=basic, default) uses KVM vmapple, host-passthrough CPU,
-# reims-vgpu/Honeykrisp GPU, NAT networking, USB input, and PipeWire audio with
-# zero SEP signer, Apple cert, UID1, FairPlay, or OMVM_APPLE_QEMU dependencies.
-# Experimental Apple services (docs/apple-services.md) are opt-in per VM:
-# --tier apple-services or --experimental-apple-services writes
-# $IMAGES/vms/NAME/apple_services; --tier basic or --no-experimental-apple-services
-# removes it (`omvm tier NAME T` does the same for a running VM). OMVM_TIER only
-# picks the tier of a VM defined for the first time; an existing VM keeps its own
-# (its flag file, or identity=on in a definition from before the flag file).
 cmd_virt() {
     local apple="" tier_arg="" mode_arg="" mval="" yes=0 check=0 pos=()
     while [ $# -gt 0 ]; do
         case "$1" in
         --yes|-y) yes=1 ;;
-        # --check: every check a redefine makes, the domain XML generated and
-        # thrown away; nothing cloned, written or defined (omvm tier's preflight).
         --check) check=1 ;;
         --experimental-apple-services) apple=on ;;
         --no-experimental-apple-services) apple=off ;;
@@ -1230,27 +1000,18 @@ cmd_virt() {
     img="$(resolve_image "${2:-}")"
     local qemu dir="$IMAGES/vms/$name" port major serial fresh=0 cfg_tier vm_tier flag="" f
     qemu="$(sb_qemu)"
-    # macOS 27 guests ($dir/guest_major >= 27) need the 27-patched QEMU (0005-0007) and
-    # the 27-era AVPBooter; see docs/graphics.md "macOS 27 updates".
     major="$(cat "$dir/guest_major" 2>/dev/null || echo 0)"
     [ "${major:-0}" -ge 27 ] 2>/dev/null && qemu="$(sb27_qemu)"
     [ -x "$qemu" ] || die "build the graphics stack first (docs/graphics.md): no $qemu"
     [ -f "$dir/disk.img" ] || fresh=1
-    # A new VM records its account, so it never takes the legacy fallback.
     if [ "$fresh" = 1 ] && [ ! -s "$dir/guest_user" ]; then need_guest_user; fi
     guest_env
     if [ "${major:-0}" -ge 27 ] 2>/dev/null; then
         AVPBOOTER="${OMVM_AVPBOOTER27:-$UPSTREAM/artifacts/firmware/AVPBooter.vmapple2.macos27.2-26B123.bin}"
         [ -f "$AVPBOOTER" ] || die "macOS $major guest needs the 27-era AVPBooter: no $AVPBOOTER"
     fi
-    # What the current definition (if any) has, to carry over on a redefine.
     local old_xml icd
     old_xml="$("${VIRSH[@]}" dumpxml --inactive "$name" 2>/dev/null || true)"
-    # The tier: an explicit option, else this VM's own (VMDIR/apple_services,
-    # or identity=on in a definition from before the flag file), else, for a new
-    # VM (no disk in VMDIR yet), OMVM_TIER. A global setting never changes an
-    # existing VM's tier, also one whose definition `omvm virt rm` removed.
-    # flag: on = write the flag file, off = remove it.
     cfg_tier="$(omvm_tier)" || exit 1
     if [ "$apple" = on ] || [ "$tier_arg" = apple-services ]; then
         vm_tier=apple-services flag=on
@@ -1262,23 +1023,12 @@ cmd_virt() {
         vm_tier=apple-services flag=on
         warn "$name: kept its experimental Apple services (turn off: omvm tier $name basic)"
     elif [ -n "$old_xml" ] || [ "$fresh" = 0 ]; then
-        # An existing VM: a definition, or only its disk (re-added after
-        # `omvm virt rm`, which keeps the disk) is basic without the flag.
         vm_tier=basic
     else
-        vm_tier="$cfg_tier"   # a new VM (no disk yet)
+        vm_tier="$cfg_tier"
         [ "$vm_tier" = basic ] || flag=on
     fi
     [ "$vm_tier" = basic ] || need_apple_services_board "$name"
-    # The identity device and FairPlay frontend are not in qemu-vmapple: an
-    # apple-services VM runs the identity-enabled QEMU (OMVM_APPLE_QEMU, default
-    # $APPLE_QEMU, put there by `omarchy-macos-vm apple-services import`). Without
-    # it the definition would ask plain qemu-vmapple for identity=on, which it
-    # does not have, and the VM would never start again: stop here, as
-    # v2_setup_env does, before anything is cloned, written or defined (and,
-    # through its --check preflight, before `omvm tier` shuts the guest down).
-    # Basic tier always uses qemu-vmapple / sb_qemu. An explicit OMVM_QEMU (or
-    # OMVM_QEMU27 for a macOS 27 guest), the owner's own build, still wins.
     local aq qover owner_qemu=0; aq="$(cfg OMVM_APPLE_QEMU "$APPLE_QEMU")"
     if [ "$vm_tier" = apple-services ]; then
         if [ "${major:-0}" -ge 27 ] 2>/dev/null; then qover="${OMVM_QEMU27:-}"; else qover="${OMVM_QEMU:-}"; fi
@@ -1286,26 +1036,12 @@ cmd_virt() {
         elif [ -x "$aq" ]; then qemu="$aq"
         else die "$name: the apple-services tier needs the identity-enabled QEMU, and there is none at $aq (omarchy-macos-vm apple-services import, or set OMVM_APPLE_QEMU)${old_xml:+; its definition and tier are unchanged}"; fi
     fi
-    # Apple's vendor capability (VMDIR/apple_vendor_cap: a VM that has it, or a
-    # new VM cloned from a factory-model v2 restore) goes on the disks as
-    # apple-vendor-cap=on, which a QEMU without patches/graphics/qemu/0004
-    # rejects at start. Refuse here, as setup, run, start and gui do, before
-    # anything is cloned or defined.
     local vcap=0
     if [ "$fresh" = 1 ]; then vm_json_is_v2 "$img/guest/vm.json" && vcap=1
     elif [ -e "$dir/apple_vendor_cap" ]; then vcap=1; fi
     if [ "$vcap" = 1 ] && ! qemu_has_vendor_cap "$qemu"; then
         die "$name: factory-model (v2) VM: $qemu has no apple-vendor-cap (install qemu-vmapple, or rebuild with patches/graphics/qemu/0004)${old_xml:+; its definition is unchanged}"
     fi
-    # The display mode: --mode, else the one this VM already has (a redefine
-    # keeps it), else OMVM_MODE (environment or gui.env) for a new VM, else
-    # local. Worked out, with the Wayland socket, screen and Wayland ICD, before
-    # anything is cloned or libvirt is touched, so a failure leaves no half-made
-    # VM and any existing definition untouched; a new VM with nothing asked for
-    # falls back to remote.
-    # The previous definition: libvirt's, else, for a VM `omvm virt rm` removed
-    # (its disk kept), the copy in VMDIR/domain.xml, so a re-added VM keeps its
-    # display mode and Vulkan driver as a redefine does.
     local prev_mode="" want_mode="" mode_src=default cfg_mode="" local_err="" lscr="" lwl="" prev_local_icd="" base final auto
     local prev_def="$old_xml"
     if [ -z "$prev_def" ] && [ "$fresh" = 0 ]; then prev_def="$(cat "$dir/domain.xml" 2>/dev/null || true)"; fi
@@ -1347,10 +1083,7 @@ cmd_virt() {
             want_mode=remote
         fi
     fi
-    # A check of a VM with no disk has nothing more to generate from.
     if [ "$check" = 1 ] && [ "$fresh" = 1 ]; then ok "$name: checks passed ($vm_tier tier, $want_mode mode; no disk yet)"; return 0; fi
-    # Every check above passed: now the disk. A failure from here on removes
-    # what this run made for a new VM (omvm_exit, OMVM_FRESH).
     if [ "$fresh" = 1 ]; then
         if [ -d "$dir" ]; then
             for f in disk.img aux.img.trimmed vm.json serial apple_vendor_cap apple_services guest_user ssh_port mac_wifi0 mac_wifi0.source; do
@@ -1362,40 +1095,23 @@ cmd_virt() {
         mkdir -p "$dir"
         for f in disk.img aux.img.trimmed vm.json; do cp --reflink=auto "$img/guest/$f" "$dir/$f"; chmod u+w "$dir/$f"; done
         [ -e "$dir/guest_user" ] || echo "$GUEST_USER" > "$dir/guest_user"
-        # Preserve a factory-model (v2) restore's native serial metadata on disk
-        # (only emitted to QEMU in apple-services tier; basic tier never uses it).
         if [ -s "$img/guest/serial" ]; then install -m 600 "$img/guest/serial" "$dir/serial"; fi
-        # A v2 guest's data volume, first booted here, stays unencrypted (no
-        # VZ keystore under QEMU), which its kernel refuses ("unencrypted data
-        # volume is not allowed") unless the disks carry Apple's vendor
-        # capability (transport encryption off, supported by basic-tier
-        # qemu-vmapple via patches/graphics/qemu/0004). Only set for a new VM:
-        # turning it on for a guest that booted without it loses protected data.
         if vm_json_is_v2 "$dir/vm.json"; then
             touch "$dir/apple_vendor_cap"; ok "$name: v2 hardware model, apple-vendor-cap on"
         fi
         ok "$name: disk cloned from $(basename "$img")"
     fi
-    # Setup layers drop guest/serial; in apple-services tier, derive the native
-    # serial from the ECID for v2 VMs (share/vz-serial.py). Basic tier never
-    # requires or emits serial=.
     if [ "$check" = 0 ] && [ "$vm_tier" = apple-services ] && [ ! -s "$dir/serial" ] && serial="$(python3 -I "$SHARE/vz-serial.py" "$dir/vm.json" 2>/dev/null)"; then
         (umask 077; echo "$serial" > "$dir/serial"); ok "$name: native serial recorded in $dir/serial"
     fi
     port="$(cat "$dir/ssh_port" 2>/dev/null || python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
     [ "$check" = 1 ] || echo "$port" > "$dir/ssh_port"
-    # The Vulkan driver: VK_DRIVER_FILES or OMVM_VK_ICD, else the one this VM
-    # already uses (a redefine keeps it), else icd_for sb. In local mode
-    # the remote one is saved as OMVM_REMOTE_VK_DRIVER_FILES (libvirt-mode.py).
     icd="${VK_DRIVER_FILES:-$(cfg OMVM_VK_ICD)}"
     if [ -z "$icd" ] && [ -n "$prev_def" ]; then
         icd="$(python3 "$SHARE/libvirt-mode.py" getenv OMVM_REMOTE_VK_DRIVER_FILES <<<"$prev_def")"
         [ -n "$icd" ] || icd="$(python3 "$SHARE/libvirt-mode.py" getenv VK_DRIVER_FILES <<<"$prev_def")"
     fi
     [ -n "$icd" ] || icd="$(icd_for sb)"
-    # A redefine keeps the VM's size (from its definition) instead of the host
-    # default for a new VM, value by value: CPUS replaces only the vCPUs, RAM
-    # or RAM_GIB only the RAM (CPUS=2 alone must not resize RAM to the default).
     if [ -n "$old_xml" ] && { [ -z "${CPUS:-}" ] || [ -z "${RAM:-}${RAM_GIB:-}" ]; }; then
         local osize ocpus oram
         osize="$(python3 -I -c "$DOMAIN_SIZE_PY" <<<"$old_xml" 2>/dev/null || true)"
@@ -1404,25 +1120,13 @@ cmd_virt() {
         if [ -z "${RAM:-}${RAM_GIB:-}" ] && [[ ${oram:-} =~ ^[1-9][0-9]*$ ]]; then RAM_GIB="$oram"; fi
     fi
     guest_size
-    # The NIC's MAC (share/libvirt-domain.py, VMDIR/mac_wifi0 + mac_wifi0.source):
-    # a VM defined before the pin existed (e.g. QEMU's 52:54:00 one from before
-    # the a2: scheme) keeps the MAC its definition has (OMVM_KEEP_MAC), so the
-    # guest's en0 is never renumbered by a redefine.
     local old_mac="" f had_mac=() mac_prev=()
     if [ -n "$old_xml" ] && [ ! -e "$dir/mac_wifi0" ]; then
         old_mac="$(grep -o 'virtio-net-pci,netdev=net0,mac=[0-9a-fA-F:]*' <<<"$old_xml" | head -1 | sed 's/.*mac=//' || true)"
     fi
-    # What the generator may write (the MAC pin), to put back if define fails.
     for f in mac_wifi0 mac_wifi0.source; do
         if [ -e "$dir/$f" ]; then had_mac+=(1); mac_prev+=("$(cat "$dir/$f")"); else had_mac+=(0); mac_prev+=(""); fi
     done
-    # vmapple-cfg.mac-wifi0 is guest-visible (macOS reads it as the Wi-Fi
-    # MAC): an existing VM whose definition never set it keeps QEMU's default
-    # (share/libvirt-domain.py, OMVM_CFG_MAC_WIFI0) in either tier, so an
-    # already registered apple-services guest keeps the Wi-Fi MAC it has. A new
-    # VM gets it, and so does an explicit switch from basic to apple-services
-    # (the previous definition had no identity=on). The definition is
-    # libvirt's, else the copy in VMDIR/domain.xml (a VM `omvm virt rm` removed).
     local cfgmac=1 prev_xml
     if [ "$fresh" = 0 ]; then
         prev_xml="${old_xml:-$(cat "$dir/domain.xml" 2>/dev/null || true)}"
@@ -1436,11 +1140,7 @@ cmd_virt() {
         python3 "$SHARE/libvirt-domain.py" "$name" "$dir" "$qemu" "$AVPBOOTER" \
         "$("$UPSTREAM/scripts/extract-ecid.py" "$dir/vm.json")" "$port" "$G_CPUS" "$G_RAM_GIB" > "$base"
     if [ "$want_mode" = local ]; then mode_xml local "$lscr" "$lwl" < "$base" > "$final"; else cp "$base" "$final"; fi
-    auto="$(vm_autostart "$name")"   # enable, disable, or empty for a new domain
-    # The one libvirt change, after everything above worked. On failure the
-    # VM's files stay as they were: the MAC pin is put back, and its tier flag
-    # (VMDIR/apple_services) is only written below, once the define succeeded.
-    # --check stops here the same way, without the define.
+    auto="$(vm_autostart "$name")"
     if [ "$check" = 1 ] || ! "${VIRSH[@]}" define "$final" >/dev/null; then
         local i=0
         for f in mac_wifi0 mac_wifi0.source; do
@@ -1459,16 +1159,10 @@ cmd_virt() {
     if [ -n "$old_mac" ] && [ "$(cat "$dir/mac_wifi0.source" 2>/dev/null)" = legacy ]; then
         ok "$name: kept its network MAC $old_mac (pinned in $dir/mac_wifi0)"
     fi
-    # libvirt keeps a domain's autostart flag across a redefine; say so anyway,
-    # so `omvm virt` never turns autostart on (only `omvm remote keepalive`
-    # does). Local mode keeps it off (no Wayland at boot); back from local to
-    # remote, it comes on again only for a keepalive VM (mode_autostart).
     if [ "$want_mode" = local ]; then "${VIRSH[@]}" autostart --disable "$name" >/dev/null
     elif [ "$prev_mode" = local ]; then mode_autostart "$name" remote
     elif [ "$auto" = enable ]; then "${VIRSH[@]}" autostart "$name" >/dev/null
     elif [ "$auto" = disable ]; then "${VIRSH[@]}" autostart --disable "$name" >/dev/null; fi
-    # Clipboard + display-follow start/stop with the VM, however it is started:
-    # the per-user hook (omvm's own file; one that omvm did not write is kept).
     local uhook="${XDG_CONFIG_HOME:-$HOME/.config}/libvirt/hooks/qemu" tmp
     if [ -e "$uhook" ] && ! grep -qs '^# omvm: ' "$uhook"; then
         warn "$uhook is not omvm's: left as is (clipboard/display follow won't start with the VM)"
@@ -1484,23 +1178,17 @@ cmd_virt() {
         } > "$tmp"
         chmod 755 "$tmp"; mv "$tmp" "$uhook"
     fi
-    # libvirt reads hooks only from /etc/libvirt/hooks, also for per-user daemons.
-    # The omvm package ships the system side, a forwarder to the per-user hook in
-    # /etc/libvirt/hooks/qemu.d/ (libvirt >= 6.5), so omvm never writes /etc and
-    # never replaces another hook. An older omvm's /etc/libvirt/hooks/qemu
-    # forwarder also works.
     if [ ! -x /etc/libvirt/hooks/qemu.d/50-omvm ] &&
        ! grep -qs '^# omvm: hand libvirt QEMU events to the per-user hook' /etc/libvirt/hooks/qemu; then
         warn "no omvm libvirt hook: install the omvm package (/etc/libvirt/hooks/qemu.d/50-omvm), then restart virtqemud"
     fi
-    # Let virt-manager show the per-user connection, keeping the ones it has.
     gsettings_append org.virt-manager.virt-manager.connections uris qemu:///session
     gsettings_append org.virt-manager.virt-manager.connections autoconnect qemu:///session
     ok "$name: in virt-manager (QEMU/KVM User session, $want_mode mode). Start it there or: virsh -c qemu:///session start $name"
     echo "    SSH: omvm ssh $name   mode: omvm mode [local|remote] $name   clipboard: omvm clip $name"
 }
 
-gsettings_append() { # SCHEMA KEY VALUE: add VALUE to a string-list setting unless it is there
+gsettings_append() {
     local cur new
     cur="$(gsettings get "$1" "$2" 2>/dev/null)" || return 0
     new="$(python3 -I -c 'import ast, sys
@@ -1512,9 +1200,7 @@ if isinstance(items, list) and v not in items:
     [ -z "$new" ] || gsettings set "$1" "$2" "$new" 2>/dev/null || true
 }
 
-# Remove a VM from libvirt: asks first, holds off the watchdog, shuts macOS down
-# cleanly (vm_shutdown; it never forces), then undefines. The disk stays.
-virt_rm() { # NAME YES(0|1)
+virt_rm() {
     local n="$1"
     "${VIRSH[@]}" dominfo "$n" >/dev/null 2>&1 || die "no libvirt VM '$n'"
     if [ "$2" != 1 ]; then
@@ -1523,16 +1209,12 @@ virt_rm() { # NAME YES(0|1)
             echo "Removal cancelled by user"; exit 1
         fi
     fi
-    # The watchdog would start it again within a minute: hold it off, and only
-    # disable it once the guest is really off.
-    # Whatever ends this early (Ctrl-C, a failed resume, die), the exit trap
-    # starts the watchdog again (omvm_exit, OMVM_RESTORE_TIMER).
     local watchdog=0
     systemctl --user is-active -q "omvm-vm@$n.timer" 2>/dev/null && watchdog=1
     [ "$watchdog" = 0 ] || OMVM_RESTORE_TIMER="omvm-vm@$n.timer"
     trap 'exit 130' INT; trap 'exit 143' TERM
     systemctl --user stop "omvm-vm@$n.timer" "omvm-vm@$n.service" >/dev/null 2>&1 || true
-    if [ "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" = paused ]; then   # paused guests can't shut down
+    if [ "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" = paused ]; then
         "${VIRSH[@]}" resume "$n" >/dev/null || die "could not resume $n: nothing removed"
     fi
     vm_try_shutdown "$n" ||
@@ -1542,19 +1224,9 @@ virt_rm() { # NAME YES(0|1)
     "${VIRSH[@]}" undefine "$n" >/dev/null && ok "removed $n from libvirt (disk kept in $IMAGES/vms/$n)"
 }
 
-# ---------------------------------------------------------------- mode
-# local:  reims-vgpu's SDL3/Vulkan window on this laptop's screen (zero-copy, at the
-#         panel's refresh rate); no VNC, so no Moonlight for this VM (the default
-#         for fresh desktop installs).
-# remote: QEMU VNC (127.0.0.1) + Sunshine (explicit: `omvm virt --mode remote` or
-#         `omvm mode remote`).
-# The mode lives in the libvirt definition itself, so it survives reboots.
 VIRSH=(virsh -q -c qemu:///session)
 vm_mode() { "${VIRSH[@]}" dumpxml --inactive "$1" 2>/dev/null | python3 "$SHARE/libvirt-mode.py" get; }
 
-# "WxH@PPI HZ" of the laptop's built-in screen (else the first one), for the
-# guest's mode, from Hyprland. OMVM_LOCAL_RESOLUTION=WxH@PPI and
-# OMVM_LOCAL_REFRESH=HZ override it (and are needed outside a Hyprland session).
 local_screen() {
     local j res="${OMVM_LOCAL_RESOLUTION:-}" hz="${OMVM_LOCAL_REFRESH:-}"
     if [ -z "$res" ] || [ -z "$hz" ]; then
@@ -1562,8 +1234,6 @@ local_screen() {
         j="$(hyprctl monitors -j 2>/dev/null | jq -c '[.[] | select(.name | test("^eDP"))][0] // .[0]' 2>/dev/null || true)"
         [ -n "$j" ] && [ "$j" != null ] ||
             die "can't read the screen from hyprctl: set OMVM_LOCAL_RESOLUTION=WxH@PPI and OMVM_LOCAL_REFRESH=HZ"
-        # Callers run this as `x=$(local_screen) || die`, where set -e is off:
-        # every step checks its own result.
         if [ -z "$res" ]; then
             res="$(jq -r 'if .physicalWidth > 0 then "\(.width)x\(.height)@\((.width * 25.4 / .physicalWidth) | floor)"
                           else "\(.width)x\(.height)@\((110 * .scale) | floor)" end' <<<"$j")" ||
@@ -1577,11 +1247,7 @@ local_screen() {
     [[ $hz =~ ^[0-9]+$ ]] && ((hz > 0)) || die "bad refresh rate '$hz' (OMVM_LOCAL_REFRESH is HZ)"
     echo "$res $hz"
 }
-# The Wayland socket to open windows on: $WAYLAND_DISPLAY, else systemd --user's
-# environment, else the newest wayland-N socket in XDG_RUNTIME_DIR (libvirt hooks
-# and systemd user services like omarchy-macos-vm-creating.service may not carry
-# the graphical session's environment).
-wl_socket_ok() { # XDG DISPLAY: true if DISPLAY resolves to an existing Wayland socket
+wl_socket_ok() {
     [ -n "${2:-}" ] || return 1
     case "$2" in /*) [ -S "$2" ] ;; *) [ -S "$1/$2" ] ;; esac
 }
@@ -1600,29 +1266,15 @@ wl_display() {
     return 1
 }
 
-# CPU governor while a local-mode VM runs (omvm perf). With schedutil the cores idle at
-# low clocks between the guest's bursts, and every pointer move waits for them to ramp
-# up: on the M1 Max a move took 51 ms to reach the screen (10 ms to reach the guest),
-# with the performance governor 18 ms (1.4 ms). docs/graphics.md, "Pointer latency".
-#   always  performance while a local VM runs, on AC and on battery (the default)
-#   ac      performance only on AC power; a udev rule re-applies on plug/unplug
-#   off     leave the governor alone
-# Kept in ~/.config/omvm/perf; OMVM_LOCAL_GOVERNOR overrides it (keep = off, a governor
-# name = always with that governor). Changing the governor is a privileged action (priv).
 GOV_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omvm-governor"
 PERF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omvm/perf"
-# The plug/unplug trigger ships in the package: 90-omvm-power-ac.rules runs
-# omvm-power-changed, which starts the user unit omvm-power.service (`omvm perf
-# apply`) for each user with a local-mode VM running.
-# (An older omvm's /etc/udev/rules.d/90-omvm-power.rules has another name, so it
-# never masks the packaged one; it only starts the same oneshot unit again.)
 PERF_RULES=(/usr/lib/udev/rules.d/90-omvm-power-ac.rules /etc/udev/rules.d/90-omvm-power.rules)
-perf_setting() { # always|ac|off
+perf_setting() {
     case "${OMVM_LOCAL_GOVERNOR:-}" in keep) echo off; return ;; ?*) echo always; return ;; esac
     local v; v="$(cat "$PERF_FILE" 2>/dev/null || true)"
     case "$v" in always|ac|off) echo "$v" ;; *) echo always ;; esac
 }
-on_ac() { # any Mains supply online (none at all: treat as AC); OMVM_AC_ONLINE=0|1 simulates
+on_ac() {
     [ -n "${OMVM_AC_ONLINE:-}" ] && { [ "$OMVM_AC_ONLINE" = 1 ]; return; }
     local d seen=0
     for d in /sys/class/power_supply/*; do
@@ -1631,18 +1283,18 @@ on_ac() { # any Mains supply online (none at all: treat as AC); OMVM_AC_ONLINE=0
     done
     [ "$seen" = 0 ]
 }
-vm_is_local_running() { # NAME: its QEMU runs reims-vgpu's window (no virsh: libvirt hooks must not call libvirt)
+vm_is_local_running() {
     local pid; pid="$(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/libvirt/qemu/run/$1.pid" 2>/dev/null)" || return 1
     tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx 'REIMS_VGPU_WINDOW=1'
 }
-local_vms() { # the local-mode VMs running now, from the hook's markers (stale ones dropped)
+local_vms() {
     local f n
     for f in "$GOV_DIR"/vm.*; do
         [ -e "$f" ] || continue; n="${f##*/vm.}"
         if vm_is_local_running "$n"; then echo "$n"; else rm -f "$f"; fi
     done
 }
-set_governors() { # POLICY-DIR GOVERNOR lines on stdin: change the ones that differ, in one privileged call
+set_governors() {
     local p g want=()
     while read -r p g; do
         [ -n "$g" ] && [ "$(cat "$p/scaling_governor" 2>/dev/null)" != "$g" ] && want+=("${p##*/policy}=$g")
@@ -1650,7 +1302,7 @@ set_governors() { # POLICY-DIR GOVERNOR lines on stdin: change the ones that dif
     [ ${#want[@]} = 0 ] && return 0
     priv governors "${want[@]}" || { warn "cpufreq: not allowed to change the governor, left as is"; return 1; }
 }
-governor_apply() { # performance or the saved governors, from the setting, AC and the running local VMs
+governor_apply() {
     local want=0 p g
     if [ -n "$(local_vms)" ]; then
         case "$(perf_setting)" in always) want=1 ;; ac) on_ac && want=1 ;; esac
@@ -1666,13 +1318,13 @@ governor_apply() { # performance or the saved governors, from the setting, AC an
         rm -f "$GOV_DIR/saved"
     fi
 }
-governor_start() { # NAME (libvirt hook: started)
+governor_start() {
     vm_is_local_running "$1" || return 0
     mkdir -p "$GOV_DIR"; touch "$GOV_DIR/vm.$1"
     governor_apply
 }
-governor_stop() { rm -f "$GOV_DIR/vm.$1"; governor_apply; }  # NAME (libvirt hook: stopped)
-perf_install_ac() { # the plug/unplug trigger is packaged: just say when it is missing
+governor_stop() { rm -f "$GOV_DIR/vm.$1"; governor_apply; }
+perf_install_ac() {
     local r
     for r in "${PERF_RULES[@]}"; do [ -f "$r" ] && return 0; done
     warn "no 90-omvm-power-ac.rules (shipped by the omvm package): plug/unplug won't switch the governor"
@@ -1696,12 +1348,9 @@ cmd_perf() {
     esac
 }
 
-# The window needs a Vulkan driver with Wayland WSI. The packaged Mesa has it; a
-# patched graphics-stack Mesa built with -Dplatforms= (docs/graphics.md) does not,
-# so with one of those set OMVM_LOCAL_ICD to a second build with -Dplatforms=wayland.
 local_icd() { icd_for local; }
 
-mode_xml() { # local SCREEN WAYLAND | remote: domain XML on stdin -> that mode's XML
+mode_xml() {
     local xdg="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     if [ "$1" = local ]; then
         python3 "$SHARE/libvirt-mode.py" local "${2% *}" "${2#* }" "$3" "$xdg" "$(local_icd)" "${OMVM_STATS:-0}"
@@ -1709,21 +1358,16 @@ mode_xml() { # local SCREEN WAYLAND | remote: domain XML on stdin -> that mode's
         python3 "$SHARE/libvirt-mode.py" remote
     fi
 }
-vm_autostart() { # NAME -> enable|disable (libvirt's flag), empty if no such domain
-    # No such domain is not an error (a new VM): pipefail would end `omvm virt` here.
+vm_autostart() {
     { "${VIRSH[@]}" dominfo "$1" 2>/dev/null || true; } | awk -F': *' '$1 == "Autostart" { print $2 }'
 }
-# libvirt autostart runs at boot, before any Wayland session: local mode turns it
-# off and leaves starting to omvm-vm@NAME (which waits for the session). Back in
-# remote mode it comes on again only for a VM `omvm remote keepalive` set up
-# (its omvm-vm@NAME.timer is enabled); otherwise it stays as it is.
-mode_autostart() { # NAME local|remote
+mode_autostart() {
     if [ "$2" = local ]; then "${VIRSH[@]}" autostart --disable "$1" >/dev/null
     elif systemctl --user is-enabled -q "omvm-vm@$1.timer" 2>/dev/null; then "${VIRSH[@]}" autostart "$1" >/dev/null; fi
 }
-define_mode() { # NAME local|remote [SCREEN WAYLAND]: redefine NAME in that mode
+define_mode() {
     local n="$1" m="$2" scr="${3:-}" wl="${4:-}" xml new
-    if [ "$m" = local ]; then   # everything that can fail, before libvirt is touched
+    if [ "$m" = local ]; then
         [ -n "$scr" ] || scr="$(local_screen)" || die "$n: screen unknown, definition left as it was"
         [ -n "$wl" ] || wl="$(wl_display)" || die "$n: no Wayland session, definition left as it was"
     fi
@@ -1734,10 +1378,10 @@ define_mode() { # NAME local|remote [SCREEN WAYLAND]: redefine NAME in that mode
     mode_autostart "$n" "$m"
 }
 
-vm_shutdown() { # NAME: clean guest shutdown, at most ~4 minutes
+vm_shutdown() {
     vm_try_shutdown "$1" || die "$1 still running after 4 min (force it with: virsh -c qemu:///session destroy $1)"
 }
-vm_try_shutdown() { # NAME: the same, but returns 1 when the guest is still up
+vm_try_shutdown() {
     local n="$1" i u
     u="$(vm_user "$n")" || u=""
     vm_on() { case "$("${VIRSH[@]}" domstate "$1" 2>&1)" in "shut off"|crashed) return 1 ;; esac; }
@@ -1746,7 +1390,6 @@ vm_try_shutdown() { # NAME: the same, but returns 1 when the guest is still up
     "${VIRSH[@]}" shutdown "$n" >/dev/null 2>&1 || true
     for i in $(seq 1 120); do
         vm_on "$n" || { ok "$n is off ($((2 * i - 2))s)"; return 0; }
-        # vmapple ignores libvirt's power button: ask macOS itself after 10 s
         if [ "$i" = 6 ] && [ -n "$u" ]; then
             ssh -n "${ssh_opts[@]}" -p "$(port_of "$n")" "$u@127.0.0.1" 'sudo -n shutdown -h now' >/dev/null 2>&1 || true
         fi
@@ -1763,9 +1406,9 @@ cmd_mode() {
     cur="$(vm_mode "$n")" || die "no libvirt VM '$n' (omvm virt $n)"
     if [ -z "$m" ]; then echo "$cur"; return; fi
     if [ "$m" = "$cur" ]; then ok "$n is already in $m mode"; return; fi
-    need_start_board "$n"   # it is started again below: checked before the shutdown
+    need_start_board "$n"
     local wl="" scr=""
-    if [ "$m" = local ]; then   # checked before the VM is shut down
+    if [ "$m" = local ]; then
         local xdg="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
         wl="$(wl_display)" && wl_socket_ok "$xdg" "$wl" || die "no Wayland session in $xdg: log in to Hyprland first"
         hypr_env
@@ -1775,7 +1418,6 @@ cmd_mode() {
     fi
     local backup="$IMAGES/vms/$n/domain-$cur-$(date +%Y%m%d-%H%M%S).xml"
     mkdir -p "$(dirname "$backup")"; "${VIRSH[@]}" dumpxml --inactive "$n" > "$backup"
-    # the watchdog would restart the VM half-way
     systemctl --user stop "omvm-vm@$n.timer" 2>/dev/null || true
     vm_shutdown "$n"
     define_mode "$n" "$m" "$scr" "$wl"
@@ -1790,10 +1432,6 @@ cmd_mode() {
 }
 vm_mode_res() { "${VIRSH[@]}" dumpxml --inactive "$1" | grep -o 'apple-gfx-mmio.resolution=[^"'"'"']*' | cut -d= -f2 || true; }
 
-# ---------------------------------------------------------------- show
-# Bring a virt VM to the front: reims-vgpu's window in local mode, a VNC viewer in
-# remote mode (opened if there is none), starting the VM first if it is off.
-# The "macOS" launcher entry and Ctrl+Alt+M (share/hypr-macos-vm.lua) run this.
 hypr_env() {
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && [ -d "$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE" ]; then
@@ -1813,7 +1451,7 @@ hypr_env() {
         export HYPRLAND_INSTANCE_SIGNATURE
     fi
 }
-window_of() { # CLASS-REGEX -> address of the first window whose class matches
+window_of() {
     hyprctl clients -j 2>/dev/null | jq -r --arg re "$1" 'first(.[] | select(.class | test($re; "i")) | .address) // empty'
 }
 cmd_show() {
@@ -1843,7 +1481,7 @@ cmd_show() {
     ok "$n: in front ($m mode); Ctrl+Alt+M switches back to Omarchy"
 }
 
-vnc_port_of() { # NAME -> QEMU VNC port (omvm gui run or libvirt domain)
+vnc_port_of() {
     need_name "$1"
     local n="$1" f="$UPSTREAM/artifacts/runs/$1/vnc_display" d
     if [[ -f $f ]]; then echo $((5900 + $(cat "$f"))); return; fi
@@ -1861,18 +1499,8 @@ cmd_res() {
     ok "$n: asked for $2 (macOS switches in about a second; a VNC viewer with remote resize may change it back when its window resizes)"
 }
 
-# ---------------------------------------------------------------- usb passthrough
-# Hot-plugs a host USB device into a running libvirt VM (no restart): QEMU's monitor
-# `device_add usb-host` on the qemu-xhci the domain already has (libvirt-domain.py,
-# id omvm-usb). The device is matched by host bus + port, so it follows the
-# re-enumerations an iPhone does when the guest switches its configuration (new
-# device number, same port). The attachment lasts until detach, unplug or VM stop.
-# QEMU runs as this user (qemu:///session), so the user needs the device node:
-# iPhones and iPads through the packaged udev rule (70-omvm-apple-usb.rules,
-# uaccess), anything else through an ACL on that one node (priv usb_grant),
-# removed on detach. Docs: docs/usb.md.
 USB_GRANTS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omvm-usb"
-usb_host_devices() { # one line per host device (no hubs): BUS-PORT VID:PID SPEED PRODUCT
+usb_host_devices() {
     local d
     for d in /sys/bus/usb/devices/[0-9]*-[0-9]*; do
         [ -e "$d/idVendor" ] || continue
@@ -1882,7 +1510,7 @@ usb_host_devices() { # one line per host device (no hubs): BUS-PORT VID:PID SPEE
             "$(cat "$d/speed" 2>/dev/null)M" "$(cat "$d/manufacturer" 2>/dev/null) $(cat "$d/product" 2>/dev/null)"
     done
 }
-usb_resolve() { # BUS-PORT | VID:PID | name substring -> the one matching line
+usb_resolve() {
     local id="$1" m
     m="$(usb_host_devices | awk -F'\t' -v id="$id" '$1 == id')"
     [ -n "$m" ] || m="$(usb_host_devices | awk -F'\t' -v id="${id,,}" '$2 == id')"
@@ -1892,22 +1520,22 @@ usb_resolve() { # BUS-PORT | VID:PID | name substring -> the one matching line
     echo "$m"
 }
 usb_hmp() { "${VIRSH[@]}" qemu-monitor-command "$1" --hmp "$2" | tr -d '\r'; }
-usb_attached() { usb_hmp "$1" "info usb" | sed -n 's/.*ID: \(omvm-usb-[^ ,]*\).*/\1/p'; }  # VM -> device ids
-usb_access() { # BUS-PORT: make sure this user (QEMU) can open the device node
+usb_attached() { usb_hmp "$1" "info usb" | sed -n 's/.*ID: \(omvm-usb-[^ ,]*\).*/\1/p'; }
+usb_access() {
     local node; node="$(usb_node "$1")" || return 0
-    [ -r "$node" ] && [ -w "$node" ] && return 0   # the packaged Apple rule, or an older omvm rule in /etc
+    [ -r "$node" ] && [ -w "$node" ] && return 0
     if priv usb_grant "$1"; then mkdir -p "$USB_GRANTS"; : > "$USB_GRANTS/$1"
     else warn "no access to $node (QEMU may not open the device)"; fi
 }
-usb_unaccess() { # BUS-PORT: drop the ACL usb_access granted, if it did
+usb_unaccess() {
     [ -e "$USB_GRANTS/$1" ] || return 0
     priv usb_revoke "$1" || true; rm -f "$USB_GRANTS/$1"
 }
-usb_guest() { # VM CMD...: run in the guest (its guest_user, its SSH port)
+usb_guest() {
     local n="$1" u; u="$(need_vm_user "$1")"; shift
     ssh "${ssh_opts[@]}" -o ConnectTimeout=10 -p "$(port_of "$n")" "$u@127.0.0.1" "$@"
 }
-usb_ios_state() { # VM -> per wired iOS device: PAIRING-STATE UDID MODEL IOS NAME (CoreDevice's view)
+usb_ios_state() {
     usb_guest "$1" 'python3 -I -' <<'EOF'
 import json, os, subprocess, tempfile
 fd, f = tempfile.mkstemp(suffix=".json"); os.close(fd)
@@ -1924,28 +1552,25 @@ for x in devs:
                                      p.get("osVersionNumber", "?"), p.get("name", "?"))))
 EOF
 }
-usb_alert() { # VM: one round of "tap Trust" noise: host sound + notification, guest speech
+usb_alert() {
     local env=(XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus")
     env "${env[@]}" notify-send -u critical -t 6000 -a omvm "iPhone" "Unlock it and tap Trust" 2>/dev/null || true
     env "${env[@]}" pw-play /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga 2>/dev/null ||
         env "${env[@]}" paplay /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga 2>/dev/null || printf '\a'
     usb_guest "$1" 'say "Tap trust on your iPhone"' </dev/null >/dev/null 2>&1 &
 }
-usb_trust() { # VM [SECONDS]: ask the wired iPhone to pair, make noise until the owner taps Trust
+usb_trust() {
     local n="$1" limit="${2:-300}" st udid rest end vol
     st="$(usb_ios_state "$n")" || die "can't ask $n's CoreDevice (omvm ssh $n)"
     [ -n "$st" ] || die "no wired iOS device in $n yet (omvm usb attach iphone $n, then wait ~20 s)"
     IFS=$'\t' read -r st udid rest <<<"$(head -1 <<<"$st")"
     if [ "$st" = paired ]; then ok "paired: ${rest//$'\t'/ }"; return 0; fi
     say "$n: ${rest//$'\t'/ } is $st: unlock the iPhone and tap Trust (enter its passcode)"
-    # Nothing may re-attach or reset the phone while it shows Trust and the passcode
-    # screen: that dismisses them. The watcher is paused until pairing settles.
     local bp watched=()
     for bp in $(usb_attached "$n" | sed 's/^omvm-usb-//'); do
         systemctl --user is-active -q "omvm-usb-watch-$n-$bp" 2>/dev/null &&
             { systemctl --user stop "omvm-usb-watch-$n-$bp"; watched+=("$bp"); }
     done
-    # devicectl's pair request is what puts "Trust This Computer?" on the phone; it waits for the tap.
     usb_guest "$n" "nohup xcrun devicectl manage pair --device $udid >/tmp/omvm-pair.log 2>&1 &" </dev/null
     vol="$(XDG_RUNTIME_DIR="/run/user/$(id -u)" wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)"
     restore_vol() {
@@ -1964,7 +1589,7 @@ usb_trust() { # VM [SECONDS]: ask the wired iPhone to pair, make noise until the
         [ "$st" = paired ] && break
     done
     restore_vol; trap omvm_exit EXIT
-    [ "$st" = paired ] && sleep 90   # passcode entry and the phone's re-enumeration after it
+    [ "$st" = paired ] && sleep 90
     for bp in "${watched[@]}"; do usb_watch_start "$n" "$bp"; done
     if [ "$st" = paired ]; then
         ok "trusted: ${rest//$'\t'/ } is paired with $n"
@@ -1972,33 +1597,20 @@ usb_trust() { # VM [SECONDS]: ask the wired iPhone to pair, make noise until the
         bad "still ${st:-gone} after ${limit}s; guest log: omvm ssh $n cat /tmp/omvm-pair.log"; return 1
     fi
 }
-# An iPhone comes up in its charging mode (configuration 1). macOS reads its mode
-# (vendor request 0x45) and switches it (0x52); a real Mac then sees the phone drop
-# off and come back in Mac mode. Passed through, the host never sees that drop: the
-# phone answers every later request with EPROTO and stays in configuration 1. So
-# the switch is done on the host before QEMU gets the phone (share/usb-apple-mode.py);
-# the phone re-enumerates normally and the guest finds nothing to switch.
-usb_apple_prepare() { # BUS-PORT: iPhone/iPad into Mac mode on the host
+usb_apple_prepare() {
     local m
     m="$(python3 "$SHARE/usb-apple-mode.py" ensure "$1")" || { warn "could not switch $1's USB mode: $m"; return 0; }
     ok "$1 in Mac mode ($m)"
 }
-usb_add() { # VM BUS-PORT VID:PID: device_add and wait for it
+usb_add() {
     local n="$1" bp="$2" vp="$3" id="omvm-usb-$2" extra="" out
-    # Apple devices: no guest-driven port reset (QEMU's libusb_reset_device puts the
-    # phone back in its charging mode).
     [ "${vp%%:*}" = 05ac ] && extra=",guest-reset=off"
     out="$(usb_hmp "$n" "device_add usb-host,id=$id,bus=omvm-usb.0,hostbus=${bp%%-*},hostport=${bp#*-}$extra")"
     [ -z "$(tr -d '[:space:]' <<<"$out")" ] || die "device_add: $out"
     for _ in $(seq 1 10); do grep -q "ID: $id" <<<"$(usb_hmp "$n" "info usb")" && return 0; sleep 1; done
     die "QEMU did not attach $bp (QEMU log: ~/.cache/libvirt/qemu/log/$n.log)"
 }
-# The phone also re-enumerates on its own (after "Trust", after a reboot) and comes
-# back in charging mode, which the guest then switches and gets stuck on. The
-# watcher (attach starts it; trust pauses it so nothing interrupts the passcode
-# entry) notices configuration 1 for 15 s and re-attaches: device_del, host-side
-# switch, device_add. At most once a minute, five times.
-usb_watch() { # BUS-PORT VM
+usb_watch() {
     local bp="$1" n="$2" stuck=0 last=-60 tries=0 cfg vp
     while [ "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" = running ] &&
           grep -qx "omvm-usb-$bp" <<<"$(usb_attached "$n")"; do
@@ -2016,7 +1628,7 @@ usb_watch() { # BUS-PORT VM
     done
     echo "$bp no longer attached to $n: watcher done"
 }
-usb_watch_start() { # VM BUS-PORT
+usb_watch_start() {
     systemctl --user stop "omvm-usb-watch-$1-$2" 2>/dev/null || true
     systemd-run --user --quiet --collect --unit "omvm-usb-watch-$1-$2" \
         "$(readlink -f "$0")" usb watch "$2" "$1"
@@ -2032,14 +1644,14 @@ cmd_usb() {
                 "$(grep -qx "omvm-usb-$bp" <<<"$att" && echo "-> $n")"
         done
         [ -n "$(usb_host_devices)" ] || echo "(no USB devices on this host)"
-        for id in $att; do  # attached, but gone from the host (unplugged or re-enumerating)
+        for id in $att; do
             [ -e "/sys/bus/usb/devices/${id#omvm-usb-}/idVendor" ] || echo "${id#omvm-usb-}  (not on the host now) -> $n"
         done ;;
     attach|detach)
         n="${3:-${OMVM_VM:-macos}}"; need_name "$n"
         [ "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" = running ] || die "VM '$n' is not running"
         if [ "$verb" = detach ] && grep -qx "omvm-usb-${2:-}" <<<"$(usb_attached "$n")"; then
-            bp="$2"   # by BUS-PORT even when the device is already unplugged
+            bp="$2"
         else
             line="$(usb_resolve "${2:?usage: omvm usb $verb BUS-PORT|VID:PID|NAME [VM]}")"
             IFS=$'\t' read -r bp vp _ _ <<<"$line"
@@ -2066,12 +1678,6 @@ cmd_usb() {
     esac
 }
 
-# ---------------------------------------------------------------- tier
-# omvm tier NAME basic|apple-services: switch a libvirt VM's profile tier in one
-# step (the GUI's tier button runs this). Holds off the watchdog first, so it
-# can't start the VM mid-redefine, shuts the guest down if it runs, redefines it
-# with `omvm virt NAME --tier T`, and starts it again only if it was running.
-# A domain's size on stdin -> "VCPUS RAM_GIB" (whole GiB, at least 1).
 DOMAIN_SIZE_PY='
 import sys, xml.etree.ElementTree as E
 d = E.fromstring(sys.stdin.read())
@@ -2088,18 +1694,14 @@ cmd_tier() {
     is_virt "$n" || die "no libvirt VM '$n' (omvm virt $n)"
     [ "$t" != apple-services ] || need_apple_services_board "$n"
     self="$(readlink -f "$0")"
-    # Already in that tier (flag file and definition agree): nothing to do, and
-    # a running guest is left alone.
     local xml cur=basic
     xml="$("${VIRSH[@]}" dumpxml --inactive "$n" 2>/dev/null || true)"
     if [ -e "$IMAGES/vms/$n/apple_services" ] && grep -q 'identity=on' <<<"$xml"; then
         cur=apple-services
     elif [ -e "$IMAGES/vms/$n/apple_services" ] || grep -q 'identity=on' <<<"$xml"; then
-        cur=mixed   # half-switched: redefine it
+        cur=mixed
     fi
     if [ "$cur" = "$t" ]; then ok "$n is already in the $t tier"; return 0; fi
-    # Keep the VM's size: `omvm virt` would otherwise take CPUS / RAM from the
-    # environment or the host default.
     local size c r
     size="$(python3 -I -c "$DOMAIN_SIZE_PY" <<<"$xml" 2>/dev/null || true)"
     read -r c r <<<"$size" || true
@@ -2109,27 +1711,21 @@ cmd_tier() {
     else
         warn "$n: no vCPU / RAM size in its libvirt definition: sizing it like a new VM (CPUS / RAM_GIB)"
     fi
-    # Every check `omvm virt` makes (Wayland session and screen of a local-mode
-    # VM, image, QEMU, AVPBooter, identity-provider.json, ...), before the guest
-    # is shut down: a failure leaves it running and its definition unchanged.
     "${keep[@]}" "$self" virt "$n" --tier "$t" --check >/dev/null ||
         die "$n: cannot be redefined in the $t tier (above); nothing changed"
     if systemctl --user is-active -q "omvm-vm@$n.timer" 2>/dev/null; then
-        OMVM_RESTORE_TIMER="omvm-vm@$n.timer"   # the exit trap turns it back on, whatever happens
+        OMVM_RESTORE_TIMER="omvm-vm@$n.timer"
     fi
     systemctl --user stop "omvm-vm@$n.timer" 2>/dev/null || true
     case "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" in
     running|paused) was=1 ;;
     esac
-    [ "$was" = 0 ] || need_kvm_switches   # it is started again below: checked before the shutdown
+    [ "$was" = 0 ] || need_kvm_switches
     if [ "$was" = 1 ]; then
         [ "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" != paused ] || "${VIRSH[@]}" resume "$n" >/dev/null
         vm_try_shutdown "$n" || die "$n is still running after 4 min: tier left unchanged (shut macOS down, then retry)"
     fi
     if ! "${keep[@]}" "$self" virt "$n" --tier "$t"; then
-        # The exit trap turns a watchdog that was on back on (as `omvm tier`
-        # found it), and the watchdog starts the unchanged definition again:
-        # say that rather than "now off".
         local after=""
         if [ "$was" = 1 ] && [ -n "$OMVM_RESTORE_TIMER" ]; then
             after="; the VM is off now, and its watchdog ($OMVM_RESTORE_TIMER, back on) starts it again in its old tier within a minute (to keep it off: omvm stop $n)"
@@ -2146,14 +1742,11 @@ cmd_tier() {
     fi
 }
 
-# ---------------------------------------------------------------- apple-services status
-# omvm apple-services status NAME: read-only readiness of the experimental tier
-# for one VM, for scripts and the GUI's Apple Services card.
 cmd_apple_services() {
     local n="${2:-}" t xml
     [ "${1:-}" = status ] && [ $# -eq 2 ] || die "usage: omvm apple-services status NAME"
     need_name "$n"
-    t="$(omvm_tier)" || exit 1   # dies on an invalid OMVM_TIER, as `omvm virt` would
+    t="$(omvm_tier)" || exit 1
     xml="$("${VIRSH[@]}" dumpxml --inactive "$n" 2>/dev/null || true)"
     printf '%s' "$xml" | python3 -I "$SHARE/apple-services-status.py" \
         --vm "$n" --vm-dir "$IMAGES/vms/$n" --tier "$t" \
@@ -2207,32 +1800,14 @@ helpers) shift; case "${1:-}" in
     *) die "usage: omvm helpers status NAME | check | install-hook" ;;
     esac ;;
 virt-hook) shift
-    export OMVM_BATCH=1   # no one can answer a prompt here
-    # libvirt runs the hook for every session domain: ignore names omvm never makes.
+    export OMVM_BATCH=1
     valid_name "${1:-}" || exit 0
-    # prepare/started/begin and release/end need the original XML on stdin. No libvirt
-    # calls (including upstream checkout) may occur inside this hook.
     xml=""
     case "${2:-}/${3:-}" in prepare/begin|started/begin|release/end) xml="$(cat)" ;; esac
-    # The board gate for every start of an apple-services domain (identity=on,
-    # or its flag file), also one omvm does not make: libvirt autostart at
-    # session start, virt-manager, a bare virsh start. libvirt aborts a start
-    # whose prepare hook fails, so off J314c it fails closed here, as
-    # need_start_board does for omvm's own starts.
     if [ "${2:-}/${3:-}" = prepare/begin ] &&
        { grep -q 'identity=on' <<<"$xml" || [ -e "$IMAGES/vms/$1/apple_services" ]; }; then
         need_apple_services_board "$1"
     fi
-    # The experimental Apple helpers' admission gate (installed only by their own
-    # opt-in installer, docs/apple-helpers.md). Every vmapple guest reaches it,
-    # also ones outside IMAGES: the root gate counts them toward the guest limit
-    # and refuses unmanaged ones that use the helpers' sockets. It ignores
-    # domains that are not vmapple.
-    # Only vmapple domains are sent: the test is a plain substring, looser than
-    # the root gate's own (machine='vmapple' or a vmapple -machine type), so no
-    # vmapple guest skips it, while other session VMs never depend on the
-    # helpers' sudoers/manifest being intact. OMVM_HELPERS_ROOT (tests only)
-    # prefixes the installed-helper test, as for doctor's checks.
     if [ -x "${OMVM_HELPERS_ROOT:-}/usr/local/libexec/omvm-apple-helpers" ]; then
         case "${2:-}/${3:-}" in
         prepare/begin|started/begin|release/end)

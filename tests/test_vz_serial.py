@@ -22,13 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VZ = ROOT / "share" / "vz-serial.py"
 SERIAL_RE = re.compile(r"Z[012345679CDFGHJKLMNPQRTVWXY]{9}")
 
-# Known answers from an independent implementation (C++ std::mt19937_64, the
-# same generator Apple's VM service uses; the first and 10000th outputs for the
-# default seed 5489 are the standard's own reference values), so a wrong
-# constant in vz-serial.py's MT19937-64 or base-27 code cannot pass by
-# agreeing with itself.
 MT_SEED_5489_FIRST = 14514284786278117030
-MT_SEED_5489_10000TH = 9981545732273789042   # [rand.predef] in the C++ standard
+MT_SEED_5489_10000TH = 9981545732273789042
 KNOWN_SERIALS = {123: "ZFDF6PXGVF", 0x1122334455667788: "ZGKRRMFKTV", 2 ** 64 - 1: "ZMQC973DMC"}
 
 
@@ -68,11 +63,9 @@ class VzSerialTests(unittest.TestCase):
         serial = r.stdout.strip()
         self.assertRegex(serial, SERIAL_RE)
         self.assertEqual(self.run_vz("--ecid", "123").stdout.strip(), serial)
-        # A different ECID, a different serial.
         other = self.run_vz(self.file(vm_json(2, ecid=124), "b.json")).stdout.strip()
         self.assertRegex(other, SERIAL_RE)
         self.assertNotEqual(other, serial)
-        # Later representation versions are v2 too.
         self.assertEqual(self.run_vz(self.file(vm_json(3, ecid=123), "c.json")).stdout.strip(), serial)
 
     def test_known_answers(self):
@@ -99,8 +92,6 @@ class VzSerialTests(unittest.TestCase):
                 self.assertIn("legacy (v1) hardware model", r.stderr)
 
     def test_hardware_model_without_a_version_is_unreadable_not_legacy(self):
-        # No (integer) DataRepresentationVersion: not a guess at v1, since
-        # vm_json_is_v2 would then skip apple_vendor_cap for what may be v2.
         for label, model in (("empty plist", {}), ("other keys only", {"PlatformVersion": 2}),
                              ("string version", {"DataRepresentationVersion": "2"}),
                              ("bool version", {"DataRepresentationVersion": True})):

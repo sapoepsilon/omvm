@@ -1,11 +1,3 @@
-# omvm: keep the opt-in Apple helpers (docs/apple-helpers.md) in step with the
-# packages. The helper and its units are installed outside the package
-# (/usr/local/libexec, /etc/systemd/system), and the root manifest pins the UID1
-# module the kernel package ships, which every kernel update rebuilds. After a
-# transaction that touches either, copy this omvm's helper and units over the
-# installed ones and re-pin the module to the new, package-owned one (checked
-# against pacman's own record of that file). Does nothing on a host without the
-# helpers; never starts, stops or restarts a service.
 [Trigger]
 Operation = Install
 Operation = Upgrade

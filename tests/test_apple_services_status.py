@@ -62,11 +62,10 @@ class StatusScriptTests(unittest.TestCase):
             "uid1_dev": dev / "omvm-uid1-provider",
         }
         self.services_active = True
-        self.unit_replies = {}   # unit -> (rc, out, err), overriding services_active
-        self.helpers = None   # (rc, out, err) for `omvm helpers status`, None: must not be called
+        self.unit_replies = {}
+        self.helpers = None
         self.calls = []
 
-    # ---------------------------------------------------------------- fixtures
     def imported(self, provider="host"):
         self.paths["sep_conf"].write_text("SEP_IDENTITY_ALLOW_UID=1000\n")
         self.paths["template_json"].write_text("{}\n")
@@ -103,9 +102,7 @@ class StatusScriptTests(unittest.TestCase):
                          board_compatible=board, xml=xml, config_dir=self.cfg,
                          apple_qemu=str(self.qemu), omvm=OMVM, run=self.run_fn, paths=self.paths)
 
-    # ---------------------------------------------------------------- provider precedence
     def test_per_vm_provider_beats_host_provider(self):
-        # Only the VM's own provider: imported (no "Import" offered), from the VM.
         self.imported(provider="vm")
         self.runtime()
         self.manifest([self.vm])
@@ -114,20 +111,16 @@ class StatusScriptTests(unittest.TestCase):
         self.assertTrue(res["imported_ready"])
         self.assertNotIn("identity cert", res["missing"])
         self.assertEqual(res["action"], "enable")
-        # Both present: the VM's wins, as in libvirt-domain.py.
         self.host_provider.write_text("{}\n")
         self.assertEqual(self.status()["provider"], "vm")
-        # Host only.
         (self.vm_dir / "identity-provider.json").unlink()
         self.assertEqual(self.status()["provider"], "host")
-        # Neither: the import is what is missing.
         self.host_provider.unlink()
         res = self.status()
         self.assertIsNone(res["provider"])
         self.assertEqual(res["action"], "import")
         self.assertIn("identity cert", res["missing"])
 
-    # ---------------------------------------------------------------- one piece missing
     def test_each_missing_piece_blocks_readiness_on_its_own(self):
         """Readiness needs every piece: take away one at a time from a ready, enrolled basic VM
         and the card stops offering "Enable SEP" and names exactly that piece."""
@@ -171,35 +164,27 @@ class StatusScriptTests(unittest.TestCase):
         self.assertEqual(res["action"], "import")
         self.assertIs(res["actionable"], True)
 
-    # ---------------------------------------------------------------- tier precedence
     def test_tier_follows_omvm_virt_order(self):
         self.imported()
         self.runtime()
         self.manifest([self.vm])
-        # A new VM (no definition, no disk) takes OMVM_TIER (omvm_tier: env, gui.env, default basic).
         self.assertEqual(self.status(tier="apple-services", xml="")["tier"], "apple-services")
         self.assertEqual(self.status(tier="basic", xml="")["tier"], "basic")
-        # A defined VM keeps its own tier: a global OMVM_TIER never changes it.
         res = self.status(tier="apple-services")
         self.assertEqual(res["tier"], "basic")
         self.assertEqual(res["action"], "enable")
-        # Its flag file makes it apple-services, whatever OMVM_TIER says; the card notes the
-        # definition still lacks the identity device until the next redefine.
         (self.vm_dir / "apple_services").touch()
         res = self.status(tier="basic")
         self.assertEqual(res["tier"], "apple-services")
         self.assertEqual(res["action"], "disable")
         self.assertIn("next `omvm virt` makes it apple-services", res["subtitle"])
         (self.vm_dir / "apple_services").unlink()
-        # identity=on in a definition from before the flag file (legacy) keeps the tier.
         res = self.status(xml=XML_APPLE)
         self.assertEqual(res["tier"], "apple-services")
         self.assertEqual(res["badge_kind"], "success")
         self.assertEqual(self.status()["tier"], "basic")
 
     def test_disk_without_definition_is_basic_like_omvm_virt(self):
-        # After `omvm virt rm` (which keeps the disk) cmd_virt treats the VM as existing:
-        # `[ -n "$old_xml" ] || [ "$fresh" = 0 ]` makes it basic whatever OMVM_TIER says.
         self.imported()
         self.runtime()
         self.manifest([self.vm])
@@ -209,13 +194,11 @@ class StatusScriptTests(unittest.TestCase):
         self.assertEqual(res["badge_text"], "Basic")
         self.assertTrue(res["has_disk"])
         self.assertIsNone(res["defined_tier"])
-        self.assertEqual(res["action"], "not_defined")   # `omvm tier` needs a libvirt VM
+        self.assertEqual(res["action"], "not_defined")
         self.assertEqual(self.status(tier="basic", xml="")["tier"], "basic")
-        # Its flag file still makes it apple-services.
         (self.vm_dir / "apple_services").touch()
         self.assertEqual(self.status(tier="basic", xml="")["tier"], "apple-services")
         (self.vm_dir / "apple_services").unlink()
-        # cmd_virt tests `-f`: a disk.img that is not a regular file is still a new VM.
         (self.vm_dir / "disk.img").unlink()
         (self.vm_dir / "disk.img").mkdir()
         res = self.status(tier="apple-services", xml="")
@@ -231,38 +214,32 @@ class StatusScriptTests(unittest.TestCase):
                 self.assertEqual(st.next_tier(tier, True, False, True, True), "apple-services")
                 self.assertEqual(st.next_tier(tier, False, True, True, True), "apple-services")
 
-    # ---------------------------------------------------------------- J314c gate
     def test_other_boards_are_not_offerable(self):
         self.imported()
         self.runtime()
         self.manifest([self.vm])
-        for board in ("apple,j313 apple,t8103 apple,arm-platform",   # M1 Air
-                      "apple,j316c apple,t6001 apple,arm-platform",  # 16-inch M1 Max
-                      ""):                                            # no device tree
+        for board in ("apple,j313 apple,t8103 apple,arm-platform",
+                      "apple,j316c apple,t6001 apple,arm-platform",
+                      ""):
             with self.subTest(board=board):
                 res = self.status(board=board)
                 self.assertEqual(res["action"], "unsupported")
                 self.assertFalse(res["actionable"])
                 self.assertFalse(res["board_ok"])
                 self.assertIn("J314c", res["subtitle"])
-                # A VM already in the tier (flag file) elsewhere is only offered the way back.
                 (self.vm_dir / "apple_services").touch()
                 res = self.status(board=board)
                 (self.vm_dir / "apple_services").unlink()
                 self.assertEqual(res["action"], "disable")
                 self.assertEqual(res["badge_kind"], "warning")
-                # A new VM with OMVM_TIER=apple-services elsewhere: the way back (disable)
-                # needs a libvirt definition first, so nothing is offered at all.
                 res = self.status(board=board, tier="apple-services", xml="")
                 self.assertEqual(res["action"], "not_defined")
                 self.assertFalse(res["actionable"])
                 res = self.status(board=board, xml=XML_APPLE)
                 self.assertEqual(res["action"], "disable")
-        # "j314c" must match a whole compatible string.
         self.assertEqual(self.status(board="apple,j314cx apple,t6001")["action"], "unsupported")
         self.assertTrue(self.status()["board_ok"])
 
-    # ---------------------------------------------------------------- enrolment
     def test_helpers_status_failure_is_unknown_not_unenrolled(self):
         self.imported()
         self.runtime()
@@ -278,18 +255,15 @@ class StatusScriptTests(unittest.TestCase):
                 self.assertFalse(res["actionable"])
                 self.assertIn(err, res["subtitle"])
                 self.assertIn("Enrolled ?", res["details"])
-                # In the apple-services tier the way back stays open, with the doubt shown.
                 res = self.status(xml=XML_APPLE)
                 self.assertEqual(res["action"], "disable")
                 self.assertIn("enrolment unknown", res["subtitle"])
-        # Only `omvm helpers status NAME`, never sudo on the helper directly.
         helper_calls = [c for c in self.calls if "systemctl" not in c]
         self.assertTrue(helper_calls)
         self.assertTrue(all(c == [OMVM, "helpers", "status", self.vm] for c in helper_calls), helper_calls)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
     def test_root_only_manifest_asks_helpers_status(self):
-        # The real manifest is root-only (0600): reading it raises PermissionError.
         self.imported()
         self.runtime()
         self.manifest([self.vm])
@@ -329,8 +303,6 @@ class StatusScriptTests(unittest.TestCase):
         self.assertIsNone(res["checks"]["helpers_ready"])
 
     def test_helpers_ready_is_unknown_when_the_manifest_answered(self):
-        # A readable manifest settles enrolment without asking the helpers, so
-        # whether they are ready is unknown (None), never a false "no".
         self.imported()
         self.runtime()
         self.manifest([self.vm])
@@ -342,7 +314,7 @@ class StatusScriptTests(unittest.TestCase):
     def test_readable_manifest_and_no_manifest_skip_helpers_status(self):
         self.imported()
         self.runtime()
-        self.assertEqual(self.status()["action"], "enroll")   # no manifest: nothing enrolled
+        self.assertEqual(self.status()["action"], "enroll")
         self.manifest(["other"])
         self.assertEqual(self.status()["action"], "enroll")
         self.manifest([self.vm])
@@ -365,7 +337,7 @@ class StatusScriptTests(unittest.TestCase):
         self.assertIn("QEMU no", res["details"])
         self.qemu.unlink()
         self.assertEqual(self.status()["action"], "import")
-        self.qemu.mkdir()   # a directory is never the identity QEMU, even if searchable
+        self.qemu.mkdir()
         self.assertFalse(self.status()["checks"]["apple_qemu"])
 
     def test_serial_ok_only_with_a_non_empty_serial(self):
@@ -381,7 +353,6 @@ class StatusScriptTests(unittest.TestCase):
         res = self.status(xml=XML_APPLE)
         self.assertIn(" · serial ok · ", res["subtitle"])
         self.assertTrue(res["has_serial"])
-        # Only in the ready state: a warning subtitle never claims it.
         self.services_active = False
         self.assertNotIn("serial ok", self.status(xml=XML_APPLE)["subtitle"])
 
@@ -437,10 +408,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual(res["defined_tier"], "apple-services")
         self.assertEqual(res["tier"], "apple-services")
         self.assertTrue(res["xml_fairplay"])
-        # Only the two service probes ran, through the (patched) run_cmd.
         self.assertEqual(sorted(c[2] for c in self.calls),
                          ["omvm-sep-identity.service", "omvm-uid1-provider.service"])
-        # No XML: not defined; the tier is --tier for a new VM.
         res = json.loads(self.main(tier="apple-services")[1])
         self.assertIsNone(res["defined_tier"])
         self.assertEqual(res["tier"], "apple-services")
@@ -455,7 +424,7 @@ class MainTests(unittest.TestCase):
                     self.main(tier=bad)
                 self.assertEqual(e.exception.code, 2)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.main(tier=None)   # --tier is required
+            self.main(tier=None)
 
     def test_root_override_moves_every_host_path(self):
         paths = st.root_paths(str(self.root))
@@ -463,7 +432,6 @@ class MainTests(unittest.TestCase):
         for key, path in paths.items():
             self.assertEqual(path, self.root / st.DEFAULT_PATHS[key].lstrip("/"))
         self.assertIsNone(st.root_paths(""))
-        # Everything present under the root: imported and the runtime nodes seen.
         for key in ("sep_conf", "template_json", "sep_sock", "uid1_dev"):
             paths[key].parent.mkdir(parents=True, exist_ok=True)
             paths[key].write_text("")
@@ -528,7 +496,6 @@ class OmvmAppleServicesCliTests(unittest.TestCase):
             calls = log.read_text().splitlines() if log.exists() else []
             if manifest is not None:
                 (etc / "apple-helpers.json").chmod(0o600)
-            # Nothing outside the test tree is ever run with privileges.
             self.assertFalse([c for c in calls if c.startswith("sudo")], calls)
             r.calls = calls
             return r
@@ -541,20 +508,16 @@ class OmvmAppleServicesCliTests(unittest.TestCase):
         self.assertTrue(res["board_ok"])
         self.assertEqual(res["tier"], "basic")
         self.assertEqual(res["action"], "import")
-        # A VM not defined yet: OMVM_TIER from gui.env or the environment (omvm_tier).
         res = json.loads(self.cli("apple,j314c", gui_env="OMVM_TIER=apple-services\n").stdout)
         self.assertEqual(res["tier"], "apple-services")
         res = json.loads(self.cli("apple,j314c", env_tier="apple-services").stdout)
         self.assertEqual(res["tier"], "apple-services")
-        # A defined VM: its own tier, never the global one.
         res = json.loads(self.cli("apple,j314c", env_tier="apple-services", xml=XML_BASIC).stdout)
         self.assertEqual(res["tier"], "basic")
         res = json.loads(self.cli("apple,j314c", env_tier="basic", xml=XML_BASIC, marker=True).stdout)
         self.assertEqual(res["tier"], "apple-services")
-        # The XML reaches the script.
         res = json.loads(self.cli("apple,j314c", xml=XML_APPLE).stdout)
         self.assertEqual(res["defined_tier"], "apple-services")
-        # Only a disk, no definition (after `omvm virt rm`): basic, as cmd_virt makes it.
         res = json.loads(self.cli("apple,j314c", env_tier="apple-services", disk=True).stdout)
         self.assertEqual(res["tier"], "basic")
         self.assertIsNone(res["defined_tier"])
@@ -562,7 +525,6 @@ class OmvmAppleServicesCliTests(unittest.TestCase):
         self.assertEqual(res["tier"], "basic")
 
     def test_cli_reads_only_the_test_root_and_asks_the_stub_omvm(self):
-        # No manifest under the test root: nothing enrolled, the stub omvm is never asked.
         r = self.cli("apple,j314c")
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads(r.stdout)
@@ -570,11 +532,9 @@ class OmvmAppleServicesCliTests(unittest.TestCase):
         self.assertFalse(any(res["checks"][k] for k in ("sep_conf", "template_json", "sep_sock", "uid1_dev",
                                                          "apple_qemu")), res["checks"])
         self.assertEqual(r.calls, [])
-        # A readable manifest under the test root answers enrolment.
         r = self.cli("apple,j314c", manifest=(json.dumps({"vms": {"vm1": {}}}), 0o644))
         self.assertIs(json.loads(r.stdout)["enrolled"], True)
         self.assertEqual(r.calls, [])
-        # An unparsable manifest goes to `omvm helpers status vm1`: the stub, not the real omvm.
         r = self.cli("apple,j314c", manifest=("not json", 0o644),
                      helpers='echo "omvm helpers: VM is not configured for Linux helpers" >&2; exit 1')
         self.assertEqual(r.returncode, 0, r.stderr)

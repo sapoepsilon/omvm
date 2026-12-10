@@ -1,17 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// winlist: on-screen window geometry of the logged-in macOS session, as JSON.
-// Built and run in the guest by `omac windows`. Needs no Screen Recording grant
-// for ids, owners and bounds; window titles stay empty without it.
-//
-//   winlist [--apps]                      one JSON document
-//   winlist --watch [--hz N] [--apps]     one JSON line per change (default 30 Hz poll)
-//
-// --apps: "windows" = normal app windows (layer 0, non-zero size, not Dock/Window
-// Server/menu-bar items); "overlays" = higher-layer windows (menus, popovers,
-// panels) owned by a pid that has an app window, plus UserNotificationCenter
-// permission prompts. Menus are reported with a transparent shadow margin
-// (~75 pt each side on macOS 27); app windows are reported without shadow. Arrays are front to back
-// (CGWindowList order). Bounds are in points, origin top-left of the main display.
 import AppKit
 import CoreGraphics
 import Foundation
@@ -50,8 +37,8 @@ struct Win: Codable, Equatable {
 }
 struct Display: Codable, Equatable {
   var id: UInt32
-  var w, h: Double  // points
-  var pw, ph: Int  // pixels of the current mode
+  var w, h: Double
+  var pw, ph: Int
   var scale: Double
 }
 struct Snapshot: Codable, Equatable {
@@ -60,7 +47,6 @@ struct Snapshot: Codable, Equatable {
   var overlays: [Win]?
 }
 
-// Owners whose windows are never app content (Dock, menu bar extras, desktop, notifications).
 let systemOwners: Set<String> = [
   "Dock", "Window Server", "WindowManager", "SystemUIServer", "Control Center",
   "Notification Center", "Spotlight", "TextInputMenuAgent", "Wallpaper", "loginwindow",
@@ -107,12 +93,8 @@ func snapshot() -> Snapshot? {
   if !apps { return Snapshot(display: display(), windows: all, overlays: nil) }
   let isSystem = { (w: Win) in systemOwners.contains(w.owner ?? "") }
   let sized = { (w: Win) in w.bounds.w > 1 && w.bounds.h > 1 }
-  // talagentd draws placeholder copies of restored windows under the app's owner
-  // name; they sit exactly under the real window, so they are never content.
   let main = all.filter { $0.layer == 0 && sized($0) && !isSystem($0) && $0.bundle != "com.apple.talagent" }
   let pids = Set(main.map(\.pid))
-  // Permission prompts (TCC "wants access to control ...") belong to UserNotificationCenter,
-  // not to the app, but block it until answered, so they count as its overlays.
   let over = all.filter {
     sized($0) && (($0.layer != 0 && pids.contains($0.pid)) || $0.bundle == "com.apple.UserNotificationCenter")
   }
@@ -122,11 +104,10 @@ func snapshot() -> Snapshot? {
 let enc = JSONEncoder()
 enc.outputFormatting = [.sortedKeys]
 
-// A write to a closed pipe ends the program quietly (exit 0), not with SIGPIPE.
 signal(SIGPIPE, SIG_IGN)
 func emit(_ s: Snapshot, seq: Int?) {
   guard var data = try? enc.encode(s), var obj = String(data: data, encoding: .utf8) else { return }
-  if let seq {  // prefix t (ms since epoch) and seq without re-encoding the snapshot
+  if let seq {
     let t = Int(Date().timeIntervalSince1970 * 1000)
     obj = "{\"seq\":\(seq),\"t\":\(t)," + obj.dropFirst()
   }
@@ -144,7 +125,7 @@ if !watch {
   exit(0)
 }
 
-var sigSources: [DispatchSourceSignal] = []  // kept alive for the whole run
+var sigSources: [DispatchSourceSignal] = []
 for sig in [SIGTERM, SIGINT, SIGHUP] {
   signal(sig, SIG_IGN)
   let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -153,8 +134,6 @@ for sig in [SIGTERM, SIGINT, SIGHUP] {
   sigSources.append(src)
 }
 let parent0 = getppid()
-// Level-triggered EVFILT_WRITE on stdout; registration fails for regular files,
-// which have no reader to lose, and then the check is skipped.
 let kq = kqueue()
 var outEv = kevent(ident: 1, filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil)
 let kqOK = kq >= 0 && kevent(kq, &outEv, 1, nil, 0, nil) == 0
@@ -168,10 +147,6 @@ var seq = 0
 let timer = DispatchSource.makeTimerSource(queue: .main)
 timer.schedule(deadline: .now(), repeating: 1.0 / hz, leeway: .milliseconds(1))
 timer.setEventHandler {
-  // The reader went away (ssh client killed, `| head` done): with no window change
-  // nothing is written, so no EPIPE, and poll() gives no POLLHUP for a pipe on
-  // macOS. kqueue reports EV_EOF on the write end; being reparented (sshd-session
-  // gone) is the second sign.
   if readerGone() || getppid() != parent0 { exit(0) }
   guard let s = snapshot() else { return }
   if s != last {

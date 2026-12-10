@@ -24,7 +24,6 @@ class QemuV2WrapperTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.base = Path(self._td.name)
-        # A fake QEMU that prints its argv, one per line.
         self.qemu = self.base / "build" / "qemu-system-aarch64"
         self.qemu.parent.mkdir()
         self.qemu.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
@@ -57,19 +56,16 @@ class QemuV2WrapperTests(unittest.TestCase):
         for given, want in (
             ("vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=on,drive=aux",
              "vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=on,drive=aux"),
-            # =off panics a v2 guest: replaced in place.
             ("vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=off,drive=aux",
              "vmapple-virtio-blk-pci,variant=aux,apple-vendor-cap=on,drive=aux"),
             ("vmapple-virtio-blk-pci,apple-vendor-cap=on,variant=aux,apple-vendor-cap=off",
              "vmapple-virtio-blk-pci,apple-vendor-cap=on,variant=aux"),
-            # A bare device, with no properties, gets it too.
             ("vmapple-virtio-blk-pci", "vmapple-virtio-blk-pci,apple-vendor-cap=on"),
         ):
             with self.subTest(given=given):
                 r = self.run_wrapper(["-device", given], OMVM_V2_IDENTITY="0")
                 self.assertEqual(self.lines(r), ["-device", want])
                 self.assertEqual("replaced by apple-vendor-cap=on" in r.stderr, "=off" in given)
-        # Other devices are left alone.
         out = self.lines(self.run_wrapper(["-device", "virtio-blk-pci,drive=x"], OMVM_V2_IDENTITY="0"))
         self.assertEqual(out, ["-device", "virtio-blk-pci,drive=x"])
 
@@ -88,14 +84,12 @@ class QemuV2WrapperTests(unittest.TestCase):
                 self.assertEqual(out[out.index(opt) + 1], "vmapple,uuid=1234,identity=on,serial=ZABC")
 
     def test_identity_without_a_machine_argument_refuses_to_start(self):
-        # Nothing to patch: QEMU must not boot the guest without its identity.
         for args in (SAMPLE[2:], SAMPLE[2:] + ["-machine"]):
             with self.subTest(args=args):
                 r = self.run_wrapper(args, OMVM_V2_IDENTITY="1", OMVM_V2_SERIAL="ZABC")
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn("no -machine argument", r.stderr)
-                self.assertEqual(r.stdout, "")   # QEMU never ran
-        # Basic tier patches no machine, so it needs none.
+                self.assertEqual(r.stdout, "")
         self.lines(self.run_wrapper(SAMPLE[2:], OMVM_V2_IDENTITY="0"))
 
     def test_identity_switch_and_serial_are_validated(self):
@@ -109,19 +103,17 @@ class QemuV2WrapperTests(unittest.TestCase):
                 r = self.run_wrapper(**env)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn(msg, r.stderr)
-                self.assertEqual(r.stdout, "")   # QEMU never ran
+                self.assertEqual(r.stdout, "")
         self.lines(self.run_wrapper(OMVM_V2_IDENTITY="1", OMVM_V2_SERIAL="Z" * 20))
         r = self.run_wrapper(OMVM_V2_QEMU="")
         self.assertNotEqual(r.returncode, 0)
 
     def test_bundle_dir_injected_only_when_absent(self):
-        # No bundle directory beside QEMU: nothing to add.
         self.assertNotIn("-L", self.lines(self.run_wrapper(OMVM_V2_IDENTITY="0")))
         self.bundle.mkdir(parents=True)
         out = self.lines(self.run_wrapper(OMVM_V2_IDENTITY="0"))
         self.assertEqual(out[:2], ["-L", str(self.bundle)])
         self.assertEqual(out.count("-L"), 1)
-        # The launcher's own -L wins.
         out = self.lines(self.run_wrapper(["-L", "/elsewhere"] + SAMPLE, OMVM_V2_IDENTITY="0"))
         self.assertEqual(out.count("-L"), 1)
         self.assertEqual(out[out.index("-L") + 1], "/elsewhere")

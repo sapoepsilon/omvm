@@ -39,8 +39,6 @@ FAIRPLAY = APPLE / "patches" / "standalone-fairplay"
 
 HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 HEX64 = re.compile(r"[0-9a-f]{64}")
-# Any one-component prefix (a/ b/, or c/ i/ w/ from diff.mnemonicPrefix), as
-# `git apply -p1` strips it.
 DIFF_HEADER = re.compile(r"^diff --git [^/\s]+/(\S+) [^/\s]+/(\S+)$", re.M)
 NEW_PATH = re.compile(r"^\+\+\+ [^/\s]+/(\S+)", re.M)
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -97,7 +95,7 @@ def parse_patch(patch):
                     body[-1] = (tag, text.rstrip(b"\n"))
                 else:
                     tag, text = line[:1], line[1:]
-                    if tag == b"\n":  # an empty context line whose space was stripped
+                    if tag == b"\n":
                         tag, text = b" ", b"\n"
                     old_seen += tag in (b" ", b"-")
                     new_seen += tag in (b" ", b"+")
@@ -274,7 +272,7 @@ class ProvenanceTestCase(unittest.TestCase):
         self.assertTrue(path.is_file(), f"{path} is missing")
         try:
             shown = path.resolve().relative_to(ROOT)
-        except ValueError:  # e.g. a file in an external QEMU or kernel tree
+        except ValueError:
             shown = path
         self.assertEqual(sha256(path), expected, f"sha256 of {shown}")
 
@@ -505,7 +503,6 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         profile = patch.split("diff --git a/drivers/soc/apple/profile.rs", 1)[1].split("diff --git", 1)[0]
         self.assertNotIn("-    xart_guard: 1,", profile)
         j314c = profile.split("pub(crate) const T6000_J314C: PlatformProfile", 1)[1].split("};", 1)[0]
-        # The one added 0 default is the J314c profile's.
         self.assertEqual(profile.count("\n+    xart_guard: 0,"), 1)
         self.assertIn('name: "T6000/J314c"', j314c)
         self.assertIn("xart_guard: 0,", j314c)
@@ -522,7 +519,6 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
                 self.assertIn("J314c", flat)
                 self.assertNotRegex(flat, r"default\s+from 1 to 0|every `?apple,t6000`? and `?apple,t6001`? board \(")
                 self.assertNotRegex(flat, r"disabling the xART guard on (those|these|all|every)")
-        # The probes and their logs are gone; nothing may say the SEP code still logs them.
         self.assertNotIn("can still log sensitive runtime diagnostics", note)
 
     @unittest.skipUnless(os.environ.get("OMVM_LINUX_AURORA_TREE"),
@@ -701,12 +697,10 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
         joined = "".join(added)
         self.assertIn('DEFINE_PROP_BOOL("x-command-context", AESState, command_context, false)', joined)
         self.assertIn("device_class_set_props(dc, aes_properties);", joined)
-        # Both IV commands go through the same decoder, so a stored IV is the loaded one.
         self.assertEqual(joined.count("uint32_t ctxt = cmd_iv_context(s, cmd);"), 2)
         self.assertNotIn("CMD_STORE_IV_CONTEXT_MASK", joined)
         decoder = joined.split("static uint32_t cmd_iv_context(", 1)[1].split("\n}\n", 1)[0]
         self.assertRegex(decoder, r"s->command_context \? CMD_IV_CONTEXT_FIELD_MASK\s*: CMD_IV_CONTEXT_MASK")
-        # Upstream's mask definition is kept for the default path.
         self.assertFalse(any("define CMD_IV_CONTEXT_MASK" in line for line in removed + added))
         self.assertRegex(joined, r"ctxt_iv = s->command_context \?\s*\(cmd & CMD_DATA_IV_CTX_MASK\)")
         self.assertIn("if (s->command_context && key_len < s->key[ctxt].key_len)", joined)
@@ -822,8 +816,6 @@ class OverlayProvenanceTest(ProvenanceTestCase):
         qemu = self.dependency("QEMU Reims")
         ipatool = self.dependency("ipatool")
         linux = self.dependency("Linux SEP and AES integration")
-        # Every field that names a commit (…_commit, qemu_revision, …_qmp_revision)
-        # holds a full lowercase 40-hex id, wherever it sits in a manifest.
         fields = []
         for name, data in (("provenance.json", self.data), ("prerequisites/provenance.json", prereq),
                            ("multi-client-provenance.json", multi)):
@@ -872,7 +864,6 @@ class OverlayProvenanceTest(ProvenanceTestCase):
         self.assertIn("superseded prototype only", flat)
         self.assertIn("regenerated on 2026-12-09", flat)
         self.assertIn("not compiled", flat)
-        # Its QEMU compile is dated too: later identity revisions are not it.
         self.assertIn("the QEMU identity files of that date compiled", flat)
 
     def test_limits_cover_the_published_identity_revision(self):
@@ -896,7 +887,6 @@ class OverlayProvenanceTest(ProvenanceTestCase):
         source = APPLE / check["applies_to"]
         patch = FAIRPLAY / "qemu-ofr2-completion.patch"
         text = patch.read_bytes()
-        # A plain unified diff: give parse_patch the git header it splits on.
         self.assertTrue(text.startswith(b"--- a/hw/vmapple/apple-fairplay.c\n"))
         with tempfile.TemporaryDirectory() as tmp:
             framed = Path(tmp) / "ofr2.patch"

@@ -47,8 +47,6 @@ def collect(parser, device):
     serial = raw.split(b"\0", 1)[0].decode("ascii")
     if not serial or len(serial) > 32 or not all(0x21 <= ord(c) <= 0x7e for c in serial):
         raise ValueError("invalid boot ADT serial-number encoding")
-    # The live Linux DT's physical serial is independent corroboration of the
-    # original boot ADT source; never substitute another Mac's or a VM's facts.
     dt_serial = Path(host.dt_root, "serial-number").read_bytes().split(b"\0", 1)[0]
     if dt_serial != serial.encode("ascii"):
         raise ValueError("boot ADT and current Linux DT serial numbers disagree")
@@ -76,7 +74,6 @@ def main():
             out.flush()
             os.fsync(out.fileno())
     except (OSError, ValueError, KeyError, ImportError) as error:
-        # Parser diagnostics include paths/property names, never property values.
         print(f"Host facts collection failed: {error}", file=__import__("sys").stderr)
         return 1
     print("Collected five physical-host facts; manifest ECID and Linux DT serial match.")

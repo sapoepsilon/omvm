@@ -43,7 +43,6 @@ class WrapperOverrideTests(unittest.TestCase):
     def probe(self, board, cmd="__probe_hw", **env_extra):
         with tempfile.TemporaryDirectory() as td:
             env = hz.OmvmEnv(Path(td), board=board)
-            # A host matcher that would say "supported": the override must not ask it.
             hz.write_executable(env.bin / "omarchy-hw-match-device-tree",
                                 f"#!/usr/bin/env bash\necho matcher >> {hz.q(env.log)}\nexit 0\n")
             wrapper = hz.omvm_wrapper(Path(td), hz.BOARD_OVERRIDE + PROBE)
@@ -72,7 +71,7 @@ class WrapperOverrideTests(unittest.TestCase):
         self.assertIn("needs an Apple M1 or M2 Mac", r.stderr)
         r, _ = self.probe(b"acme,x86-box\0", "__probe_need_hw", OMVM_UNSUPPORTED_HW="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("not an M1/M2 Mac", r.stdout)  # omvm's warn prints to stdout
+        self.assertIn("not an M1/M2 Mac", r.stdout)
         r, _ = self.probe(hz.J314C, "__probe_need_hw", OMVM_UNSUPPORTED_HW=None)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("NEED_HW=ok", r.stdout)
@@ -125,7 +124,6 @@ class RootPathResetTests(unittest.TestCase):
                 self.assertNotIn(self.RESET, text)
                 self.assertNotRegex(text, r"(?m)^\s*(export\s+)?PATH=")
                 self.assertIn("root PATH reset removed", text)
-                # The rest of the root block (the locale) is untouched.
                 self.assertIn("export LC_ALL=C.UTF-8", text)
 
     def test_generated_text_is_valid_bash(self):
@@ -178,8 +176,6 @@ class StubbedHostTests(unittest.TestCase):
             self.assertIn("ssh guest true", env.calls())
             self.assertIn("systemctl --user start x.timer", env.calls())
             self.assertTrue(env.domain_path("vm1").is_file())
-            # The omvm wrapper itself, from the same working directory, before
-            # the PWNED checks (an injection through it would show there too).
             r = subprocess.run([str(env.omvm), "help"], env=e, cwd=td, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertFalse((Path(td) / "PWNED").exists())
@@ -197,7 +193,6 @@ class DefaultEnvTests(unittest.TestCase):
             self.assertNotIn("OMVM_UNSUPPORTED_HW", e)
             self.assertEqual(e["TMPDIR"], str(env.tmp))
             self.assertTrue(e["OMVM_SYS_ICD"].startswith(td))
-            # Host packages and installed helpers never leak into a test.
             for key in ("OMVM_PKG_QEMU", "OMVM_PKG_MESA", "OMVM_HELPERS_ROOT", "OMVM_APPLE_QEMU"):
                 self.assertTrue(e[key].startswith(td), key)
                 self.assertFalse(Path(e[key]).exists(), key)
@@ -248,7 +243,6 @@ class PrivGuardTests(unittest.TestCase):
             for n in names:
                 self.assertIn(f"REFUSED {n}", r.stdout, r.stdout + r.stderr)
                 self.assertNotIn(f"RAN {n}", r.stdout)
-                # Refused by the guard, not by the real body's own checks.
                 self.assertIn(f"omvm test harness: {n} is not available in tests", r.stdout)
             text = hz.omvm_wrapper(base).read_text()
             self.assertLess(text.index(hz.PRIV_GUARD), text.index(hz.DISPATCH))
@@ -259,7 +253,6 @@ class PrivGuardTests(unittest.TestCase):
         self.assertEqual(names, set(hz.PRIV_ACTIONS))
 
 
-# A stand-in bin/omvm: its __priv_* bodies only print a marker.
 FAKE_OMVM = """\
 #!/usr/bin/env bash
 if ((EUID == 0)); then
@@ -407,7 +400,6 @@ class StubVirshTests(unittest.TestCase):
                                    env=self.e, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("DENIED sudo", self.env.calls())
-        # Installed under OMVM_HELPERS_ROOT, the gate is asked (and the stub sudo refuses).
         helper = Path(self.e["OMVM_HELPERS_ROOT"]) / "usr/local/libexec/omvm-apple-helpers"
         hz.write_executable(helper, "#!/bin/sh\nexit 0\n")
         r = subprocess.run([str(self.env.omvm), "virt-hook", "vm1", "prepare", "begin", "-"], input=xml,
@@ -425,7 +417,7 @@ class StubVirshTests(unittest.TestCase):
         r = self.env.run("pause", "vm1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.state("vm1"), "paused")
-        r = self.env.run("stop", "vm1")   # resumes, then shuts down
+        r = self.env.run("stop", "vm1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.state("vm1"), "shut off")
         self.assertNotIn("omvm-vm@vm1.timer", self.env.units("active"))
@@ -495,7 +487,7 @@ class RealHwSupportedTests(unittest.TestCase):
     def test_nul_reader_branch(self):
         self.assertEqual(self.run_real(hz.J314C)[0], "YES")
         self.assertEqual(self.run_real(hz.J413)[0], "YES")
-        self.assertEqual(self.run_real(b"APPLE,T8103\0")[0], "YES")   # case-insensitive
+        self.assertEqual(self.run_real(b"APPLE,T8103\0")[0], "YES")
         self.assertEqual(self.run_real(b"acme,x86-box\0apple,t8103x\0")[0], "NO")
         self.assertEqual(self.run_real(None)[0], "NO")
 

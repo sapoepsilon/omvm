@@ -38,7 +38,6 @@ def load(name, path):
 vs = load("omvm_vm_size", SHARE / "vm-size.py")
 
 KIB = 1024 * 1024
-# What MemTotal reports on real machines: a little under the installed RAM.
 AIR_8GB_KIB = int(7.6 * KIB)
 AIR_16GB_KIB = int(15.4 * KIB)
 MAX_64GB_KIB = int(62.8 * KIB)
@@ -69,15 +68,11 @@ from omvm_harness import omvm_lib  # noqa: E402  (bin/omvm's definitions, for `s
 
 class DefaultSizePolicyTests(unittest.TestCase):
     def test_low_ram_host_gets_half_ram_and_spare_cores(self):
-        # 8 GB / 8-core M1 or M2 Air: 4 GiB (the floor, half of 8), 6 vCPUs.
         self.assertEqual(vs.default_size(AIR_8GB_KIB, 8), (6, 4))
-        # 16 GB Air: half its RAM.
         self.assertEqual(vs.default_size(AIR_16GB_KIB, 8), (6, 8))
 
     def test_large_host_keeps_previous_default(self):
-        # 64 GB / 10-core M1 Max: the old 8 vCPU / 16 GiB, unchanged.
         self.assertEqual(vs.default_size(MAX_64GB_KIB, 10), (8, 16))
-        # Bigger still: capped, never more than before.
         self.assertEqual(vs.default_size(128 * KIB, 20), (8, 16))
 
     def test_floor_and_small_core_counts(self):
@@ -87,11 +82,9 @@ class DefaultSizePolicyTests(unittest.TestCase):
         self.assertEqual(vs.default_cpus(2), 1)
         self.assertEqual(vs.default_cpus(1), 1)
         for n in range(1, 33):
-            self.assertLess(vs.default_cpus(n), max(n, 2), n)   # always leaves a core (n > 1)
+            self.assertLess(vs.default_cpus(n), max(n, 2), n)
 
     def test_floor_never_takes_the_whole_of_a_tiny_host(self):
-        # The 4 GiB floor leaves the host at least 2 GiB; below that the guest
-        # gets half (macOS may not boot, and `check` says so).
         for host_gib, want in ((1, 1), (2, 1), (3, 1), (4, 2), (5, 3), (6, 4), (8, 4)):
             with self.subTest(host_gib=host_gib):
                 self.assertEqual(vs.default_ram_gib(int((host_gib - 0.2) * KIB)), want)
@@ -101,12 +94,9 @@ class DefaultSizePolicyTests(unittest.TestCase):
         self.assertEqual(len(msgs), 1, msgs)
         self.assertIn("below the 4 GiB macOS needs", msgs[0])
         self.assertEqual(vs.warnings("", "", AIR_8GB_KIB, 8, ""), [])
-        # An explicit size gets only the past-host warning, not the floor one.
         self.assertNotIn("macOS needs", " ".join(vs.warnings("", "4G", int(3.8 * KIB), 4, "")))
 
     def test_half_of_installed_ram_above_the_floor(self):
-        # Half of the installed RAM: MemTotal rounded up to whole GiB, since the
-        # kernel reports a little less than is installed (firmware/GPU carve-outs).
         for gib in range(8, 129, 4):
             for reported in (gib * KIB, int((gib - 0.6) * KIB), gib * KIB - 1):
                 with self.subTest(installed=gib, memtotal_kib=reported):
@@ -115,17 +105,15 @@ class DefaultSizePolicyTests(unittest.TestCase):
                     self.assertGreaterEqual(ram, vs.RAM_FLOOR_GIB)
 
     def test_fractional_memtotal_rounds_up_to_the_installed_size(self):
-        self.assertEqual(vs.default_ram_gib(int(15.4 * KIB)), 8)    # 16 GB Mac
-        self.assertEqual(vs.default_ram_gib(int(7.6 * KIB)), 4)     # 8 GB Mac
-        self.assertEqual(vs.default_ram_gib(int(23.4 * KIB)), 12)   # 24 GB Mac
-        self.assertEqual(vs.default_ram_gib(int(31.3 * KIB)), 16)   # 32 GB: the cap
+        self.assertEqual(vs.default_ram_gib(int(15.4 * KIB)), 8)
+        self.assertEqual(vs.default_ram_gib(int(7.6 * KIB)), 4)
+        self.assertEqual(vs.default_ram_gib(int(23.4 * KIB)), 12)
+        self.assertEqual(vs.default_ram_gib(int(31.3 * KIB)), 16)
         self.assertEqual(vs.default_ram_gib(int(62.8 * KIB)), 16)
         self.assertEqual(vs.host_mem_gib(16 * KIB), 16)
         self.assertEqual(vs.host_mem_gib(16 * KIB + 1), 17)
 
     def test_parse_ram(self):
-        # RAM goes verbatim to QEMU's -m: a bare number is MiB; one K/M/G/T
-        # suffix in either case. Nothing -m rejects or reads differently.
         self.assertEqual(vs.parse_ram_gib("16G"), 16)
         self.assertEqual(vs.parse_ram_gib("16g"), 16)
         self.assertEqual(vs.parse_ram_gib("16384"), 16)
@@ -136,7 +124,6 @@ class DefaultSizePolicyTests(unittest.TestCase):
         self.assertEqual(vs.parse_ram_gib("1T"), 1024)
         self.assertEqual(vs.parse_ram_gib("4194304K"), 4)
         for bad in ("lots", "", None, "0", "0G", "-4G", "16 X", "G",
-                    # -m rejects these, or (16B: bytes) reads them differently:
                     "8GiB", "16iB", "16B", "16GB", "16 G", " 16G", "16G ", "+16G", "0x10G", "1_6G", "16P",
                     "\u0661\u0666G"):
             with self.subTest(bad=bad):
@@ -151,29 +138,22 @@ class DefaultSizePolicyTests(unittest.TestCase):
                 self.assertIsNone(vs.parse_ram_gib_whole(bad))
 
     def test_resolve(self):
-        # Unset: the host default, RAM given to QEMU as whole GiB.
         self.assertEqual(vs.resolve("", "", "", AIR_8GB_KIB, 8), (6, "4G", 4))
         self.assertEqual(vs.resolve("", "", "", MAX_64GB_KIB, 10), (8, "16G", 16))
-        # RAM sets RAM_GIB (rounded up), and the reverse.
         self.assertEqual(vs.resolve("2", "6144M", "", AIR_8GB_KIB, 8), (2, "6144M", 6))
         self.assertEqual(vs.resolve("", "16G", "", AIR_8GB_KIB, 8), (6, "16G", 16))
         self.assertEqual(vs.resolve("", "6000M", "", AIR_8GB_KIB, 8), (6, "6000M", 6))
         self.assertEqual(vs.resolve("", "", "12", AIR_8GB_KIB, 8), (6, "12G", 12))
-        # Both given and the same size: used as given (RAM_GIB is RAM rounded up).
         self.assertEqual(vs.resolve("", "8G", "8", AIR_8GB_KIB, 8), (6, "8G", 8))
         self.assertEqual(vs.resolve("", "6000M", "6", AIR_8GB_KIB, 8), (6, "6000M", 6))
-        # Both given and different: `omvm run` and `omvm virt` would size the
-        # guest differently, so neither wins.
         for ram, ram_gib in (("8G", "10"), ("8G", "64"), ("6000M", "5"), ("16384", "8")):
             with self.subTest(ram=ram, ram_gib=ram_gib):
                 self.assertIsNone(vs.resolve("", ram, ram_gib, AIR_8GB_KIB, 8))
                 self.assertIn("disagree", vs.ram_mismatch(ram, ram_gib))
-        # Below 1 GiB: a GiB size read as MiB (RAM=16 is 16 MiB), refused.
         for ram in ("16", "512", "1023M", "0.5G", "1048575K"):
             with self.subTest(ram=ram):
                 self.assertIsNone(vs.resolve("", ram, "", AIR_8GB_KIB, 8))
         self.assertEqual(vs.resolve("", "1024", "", AIR_8GB_KIB, 8), (6, "1024", 1))
-        # Not a size: None.
         for cpus, ram, ram_gib in (("0", "", ""), ("x", "", ""), ("", "abc", ""), ("", "0", ""),
                                    ("", "", "0"), ("", "", "-2"), ("", "", "4G"), ("", "8G", "abc"),
                                    ("", "8GiB", ""), ("", "16 G", ""), ("", "16B", "")):
@@ -219,8 +199,6 @@ class DefaultSizePolicyTests(unittest.TestCase):
         self.assertEqual(vs.resolve_reason("", "", "", AIR_8GB_KIB, 8), ((6, "4G", 4), None))
 
     def test_host_cpus_is_the_online_count_not_the_affinity(self):
-        # A caller pinned to fewer CPUs (taskset, systemd CPUAffinity=) still
-        # gets the host's default guest.
         with patch.object(os, "cpu_count", return_value=10), \
              patch.object(os, "sched_getaffinity", create=True, return_value={0, 1}):
             self.assertEqual(vs.host_cpus(), 10)
@@ -290,7 +268,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("RAM=8G and RAM_GIB=64 disagree", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        # Every refusal says why on stderr.
         for bad, want in ((("x", "", ""), "CPUS=x is not a positive number"),
                           (("", "abc", ""), "RAM=abc is not a size"),
                           (("", "", "0"), "RAM_GIB=0 is not a size"),
@@ -346,7 +323,6 @@ class LibvirtDomainFallbackTests(unittest.TestCase):
         self.assertEqual(self.fallback(MAX_64GB_KIB, 10), ("8", "16", "GiB"))
         self.assertEqual(self.fallback(AIR_8GB_KIB, 8), ("6", "4", "GiB"))
         self.assertEqual(self.fallback(AIR_16GB_KIB, 8), ("6", "8", "GiB"))
-        # CPUS alone: RAM still from the host.
         self.assertEqual(self.fallback(AIR_8GB_KIB, 8, ("3",)), ("3", "4", "GiB"))
 
     def test_fallback_ignores_the_developer_environment(self):
@@ -415,7 +391,6 @@ class OmvmVirtSizeTests(unittest.TestCase):
 
 
     def test_ram_alone_sizes_the_libvirt_domain(self):
-        # RAM (vm-run style) sizes omvm virt too: 16G is 16 GiB, not the host default.
         with tempfile.TemporaryDirectory() as td:
             res, xml = self.virt(Path(td), AIR_8GB_KIB, 8, {"RAM": "16G"})
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -423,8 +398,6 @@ class OmvmVirtSizeTests(unittest.TestCase):
             self.assertIn("RAM=16G is more than this host's 7.6 GiB", res.stdout)
 
     def test_invalid_size_stops_and_leaves_no_half_made_vm(self):
-        # guest_size runs after the disk is cloned: a failure there removes
-        # what this run made for the new VM (OMVM_FRESH).
         for extra in ({"CPUS": "0"}, {"RAM": "abc"}, {"RAM_GIB": "0"}, {"RAM": "16GiB"},
                       {"RAM": "8G", "RAM_GIB": "64"}):
             with self.subTest(**extra), tempfile.TemporaryDirectory() as td:
@@ -461,9 +434,7 @@ class GuestSizeShellTests(unittest.TestCase):
         size, out = self.guest_size(AIR_8GB_KIB, 8, RAM="16G")
         self.assertEqual(size, ["6", "16G", "16"])
         self.assertIn("RAM=16G is more than this host's 7.6 GiB", out)
-        # A bare number is MiB, as QEMU's -m reads it.
         self.assertEqual(self.guest_size(MAX_64GB_KIB, 10, RAM="8192")[0], ["8", "8192", "8"])
-        # RAM_GIB alone sizes QEMU's -m too.
         self.assertEqual(self.guest_size(MAX_64GB_KIB, 10, RAM_GIB="12")[0], ["8", "12G", "12"])
 
     def test_doctor_reports_the_resolved_size(self):

@@ -72,17 +72,13 @@ BUNDLE = "tahoe-26.4-25E246-v1"
 
 J314C = b"apple,j314c\0apple,t6001\0apple,arm-platform\0"
 J413 = b"apple,j413\0apple,t8112\0apple,arm-platform\0"
-# A supported M2 board that is not J314c: OmvmEnv's board unless a test picks one.
 DEFAULT_BOARD = J413
 _DEFAULT = object()
 
 DISPATCH = '\ncase "${1:-help}" in\n'
-# bin/omvm: `if ((EUID == 0)); then export PATH=/usr/bin:...; ...; fi`
 ROOT_PATH_RESET = re.compile(r"(if \(\(EUID == 0\)\); then\n)([ \t]*)export PATH=[^\n]*\n")
 ROOT_PATH_RESET_REPLACEMENT = r"\1\2: # omvm test harness: root PATH reset removed\n"
 
-# Ordinary, unprivileged tools bin/omvm, share/ and the stubs use, resolved on
-# the host once (wherever they live: /usr/bin, NixOS profiles, Homebrew, ...).
 HOST_TOOLS = (
     "bash", "sh", "env", "python3", "awk", "base64", "basename", "cat", "chmod", "cmp",
     "comm", "cut", "date", "dd", "df", "dirname", "du", "fallocate", "false", "file",
@@ -93,12 +89,8 @@ HOST_TOOLS = (
     "true", "truncate", "uname", "uniq", "wc", "xargs",
 )
 HOST = {t: shutil.which(t) for t in HOST_TOOLS}
-# The interpreter running the suite, not a pyenv/asdf shim found on PATH: a
-# shim breaks under the stripped PATH and fake HOME.
 HOST["python3"] = sys.executable or HOST["python3"]
 REAL_CP = shutil.which("cp")
-# Tools bin/omvm may run that act on the real host (root, packages, desktop,
-# device tree). OmvmEnv stubs each one: it logs "DENIED <tool> <args>" and fails.
 DENIED_TOOLS = (
     "sudo", "pkexec", "virt-manager", "notify-send", "pacman", "systemd-run",
     "systemd-inhibit", "omarchy-hw-match-device-tree", "pkill", "pgrep", "mount",
@@ -106,7 +98,6 @@ DENIED_TOOLS = (
 )
 
 
-# A stub QEMU whose vmapple-virtio-blk-pci lists apple-vendor-cap.
 VENDOR_CAP_QEMU = textwrap.dedent("""\
     #!/usr/bin/env bash
     if [ "$1 $2" = "-device vmapple-virtio-blk-pci,help" ]; then
@@ -184,12 +175,6 @@ BOARD_OVERRIDE = textwrap.dedent("""\
 """)
 
 
-# Root actions act on real sysfs/devfs (a governor written through a shell
-# redirect no PATH stub can catch): in the harness copies each one refuses, and
-# `omvm __priv` itself stops before dispatch. PRIV_ACTIONS is bin/omvm's set of
-# them; the guard lists the functions bash actually defined (declare -F) and
-# stops the script (exit 1, before dispatch) unless exactly these exist and
-# each now has the refusing body, so a missed or renamed action fails closed.
 PRIV_ACTIONS = ("__priv_governors", "__priv_usb_grant", "__priv_usb_revoke")
 PRIV_GUARD = textwrap.dedent("""\
     # test harness: no privileged action reaches the host
@@ -292,8 +277,6 @@ class OmvmEnv:
         self.log.write_text("")
         self.tmp = base / "tmp"
         self.tmp.mkdir()
-        # systemctl: enabled units (enable/disable, is-enabled) and active ones
-        # (start/stop, is-active), one name per line.
         self.enabled_timers = base / "enabled-timers"
         self.enabled_timers.write_text("")
         self.active_units = base / "active-units"
@@ -326,15 +309,12 @@ class OmvmEnv:
                 exit 0
             """))
 
-        # qemu-vmapple: its vmapple-virtio-blk-pci takes apple-vendor-cap
-        # (patches/graphics/qemu/0004), which omvm probes before a v2 boot.
         self.qemu = base / "qemu-vmapple" / "qemu-system-aarch64"
         write_executable(self.qemu, VENDOR_CAP_QEMU)
         self.icd = base / "icd" / "asahi_icd.aarch64.json"
         self.icd.parent.mkdir(parents=True)
         self.icd.write_text("{}\n")
 
-        # The running kernel's KVM switches (both on) and command line.
         self.kvm_params = fake_kvm_params(base / "sys-kvm-params")
         self.proc_cmdline = base / "proc-cmdline"
         self.proc_cmdline.write_text("root=UUID=0 rw kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1\n")
@@ -410,10 +390,6 @@ class OmvmEnv:
             esac
             exit 0
         """))
-        # virsh: a domain is NAME.xml (its definition), NAME.state (running,
-        # paused; none = shut off) and NAME.autostart. Lifecycle verbs change the
-        # state as libvirt would (a guest shuts down at once) and fail where
-        # libvirt fails (no such domain, start of a running one, ...).
         write_executable(self.bin / "virsh", textwrap.dedent(f"""\
             #!/usr/bin/env bash
             while [ $# -gt 0 ]; do case "$1" in -q) shift ;; -c) shift 2 ;; *) break ;; esac; done
@@ -492,15 +468,11 @@ class OmvmEnv:
             "OMVM_KEY": str(self.base / "key"),
             "OMVM_GUEST_USER": "testuser",
             "OMVM_QEMU": str(self.qemu),
-            # Never the host's packaged qemu-vmapple (/usr/lib/qemu-vmapple).
             "OMVM_PKG_QEMU": str(self.base / "no-pkg-qemu" / "qemu-system-aarch64"),
             "OMVM_APPLE_QEMU": str(self.base / "no-apple-qemu"),
             "OMVM_VK_ICD": str(self.icd),
             "OMVM_SYS_ICD": str(self.base / "no-system-icd" / "asahi_icd.aarch64.json"),
-            # Never the host's packaged Mesa ICD (/usr/lib/mesa-honeykrisp-vmapple).
             "OMVM_PKG_MESA": str(self.base / "no-pkg-mesa"),
-            # Never the host's installed Apple helpers (/usr/local/libexec,
-            # /etc/systemd/system): doctor, start and virt-hook see none.
             "OMVM_HELPERS_ROOT": str(self.base / "no-helpers-root"),
             "TMPDIR": str(self.tmp),
             "OMVM_DISPLAY_FOLLOW": "0",

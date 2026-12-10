@@ -756,7 +756,6 @@ class SepStatusTests(unittest.TestCase):
         self.assertEqual(calls, [[gui.omvm_bin(), "apple-services", "status", "vm1"]])
         self.assertEqual(res["action"], "enable")
         self.assertTrue(res["actionable"])
-        # The GUI no longer reads host files or runs sudo/virsh itself.
         text = GUI_PATH.read_text()
         for gone in ("omvm-apple-helpers", "identity-provider.json", "/proc/device-tree",
                      "apple-helpers.json", '"sudo"'):
@@ -880,9 +879,6 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         return run
 
     def test_selftest_passes_on_linux_with_no_defined_guests(self):
-        # `omvm apple-services status NAME` exits 0 with JSON for an undefined VM
-        # (dumpxml fails -> empty XML; share/apple-services-status.py still reports),
-        # so the required SEP check holds; only domain-dependent checks relax.
         for sep in ({"tier": "basic", "action": "unsupported", "subtitle": "Unavailable on unknown board"},
                     {"tier": "apple-services", "action": "not_defined",
                      "subtitle": f"{gui.VM} is not a libvirt VM yet (omvm virt {gui.VM})"}):
@@ -894,7 +890,6 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
                 self.assertNotIn("FAIL", out)
 
     def test_selftest_still_fails_on_linux_when_sep_status_errors(self):
-        # A failing status command is a broken supported feature, not an optional probe.
         sep = gui.sep_unavailable(gui.VM, "omvm: apple-services: unknown command")
         rc, out = self._selftest("linux", self._no_guest_run(), sep)
         self.assertEqual(rc, 1, out)
@@ -906,17 +901,14 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         rc, out = self._selftest("linux", run, sep)
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL omvm help: rc 127, 0 commands (/usr/bin/omvm: No such file or directory)", out)
-        # off Linux it is only a warning, and the reason is still shown
         rc, out = self._selftest("darwin", run, sep)
         self.assertEqual(rc, 0, out)
         self.assertIn("warn omvm help: rc 127, 0 commands (/usr/bin/omvm: No such file or directory)", out)
-        # a passing help prints no stray reason
         rc, out = self._selftest("linux", self._no_guest_run(), sep)
         self.assertRegex(out, r"ok  omvm help: rc 0, \d+ commands\n")
 
     def test_selftest_fails_on_linux_when_virsh_list_fails(self):
         sep = {"tier": "basic", "action": "unsupported", "subtitle": "x"}
-        # a broken enumeration used to look like "no guest defined" and the self-test passed
         broken = DomainLookupTests.fake_run(rc=1, stderr="error: failed to connect to the hypervisor")
         rc, out = self._selftest("linux", self._no_guest_run(), sep, virsh_run=broken)
         self.assertEqual(rc, 1, out)
@@ -926,7 +918,6 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         rc, out = self._selftest("linux", self._no_guest_run(), sep, virsh_run=broken)
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL virsh list: rc 1 (failed to connect to the hypervisor)", out)
-        # partial stdout naming the VM must not make the guest checks look optional-but-defined
         self.assertIn("warn virsh domstate", out)
         rc, out = self._selftest("linux", self._no_guest_run(), sep, lookup=(None, "timed out after 10s"))
         self.assertEqual(rc, 1, out)
@@ -938,13 +929,11 @@ class MiscAndLegacyRemovalTests(unittest.TestCase):
         rc, out = self._selftest("darwin", self._no_guest_run(), sep, virsh_run=broken)
         self.assertEqual(rc, 0, out)
         self.assertIn("warn virsh list: rc 1 (failed to connect to the hypervisor)", out)
-        # virsh not on PATH: no lookup at all, still just a warning off Linux
         rc, out = self._selftest("darwin", self._no_guest_run(), sep,
                                  virsh_run=AssertionError("virsh must not run"),
                                  which=lambda cmd, path=None: None if cmd == "virsh" else f"/usr/bin/{cmd}")
         self.assertEqual(rc, 0, out)
         self.assertIn("warn virsh list: virsh not on PATH", out)
-        # ...but required on Linux
         rc, out = self._selftest("linux", self._no_guest_run(), sep,
                                  virsh_run=AssertionError("virsh must not run"),
                                  which=lambda cmd, path=None: None if cmd == "virsh" else f"/usr/bin/{cmd}")
@@ -1111,7 +1100,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
 
         fake_threading = types.SimpleNamespace(Thread=FakeThread)
         ctx = ExitStack()
-        # Undo every patch even when setup below raises (closing twice is harmless).
         self.addCleanup(ctx.close)
         self.created = created
         ctx.enter_context(mock.patch.dict(sys.modules, modules))
@@ -1135,7 +1123,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
             win.render_state()
             self.assertTrue(win.btn_open.get_sensitive())
 
-            # Start open_desktop (`omvm show`) and leave its worker thread pending.
             win.open_desktop()
             self.assertTrue(win.opening)
             self.assertIn(win.btn_open, win._btn_orig)
@@ -1147,7 +1134,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
             self.assertEqual(open_lbl._props.get("ellipsize"), pango_mod.EllipsizeMode.END)
             self.assertLessEqual(open_lbl._props.get("max_width_chars"), 8)
 
-            # Begin a concurrent lifecycle action (`stop`); must not restore or clobber btn_open.
             win.begin_action("stop", win.btn["stop"], "Stopping…")
             self.assertIn(win.btn_open, win._btn_orig)
             self.assertIn(win.btn["stop"], win._btn_orig)
@@ -1155,7 +1141,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
             self.assertFalse(win.btn_open.get_sensitive())
             self.assertFalse(win.btn["stop"].get_sensitive())
 
-            # Finish ONLY open_desktop while action=="stop" is still active.
             open_worker = threads.pop(0)
             open_worker()
             while idle_queue:
@@ -1167,14 +1152,12 @@ class GuiWindowRegressionTests(unittest.TestCase):
             self.assertFalse(win.btn_open.get_sensitive(), "btn_open stays disabled while action=='stop'")
             self.assertIn(win.btn["stop"], win._btn_orig)
 
-            # Finish the lifecycle action; btn["stop"] and btn_open return to normal sensitivity.
             win.end_action()
             drain()
             self.assertNotIn(win.btn["stop"], win._btn_orig)
             self.assertEqual(win.btn["stop"].get_label(), "Stop")
             self.assertTrue(win.btn_open.get_sensitive())
 
-            # Reverse race: end_action runs while open_desktop is still pending.
             win.open_desktop()
             win.begin_action("restart", win.btn["restart"], "Restarting…")
             restart_child = win.btn["restart"].get_child()
@@ -1263,7 +1246,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
             run_sync_fn=fake_run, probe_sep_fn=fake_probe
         )
         with ctx:
-            # 1) SEP button must stay insensitive while VM is in shutdown.
             win.state = "in shutdown"
             win.action = None
             win.render_state()
@@ -1274,7 +1256,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
             win.render_state()
             self.assertTrue(win.sep_btn.get_sensitive())
 
-            # 2) switch_tier probes SEP inside worker before finish/end_action -> no stale-label flash.
             label_history = []
             orig_set_label = win.sep_btn.set_label
 
@@ -1287,7 +1268,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
 
             win.switch_tier("apple-services")
             self.assertEqual(label_history, [])
-            # Run ONLY the switch_tier worker thread + finish idle callback first.
             threads.pop(0)()
             self.assertEqual(probe_calls, ["apple-services"], "switch_tier must probe_sep inside worker")
             finish_fn, finish_args = idle_queue.pop(0)
@@ -1300,7 +1280,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
             self.assertEqual(win.sep_info["action"], "disable")
             drain()
 
-    # ---------------------------------------------------------------- argv + confirm gate
     def strict_window(self, results=None, state="running", sep=None):
         """A window whose run_sync records every argv and fails on any command it doesn't know.
         results: {tuple(argv): (rc, out, err)} for the mutating commands a test expects."""
@@ -1384,7 +1363,7 @@ class GuiWindowRegressionTests(unittest.TestCase):
             calls.clear()
             n = len(self.created.get("dialogs", []))
             win.state = "running"
-            win.on_power("pause")       # not destructive: no dialog
+            win.on_power("pause")
             drain()
             self.assertEqual(len(self.created.get("dialogs", [])), n)
             self.assertEqual(mutations(), [[omvm, "pause", "macos"]])
@@ -1468,7 +1447,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
                     with ctx:
                         win.render_state()
                         self.assertTrue(win.sep_btn.get_sensitive())
-                        # The CLI does stop/redefine/start; the window never runs stop/virt/start itself.
                         self.assert_gated(win.on_sep_action, [[omvm, "tier", "macos", target]], drain, mutations)
                         self.assertIn(f"macos: {target} tier", win.toasts._props["toasts"][-1]._props["title"])
 
@@ -1598,17 +1576,14 @@ class GuiWindowRegressionTests(unittest.TestCase):
                         raise self._exc
                     return self._result
 
-            # Non-local URI where get_path() returns None must not crash or clobber entry.
             win._picked(FakeDlg(result=types.SimpleNamespace(get_path=lambda: None)), object())
             self.assertEqual(win.share_entry.get_text(), "/existing/share")
 
-            # Null file return or GLib.Error cancel must leave entry intact.
             win._picked(FakeDlg(result=None), object())
             self.assertEqual(win.share_entry.get_text(), "/existing/share")
             win._picked(FakeDlg(exc=glib_mod.Error("cancelled")), object())
             self.assertEqual(win.share_entry.get_text(), "/existing/share")
 
-            # Valid local path updates share_entry.
             win._picked(FakeDlg(result=types.SimpleNamespace(get_path=lambda: "/tmp/shared")), object())
             self.assertEqual(win.share_entry.get_text(), "/tmp/shared")
 
@@ -1643,15 +1618,12 @@ class GuiWindowRegressionTests(unittest.TestCase):
             win, threads, _idle, drain, ctx, *_ = self.launch_window(run_sync_fn=run_fn)
             with ctx:
                 app = self.created["app"]
-                # Startup: CSS applied at once with fallbacks, then re-rendered by the async lookup.
                 self.assertEqual(css_calls[0][:2], ("monospace", 0))
                 self.assertEqual(css_calls[-1][:2], ("JetBrainsMono Nerd Font", 6))
                 self.assertTrue(lookups and all(t <= 5 for _cmd, t in lookups), lookups)
                 theme_bg = css_calls[-1][2]
                 self.assertTrue(theme_bg)
 
-                # Theme change: CSS is rebuilt synchronously with the last known font/rounding,
-                # and no subprocess runs until the worker thread does.
                 lookups.clear()
                 css_calls.clear()
                 app.apply_theme()
@@ -1659,7 +1631,6 @@ class GuiWindowRegressionTests(unittest.TestCase):
                 self.assertEqual(css_calls, [("JetBrainsMono Nerd Font", 6, theme_bg)])
                 first_worker = threads.pop()
 
-                # A second change lands before the first lookup finishes.
                 app.apply_theme()
                 second_worker = threads.pop()
                 self.assertEqual(lookups, [])
@@ -1667,12 +1638,11 @@ class GuiWindowRegressionTests(unittest.TestCase):
                 answers.update(font="Newer Mono", rounding="12")
                 second_worker()
                 answers.update(font="Stale Mono", rounding="3")
-                first_worker()  # finishes last, carrying an outdated answer
+                first_worker()
                 drain()
                 self.assertEqual([c[:2] for c in css_calls], [("Newer Mono", 12)])
                 self.assertEqual((app._font, app._rounding), ("Newer Mono", 12))
 
-                # CSS-unsafe font names fall back; rounding is clamped.
                 css_calls.clear()
                 answers.update(font='Evil"; } * { color: red', rounding="99")
                 app.apply_theme()

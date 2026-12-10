@@ -1,9 +1,6 @@
 [Unit]
 Description=omvm Secure Enclave host identity signer
 After=local-fs.target systemd-modules-load.service
-# Each failed start takes up to ~65 s (the 60 s wait below plus RestartSec):
-# five of them fit in the interval, so a host whose /dev/sep-bio never appears
-# gives up after about five minutes instead of retrying forever.
 StartLimitIntervalSec=600
 StartLimitBurst=5
 

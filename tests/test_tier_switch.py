@@ -84,7 +84,6 @@ class TierSwitchTests(unittest.TestCase):
     def test_tier_keeps_the_vms_size(self):
         self.define(CPUS="3", RAM_GIB="5")
         self.assertEqual(self.size(), (3, 5))
-        # Different sizes in the environment do not resize the VM.
         r = self.omvm("tier", "vm1", "apple-services", CPUS="2", RAM="7G", RAM_GIB=None)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.size(), (3, 5))
@@ -93,7 +92,6 @@ class TierSwitchTests(unittest.TestCase):
         self.assertEqual(self.size(), (3, 5))
 
     def test_tier_reads_a_libvirt_normalised_size(self):
-        # libvirt itself writes memory in KiB.
         self.define(CPUS="3", RAM_GIB="5")
         p = self.h.domain_path("vm1")
         p.write_text(p.read_text().replace("<memory unit='GiB'>5</memory>", "<memory unit='KiB'>5242880</memory>"))
@@ -107,14 +105,11 @@ class TierSwitchTests(unittest.TestCase):
         r = self.omvm("virt", "vm1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.size(), (3, 5))
-        # An explicit size still resizes it.
         r = self.omvm("virt", "vm1", CPUS="2", RAM_GIB="4")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.size(), (2, 4))
 
     def test_redefine_keeps_each_size_value_it_is_not_given(self):
-        # Each unset value comes from the old definition on its own: CPUS
-        # alone keeps the RAM, RAM / RAM_GIB alone keep the vCPUs.
         self.define(CPUS="3", RAM_GIB="5")
         for env, want in (({"CPUS": "2"}, (2, 5)), ({"RAM_GIB": "4"}, (2, 4)),
                           ({"RAM": "6G"}, (2, 6)), ({"CPUS": "3"}, (3, 6))):
@@ -134,7 +129,7 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         self.flag = self.h.vmdir("vm1") / "apple_services"
         r = self.omvm("virt", "vm1", hz.BUNDLE, "--mode", "remote")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        r = self.omvm("start", "vm1")   # running, watchdog on
+        r = self.omvm("start", "vm1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.h.state("vm1"), "running")
         self.assertIn(self.TIMER, self.h.units("active"))
@@ -156,13 +151,9 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         self.assertTrue(self.flag.exists())
         self.assertIn("identity=on", self.h.domain_xml("vm1"))
         self.order(f"systemctl --user stop {self.TIMER}", "virsh shutdown vm1", "virsh define", "virsh start vm1")
-        # The exit trap turned the watchdog back on.
         self.assertIn(self.TIMER, self.h.units("active"))
 
     def test_failed_redefine_says_the_watchdog_starts_it_again(self):
-        # The define fails after the shutdown: the exit trap turns the
-        # watchdog back on, which starts the unchanged definition again, and
-        # the message says so instead of "now off".
         self.h.define_fails.touch()
         r = self.omvm("tier", "vm1", "apple-services")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -171,7 +162,6 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         self.assertEqual(self.h.state("vm1"), "shut off")
         self.assertIn(self.TIMER, self.h.units("active"))
         self.assertFalse(self.flag.exists())
-        # No watchdog: the VM stays off and the message says how to start it.
         self.h.define_fails.unlink()
         self.assertEqual(self.omvm("start", "vm1").returncode, 0)
         self.h.active_units.write_text("")
@@ -199,14 +189,12 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         for call in ("virsh shutdown", "virsh define", "virsh start", "systemctl --user stop"):
             self.assertNotIn(call, self.h.calls())
         self.assertEqual(self.h.state("vm1"), "running")
-        # The same for apple-services once it is there.
         self.assertEqual(self.omvm("tier", "vm1", "apple-services").returncode, 0)
         self.h.log.write_text("")
         r = self.omvm("tier", "vm1", "apple-services")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("already in the apple-services tier", r.stdout)
         self.assertNotIn("virsh shutdown", self.h.calls())
-        # Half-switched (flag file without identity=on): redefined, not skipped.
         p = self.h.domain_path("vm1")
         p.write_text(p.read_text().replace(",identity=on", ""))
         r = self.omvm("tier", "vm1", "apple-services")
@@ -227,7 +215,6 @@ class TierSwitchLiveVmTests(unittest.TestCase):
     def test_failed_preflight_leaves_the_running_vm_alone(self):
         before = self.h.domain_xml("vm1")
         mac = (self.h.vmdir("vm1") / "mac_wifi0").read_text()
-        # A malformed host identity provider: libvirt-domain.py refuses it.
         prov = self.h.config / "omvm" / "apple-services" / "identity-provider.json"
         prov.parent.mkdir(parents=True)
         prov.write_text('{"socket": "x"}\n')
@@ -235,7 +222,6 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         self.assert_untouched(r, before, mac)
         self.assertIn("identity-provider.json", r.stderr)
         prov.unlink()
-        # No AVPBooter, then no QEMU.
         fw = self.h.upstream / "artifacts" / "firmware"
         fw.rename(fw.with_name("firmware.away"))
         r = self.omvm("tier", "vm1", "apple-services")
@@ -254,9 +240,6 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         return {"OMVM_QEMU": None}
 
     def test_no_identity_qemu_leaves_the_running_vm_alone(self):
-        # Without the identity-enabled QEMU the switch would define identity=on
-        # on plain qemu-vmapple, which cannot start it: refused before the
-        # watchdog or the guest is touched (the --check preflight stops).
         before = self.h.domain_xml("vm1")
         mac = (self.h.vmdir("vm1") / "mac_wifi0").read_text()
         r = self.omvm("tier", "vm1", "apple-services", **self.sb_qemu_only())
@@ -264,7 +247,6 @@ class TierSwitchLiveVmTests(unittest.TestCase):
         self.assertIn("needs the identity-enabled QEMU", r.stderr)
         self.assertIn(str(self.h.base / "no-apple-qemu"), r.stderr)
         self.assertNotIn("started again", r.stdout)
-        # `omvm virt --tier apple-services` (and its --check) stop the same way.
         for extra in ((), ("--check",)):
             with self.subTest(args=extra):
                 r = self.omvm("virt", "vm1", "--tier", "apple-services", *extra, **self.sb_qemu_only())
@@ -273,7 +255,6 @@ class TierSwitchLiveVmTests(unittest.TestCase):
                 self.assertEqual(self.h.domain_xml("vm1"), before)
                 self.assertFalse(self.flag.exists())
                 self.assertNotIn("virsh define", self.h.calls())
-        # With it there, the switch goes ahead and the domain runs it.
         aq = self.h.base / "apple-qemu" / "qemu-system-aarch64"
         hz.write_executable(aq, "#!/usr/bin/env bash\nexit 0\n")
         r = self.omvm("tier", "vm1", "apple-services", OMVM_APPLE_QEMU=str(aq), **self.sb_qemu_only())
@@ -320,7 +301,6 @@ class GlobalTierTests(unittest.TestCase):
         self.assertNotIn("identity=on", self.h.domain_xml("vm1"))
         self.assertIn("<tier>basic</tier>", self.h.domain_xml("vm1"))
         self.assertFalse((self.h.vmdir("vm1") / "apple_services").exists())
-        # A new VM (no disk yet) still takes OMVM_TIER.
         r = self.h.run("virt", "vm2", hz.BUNDLE, "--mode", "remote", OMVM_TIER="apple-services", OMVM_FAIRPLAY="0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("identity=on", self.h.domain_xml("vm2"))

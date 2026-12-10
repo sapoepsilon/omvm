@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# Compositor floor without screencopy (fullscreen: it takes fullscreen from the Reims
-# window, so run fs.sh after): a windowed shm client flips its colour and commits;
-# wp_presentation says when that frame was presented (scanout). usage: floor2.py [N]
 import os, sys, subprocess, time, statistics
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 100
 d = os.path.expanduser("~/.cache/omvm-latency")

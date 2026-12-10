@@ -80,7 +80,6 @@ class InvalidTierTests(unittest.TestCase):
                 self.assertNotIn("vm-job.sh", h.calls())
 
     def test_valid_basic_tier_reaches_the_launcher(self):
-        # The control: the same commands go ahead with a valid tier.
         r = self.h.run("run", hz.BUNDLE, "--", "true", OMVM_TIER="basic")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("vm-job.sh true", self.h.calls())
@@ -98,18 +97,14 @@ class FreshVmCleanupTests(unittest.TestCase):
         self._td.cleanup()
 
     def test_failure_after_cloning_removes_the_new_vm_directory(self):
-        # virsh define fails: the cloned disk, vm.json, serial, flags, port and
-        # MAC files all go, and so does the directory this run created.
         self.h.define_fails.touch()
         r = self.h.run("virt", "vm1", hz.BUNDLE, "--mode", "remote")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("disk cloned", r.stdout)   # it did get that far
+        self.assertIn("disk cloned", r.stdout)
         self.assertFalse(self.h.vmdir("vm1").exists())
         self.assertFalse(self.h.domain_path("vm1").exists())
 
     def test_failure_keeps_what_was_there_before(self):
-        # A directory that already held files (an account file, a pinned MAC):
-        # only what this run added is removed.
         d = self.h.vmdir("vm1")
         d.mkdir(parents=True)
         (d / "guest_user").write_text("someone\n")
@@ -118,25 +113,21 @@ class FreshVmCleanupTests(unittest.TestCase):
         self.h.define_fails.touch()
         r = self.h.run("virt", "vm1", hz.BUNDLE, "--mode", "remote")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("disk cloned", r.stdout)   # it did get that far: the cleanup ran
+        self.assertIn("disk cloned", r.stdout)
         self.assertEqual(sorted(p.name for p in d.iterdir()), ["guest_user", "mac_wifi0", "notes.txt"])
         self.assertEqual((d / "guest_user").read_text(), "someone\n")
         self.assertEqual((d / "mac_wifi0").read_text(), "a2:00:00:00:00:01\n")
 
     def test_checks_before_cloning_leave_nothing(self):
-        # Explicit local mode without a Wayland session: refused before the clone.
         r = self.h.run("virt", "vm1", hz.BUNDLE, "--mode", "local")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("vm1: local mode requested (no Wayland session", r.stderr)
         self.assertNotIn("disk cloned", r.stdout)
         self.assertFalse(self.h.vmdir("vm1").exists())
-        # The apple-services board gate (this fake host is no J314c).
         r = self.h.run("virt", "vm2", hz.BUNDLE, "--mode", "remote", "--tier", "apple-services")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("only verified on J314c", r.stderr)
         self.assertFalse(self.h.vmdir("vm2").exists())
-        # A macOS 27 guest without the 27-era AVPBooter (an existing directory
-        # with only guest_major: it stays as it was).
         d = self.h.vmdir("vm3")
         d.mkdir(parents=True)
         (d / "guest_major").write_text("27\n")
@@ -168,10 +159,7 @@ class RunStartDoctorTests(unittest.TestCase):
         self._td.cleanup()
 
     def test_run_keeps_stdout_for_the_guest_command(self):
-        # A v2 bundle (an `ok` line) and an oversized CPUS (a warning): both on
-        # stderr, so x=$(omvm run -- cmd) holds only the command's output.
         h = hz.OmvmEnv(self.base, vm_json=hz.make_vm_json(2))
-        # The guest command's own output (vm-job.sh's stdout) must reach stdout.
         job = h.upstream / "scripts" / "vm-job.sh"
         job.write_text(job.read_text().replace("exit 0\n", "echo guest-output-marker\nexit 0\n"))
         r = h.run("run", hz.BUNDLE, "--", "true", CPUS="4096")
@@ -188,12 +176,9 @@ class RunStartDoctorTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("invalid guest size (CPUS='0'", r.stdout)
         self.assertNotIn("error:", r.stderr)
-        # The rest of the report still printed.
         self.assertIn("guest image: " + hz.BUNDLE, r.stdout)
 
     def test_doctor_kernel_advice(self):
-        # A kernel without the macOS-guest KVM patches (no emulate_nisv_ldst
-        # parameter): the full advice, a failed check, and no pacman -Syu.
         h = hz.OmvmEnv(self.base)
         h.set_kvm("emulate_nisv_ldst", None)
         r = h.run("doctor")
@@ -203,7 +188,6 @@ class RunStartDoctorTests(unittest.TestCase):
                       "(keep linux-aurora-vmapple installed until then); see README \"Kernel\"", r.stdout)
         self.assertNotIn("pacman -Syu", r.stdout)
         self.assertNotIn("running macOS-guest KVM kernel", r.stdout)
-        # With the patches: the kernel is named, and no advice.
         h.set_kvm("emulate_nisv_ldst", "Y")
         r = h.run("doctor")
         self.assertIn("running macOS-guest KVM kernel", r.stdout)
@@ -211,8 +195,6 @@ class RunStartDoctorTests(unittest.TestCase):
         self.assertNotIn("pacman -Syu", r.stdout)
 
     def test_doctor_apple_services_tier_checks_the_board(self):
-        # The gate setup, run and virt apply: a failed check off J314c, a
-        # passed one on it; the basic tier never asks.
         for board, ok in ((hz.J413, False), (None, False), (hz.J314C, True)):
             with self.subTest(board=board), tempfile.TemporaryDirectory() as td:
                 h = hz.OmvmEnv(Path(td), board=board)
@@ -291,8 +273,6 @@ class FleetQemuTests(unittest.TestCase):
         self.assertIn(f"OMVM_V2_QEMU={self.h.qemu} ", line)
 
     def test_fleet_without_the_property_and_nothing_else_stops(self):
-        # The harness pins OMVM_PKG_QEMU to a missing file: an installed
-        # qemu-vmapple on this host does not count.
         self.fleet_qemu(False)
         r, line = self.v2_qemu(OMVM_QEMU=None)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -302,16 +282,12 @@ class FleetQemuTests(unittest.TestCase):
 
 
     def test_explicit_qemu_bin_without_the_property_is_refused(self):
-        # QEMU_BIN wins over every other choice, but not over the property: a
-        # v2 guest on a QEMU without it panics at boot.
         plain = self.h.base / "plain-qemu" / "qemu-system-aarch64"
         hz.write_executable(plain, "#!/usr/bin/env bash\nexit 0\n")
         r, line = self.v2_qemu(QEMU_BIN=str(plain))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"no basic-tier QEMU with apple-vendor-cap at {plain} (QEMU_BIN)", r.stderr)
         self.assertEqual(line, "")
-        # One that has it is used as given, though another capable QEMU
-        # (OMVM_QEMU) would be picked without it.
         capable = self.h.base / "capable-qemu" / "qemu-system-aarch64"
         hz.write_executable(capable, self.h.qemu.read_text())
         self.fleet_qemu(False)
@@ -330,7 +306,6 @@ class GuiTests(unittest.TestCase):
 
     def env(self, version):
         h = hz.OmvmEnv(self.base, vm_json=hz.make_vm_json(version), bundle_serial="Z012345678")
-        # The out-of-process stack "built" (so no ~15 min build is attempted).
         oop = h.upstream / "build" / "qemu-oop"
         hz.write_executable(oop / "qemu" / "build" / "qemu-system-aarch64", "#!/bin/sh\nexit 0\n")
         hz.write_executable(oop / "reims" / "target" / "release" / "reims-vgpu-backend", "#!/bin/sh\nexit 0\n")
@@ -352,7 +327,6 @@ class GuiTests(unittest.TestCase):
 
     def test_v2_bundle_on_the_in_process_stack_uses_the_basic_wrapper(self):
         h = self.env(2)
-        # A stray apple-services serial in the environment must not reach QEMU.
         r = h.run("gui", "g1", hz.BUNDLE, OMVM_V2_SERIAL="ZSTRAY0001", OMVM_V2_IDENTITY="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         line = [l for l in h.calls().splitlines() if l.startswith("vm-run.sh start g1")][0]
@@ -362,15 +336,12 @@ class GuiTests(unittest.TestCase):
         self.assertIn("OMVM_V2_SERIAL= ", line)
 
     def test_v2_bundle_on_a_qemu_without_vendor_cap_is_refused(self):
-        # The in-process stack's QEMU (here a local build without patch 0004)
-        # gets the same check as v2_setup_env: refused, nothing started.
         h = self.env(2)
         hz.write_executable(h.qemu, "#!/usr/bin/env bash\nexit 0\n")
         r = h.run("gui", "g1", hz.BUNDLE)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"{h.qemu} has no apple-vendor-cap", r.stderr)
         self.assertNotIn("vm-run.sh", h.calls())
-        # A v1 bundle needs no property.
         d = self.base / "v1"
         d.mkdir()
         self.base, base = d, self.base
@@ -404,9 +375,6 @@ class VirtTests(unittest.TestCase):
         self._td.cleanup()
 
     def test_v2_vm_on_a_qemu_without_vendor_cap_is_refused(self):
-        # A new VM from a v2 restore would get apple-vendor-cap=on, which this
-        # QEMU (a local build without patch 0004) rejects at start: refused
-        # before anything is cloned or defined.
         h = hz.OmvmEnv(self.base, vm_json=hz.make_vm_json(2))
         hz.write_executable(h.qemu, "#!/usr/bin/env bash\nexit 0\n")
         r = h.run("virt", "vm1", hz.BUNDLE, "--mode", "remote")
@@ -437,9 +405,6 @@ class VirtTests(unittest.TestCase):
         self.assertNotIn("apple-vendor-cap", h.domain_xml("vm1"))
 
     def test_a_vm_readded_after_rm_keeps_its_display_mode(self):
-        # Remote, removed from libvirt (disk and VMDIR/domain.xml kept), then
-        # re-added with nothing asked: still remote, also when OMVM_MODE says
-        # local (that is for new VMs only).
         h = hz.OmvmEnv(self.base)
         r = h.run("virt", "vm1", hz.BUNDLE, "--mode", "remote")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

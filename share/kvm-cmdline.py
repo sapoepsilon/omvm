@@ -27,8 +27,6 @@ import sys
 PARAMS = ("kvm.emulate_nisv_ldst", "kvm.apple_pauth")
 HEADER = ("# omvm: macOS-guest KVM switches, off by default in the patched kernel.\n"
           "# Written by `omvm kvm-params apply`; `omvm kvm-params undo` takes them out.\n")
-# PREFIX (through the opening quote), VALUE, and the closing quote with any
-# trailing whitespace or comment; either quote style.
 LINE = re.compile(r'^(?P<prefix>\s*KERNEL_CMDLINE\[("?)default\2\]\s*\+?=\s*(?P<q>["\']))'
                   r'(?P<value>(?:(?!(?P=q))[^\n])*)(?P<suffix>(?P=q)\s*(?:#.*)?)$')
 
@@ -59,11 +57,11 @@ def edit(text, mode):
                 seen.add(p)
                 words.append(p + "=1")
         if mode == "undo" and not words and m.group("value").split():
-            continue   # a line that held only the switches
+            continue
         if first is None:
             first = len(out)
         if words == m.group("value").split():
-            out.append(line)   # no switch on it: kept byte for byte
+            out.append(line)
         else:
             out.append(m.group("prefix") + " ".join(words) + m.group("suffix") + line[len(body):])
     if mode == "apply":
