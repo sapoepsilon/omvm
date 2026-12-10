@@ -17,12 +17,12 @@ tree or running omarchy-hw-match-device-tree. OmvmEnv pins a supported board
 that is not J314c (DEFAULT_BOARD) unless a test asks for another, so need_hw
 passes and the apple-services gate stays closed by default.
 
-The KVM switches every guest start checks (/sys/module/kvm/parameters
-emulate_nisv_ldst and apple_pauth) are redirected: OMVM_SYS_KVM_PARAMS is a
-directory in the test tree with both reading Y (OmvmEnv.set_kvm changes or
-removes one), OMVM_PROC_CMDLINE a fake running command line, and
-OMVM_LIMINE_DROPIN the Limine drop-in `omvm kvm-params` writes (limine-update
-is a stub that logs, and fails while OmvmEnv.limine_fails exists). The packaged
+The KVM capabilities every guest start checks (KVM_CHECK_EXTENSION on
+/dev/kvm for KVM_CAP_ARM_NISV_LDST and KVM_CAP_ARM_APPLE_PAUTH) are redirected:
+OMVM_KVM_CAPS is a file in the test tree with both offered (OmvmEnv.set_kvm
+changes one), and OMVM_LIMINE_DROPIN the Limine drop-in an old omvm wrote and
+`omvm kvm-params undo` cleans (limine-update is a stub that logs, and fails
+while OmvmEnv.limine_fails exists). The packaged
 QEMU path (OMVM_PKG_QEMU) points at a file that does not exist, so a host with
 qemu-vmapple installed answers like one without. Not every host fact is redirected. `omvm doctor` reads
 /proc/device-tree and /sys/class/power_supply itself, and doctor and setup
@@ -214,15 +214,14 @@ def omvm_wrapper(base: Path, prelude: str = BOARD_OVERRIDE) -> Path:
     return path
 
 
-KVM_SWITCHES = ("emulate_nisv_ldst", "apple_pauth")
+KVM_CAPS = ("nisv_ldst", "apple_pauth")
 
 
-def fake_kvm_params(path: Path, value: str = "Y") -> Path:
-    """A /sys/module/kvm/parameters stand-in with both macOS-guest switches
-    reading VALUE, for OMVM_SYS_KVM_PARAMS."""
-    path.mkdir(parents=True, exist_ok=True)
-    for name in KVM_SWITCHES:
-        (path / name).write_text(value + "\n")
+def fake_kvm_caps(path: Path, offered: bool = True) -> Path:
+    """A stand-in for share/kvm-caps.py's answer, for OMVM_KVM_CAPS: both
+    macOS-guest KVM capabilities offered (or neither)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{name} {int(offered)}\n" for name in KVM_CAPS))
     return path
 
 
@@ -315,9 +314,7 @@ class OmvmEnv:
         self.icd.parent.mkdir(parents=True)
         self.icd.write_text("{}\n")
 
-        self.kvm_params = fake_kvm_params(base / "sys-kvm-params")
-        self.proc_cmdline = base / "proc-cmdline"
-        self.proc_cmdline.write_text("root=UUID=0 rw kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1\n")
+        self.kvm_caps = fake_kvm_caps(base / "kvm-caps")
         self.limine_dropin = base / "etc" / "limine-entry-tool.d" / "omvm-kvm.conf"
 
         self.dt = base / "dt-compatible"
@@ -477,8 +474,7 @@ class OmvmEnv:
             "TMPDIR": str(self.tmp),
             "OMVM_DISPLAY_FOLLOW": "0",
             "OMVM_TEST_DT_COMPAT": str(self.dt),
-            "OMVM_SYS_KVM_PARAMS": str(self.kvm_params),
-            "OMVM_PROC_CMDLINE": str(self.proc_cmdline),
+            "OMVM_KVM_CAPS": str(self.kvm_caps),
             "OMVM_LIMINE_DROPIN": str(self.limine_dropin),
         }
         env.update(extra)
@@ -488,14 +484,15 @@ class OmvmEnv:
         return subprocess.run([str(self.omvm), *args], env=self.env(**env_extra),
                               capture_output=True, text=True, timeout=120)
 
-    def set_kvm(self, name, value):
-        """The running kernel's kvm.NAME as sysfs shows it ("Y", "N"); None: the
-        kernel has no such parameter."""
-        f = self.kvm_params / name
-        if value is None:
-            f.unlink(missing_ok=True)
-        else:
-            f.write_text(value + "\n")
+    def set_kvm(self, name, offered):
+        """Whether the running kernel offers capability NAME (nisv_ldst,
+        apple_pauth); None: the capability probe itself fails."""
+        if offered is None:
+            self.kvm_caps.unlink(missing_ok=True)
+            return
+        caps = dict(line.split() for line in self.kvm_caps.read_text().splitlines())
+        caps[name] = "1" if offered else "0"
+        self.kvm_caps.write_text("".join(f"{k} {v}\n" for k, v in caps.items()))
 
     def set_cfg(self, text):
         p = self.config / "omvm" / "gui.env"

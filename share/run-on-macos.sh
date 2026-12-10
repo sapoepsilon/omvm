@@ -103,8 +103,8 @@ diskutil unmount VMXFER >/dev/null 2>&1 || true
 
 echo
 echo "ALL DONE. Rebooting back into Omarchy in 30 seconds (Ctrl-C to stay in macOS)."
-echo "In the Limine menu pick the kernel with the macOS-guest KVM patches ('linux-aurora-vmapple'; stock"
-echo "'linux-aurora' lacks them, and it is the default unless BOOT_ORDER was changed: README 'Kernel'),"
+echo "In the Limine menu pick the kernel with the macOS-guest KVM capabilities (a linux-aurora 7.3"
+echo "with KVM_CAP_ARM_NISV_LDST and KVM_CAP_ARM_APPLE_PAUTH; stock linux-aurora lacks them: README 'Kernel'),"
 echo "then run: omvm ingest && omvm setup --xcode"
 sleep 30
 sudo shutdown -r now

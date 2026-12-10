@@ -7,8 +7,8 @@
 #   omvm helpers status NAME | check | install-hook  Linux Apple Account helper readiness;
 #                               check: the UID1 module pin against the running kernel
 #   omvm doctor                 check this host
-#   omvm kvm-params [status|apply|undo]  the kernel command line switches the macOS
-#                               guest needs (kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1)
+#   omvm kvm-params [status|undo]  the macOS-guest KVM capabilities this kernel offers;
+#                               undo: remove an old omvm's kvm.* switches from Limine
 #   omvm prepare                per-user setup without a guest: SSH key, harness, gui.env
 #   omvm qemu build             build the vmapple QEMU fork
 #   omvm macos-step             stage the one-time macOS script on the ESP
@@ -339,59 +339,52 @@ headless_env() {
     fi
 }
 
-KVM_PARAMS_DIR="${OMVM_SYS_KVM_PARAMS:-/sys/module/kvm/parameters}"
-KVM_SWITCHES=(emulate_nisv_ldst apple_pauth)
+KVM_CAPS_FILE="${OMVM_KVM_CAPS:-}"
+KVM_CAPS=(nisv_ldst apple_pauth)
 LIMINE_DROPIN="${OMVM_LIMINE_DROPIN:-/etc/limine-entry-tool.d/omvm-kvm.conf}"
-kvm_param() {
-    local f="$KVM_PARAMS_DIR/$1" v
-    [ -e "$f" ] || { echo missing; return 0; }
-    v="$(cat "$f" 2>/dev/null || true)"; echo "${v:-unreadable}"
+KVM_CAPS_READ=""
+kvm_caps_read() {
+    [ -z "$KVM_CAPS_READ" ] || return 0
+    if [ -n "$KVM_CAPS_FILE" ]; then
+        KVM_CAPS_READ="$(cat -- "$KVM_CAPS_FILE" 2>/dev/null || echo unreadable)"
+    else
+        KVM_CAPS_READ="$(python3 -I "$SHARE/kvm-caps.py" 2>&1)" || KVM_CAPS_READ="unreadable ${KVM_CAPS_READ#kvm-caps.py: }"
+    fi
 }
-kvm_on() { case "$1" in Y|y|1) return 0 ;; *) return 1 ;; esac; }
-pauth_predates_switch() {
-    [ "$(kvm_param apple_pauth)" = missing ] && [ "$(kvm_param emulate_nisv_ldst)" != missing ]
+kvm_cap() {
+    local name value
+    kvm_caps_read
+    case "$KVM_CAPS_READ" in unreadable*) echo unreadable; return 0 ;; esac
+    while read -r name value; do
+        [ "$name" = "$1" ] && { echo "$value"; return 0; }
+    done <<<"$KVM_CAPS_READ"
+    echo 0
 }
-kvm_ok_line() {
-    if [ "$1" = apple_pauth ] && pauth_predates_switch; then
-        warn "kvm.apple_pauth: not in this kernel ($(uname -r)), which predates the switch: its Apple PAuth handling is always on, nothing to set"
-    else ok "kvm.$1: Y"; fi
-}
-cmdline_enables() {
-    local c w k v want="${1//-/_}" st="" words=()
-    c="$(cat "${OMVM_PROC_CMDLINE:-/proc/cmdline}" 2>/dev/null || true)"
-    read -ra words <<<"$c" || true
-    for w in "${words[@]}"; do
-        k="${w%%=*}"; k="${k//-/_}"
-        [ "$k" = "$want" ] || continue
-        if [[ $w == *=* ]]; then v="${w#*=}"; else v=""; fi
-        case "$v" in ""|[yYtT1]*|[oO][nN]) st=on ;; *) st=off ;; esac
-    done
-    [ "$st" = on ]
+kvm_cap_name() {
+    case "$1" in
+    nisv_ldst) echo "KVM_CAP_ARM_NISV_LDST (252)" ;;
+    apple_pauth) echo "KVM_CAP_ARM_APPLE_PAUTH (253)" ;;
+    esac
 }
 kvm_problem() {
-    local p="$1" v; v="$(kvm_param "$1")"
-    kvm_on "$v" && return 0
-    [ "$p" = apple_pauth ] && pauth_predates_switch && return 0
-    case "$p/$v" in
-    emulate_nisv_ldst/missing)
-        echo "macOS-guest KVM patches missing from the running kernel ($(uname -r)): boot a linux-aurora built from sapoepsilon/linux-aurora branch vmapple/kvm-macos-guest (keep linux-aurora-vmapple installed until then); see README \"Kernel\"" ;;
-    apple_pauth/missing)
-        echo "kvm.apple_pauth missing: the running kernel ($(uname -r)) lacks the Apple PAuth KVM patch; boot a kernel built as in README \"Kernel\"" ;;
-    emulate_nisv_ldst/*)
-        echo "kvm.emulate_nisv_ldst is $v (off): 'omvm kvm-params apply' adds kvm.emulate_nisv_ldst=1 to the kernel command line (from the next boot); for this boot: echo Y | sudo tee $KVM_PARAMS_DIR/emulate_nisv_ldst" ;;
+    local v; v="$(kvm_cap "$1")"
+    [ "$v" = 1 ] && return 0
+    case "$1/$v" in
+    */unreadable)
+        echo "cannot ask /dev/kvm which macOS-guest capabilities the kernel has (${KVM_CAPS_READ#unreadable }): check access to /dev/kvm" ;;
+    nisv_ldst/*)
+        echo "the running kernel ($(uname -r)) lacks $(kvm_cap_name nisv_ldst): boot a linux-aurora with the macOS-guest KVM support; see README \"Kernel\"" ;;
     apple_pauth/*)
-        if cmdline_enables kvm.apple_pauth; then
-            echo "kvm.apple_pauth is on in the kernel command line but the kernel refused it (reads $v): see why with: sudo dmesg | grep -i pauth"
-        else
-            echo "kvm.apple_pauth is $v (off): 'omvm kvm-params apply' adds kvm.apple_pauth=1 to the kernel command line, then reboot (it is read at boot only)"
-        fi ;;
+        echo "the running kernel ($(uname -r)) does not offer $(kvm_cap_name apple_pauth): it lacks the Apple PAuth KVM support, or this host can't use it (M1/M2 only, KVM in VHE mode, not nested); see README \"Kernel\"" ;;
     esac
     return 1
 }
-need_kvm_switches() {
+kvm_ok_line() { ok "$(kvm_cap_name "$1"): offered by the running kernel"; }
+need_kvm_caps() {
     local p msg
-    for p in "${KVM_SWITCHES[@]}"; do
-        msg="$(kvm_problem "$p")" || die "$msg (omvm kvm-params)"
+    kvm_caps_read
+    for p in "${KVM_CAPS[@]}"; do
+        msg="$(kvm_problem "$p")" || die "$msg"
     done
 }
 as_root_for() {
@@ -399,55 +392,57 @@ as_root_for() {
     while [ ! -d "$d" ] && [ "$d" != / ]; do d="$(dirname -- "$d")"; done
     if [ -w "$d" ]; then "$@"; else sudo "$@"; fi
 }
+LEGACY_KVM_WORD='kvm[._-](emulate[_-]nisv[_-]ldst|apple[_-]pauth)(=[^[:space:]"'"'"']*)?'
+legacy_kvm_dropin() { [ -e "$LIMINE_DROPIN" ] && grep -Eqs "$LEGACY_KVM_WORD" "$LIMINE_DROPIN"; }
 KVM_PENDING="$DATA/kvm-params.pending"
 cmd_kvm_params() {
-    local verb="${1:-status}" p v cur="" new rc=0 again=0
+    local verb="${1:-status}" p v rc=0 new
     case "$verb" in
     status)
-        for p in "${KVM_SWITCHES[@]}"; do
+        kvm_caps_read
+        for p in "${KVM_CAPS[@]}"; do
             if v="$(kvm_problem "$p")"; then kvm_ok_line "$p"; else bad "$v"; rc=1; fi
         done
-        if grep -qs 'kvm\.' "$LIMINE_DROPIN"; then ok "Limine drop-in: $LIMINE_DROPIN"
-        else warn "no Limine drop-in yet ($LIMINE_DROPIN): omvm kvm-params apply"; fi
+        ok "no kernel command line switches needed: QEMU's vmapple machine enables both capabilities per VM"
+        if legacy_kvm_dropin; then
+            warn "$LIMINE_DROPIN still adds the old kvm.emulate_nisv_ldst/kvm.apple_pauth switches, which kernels with the capabilities don't have: omvm kvm-params undo"
+        fi
         if [ -e "$KVM_PENDING" ]; then
-            bad "the last limine-update failed: the boot entries may not match $LIMINE_DROPIN (run omvm kvm-params $(cat "$KVM_PENDING" 2>/dev/null || echo apply) again)"
+            bad "the last limine-update failed: the boot entries may not match $LIMINE_DROPIN (run omvm kvm-params undo again)"
             rc=1
         fi
         return "$rc" ;;
     apply|undo) ;;
-    *) die "usage: omvm kvm-params [status|apply|undo]" ;;
+    *) die "usage: omvm kvm-params [status|undo]" ;;
     esac
-    command -v limine-update >/dev/null || die "no limine-update: this host doesn't boot through Limine; put kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1 on its kernel command line yourself"
-    [ ! -e "$KVM_PENDING" ] || again=1
-    [ ! -e "$LIMINE_DROPIN" ] || cur="$(cat -- "$LIMINE_DROPIN")" || die "cannot read $LIMINE_DROPIN"
-    if [ ! -e "$LIMINE_DROPIN" ] && [ "$verb" = undo ]; then
-        [ "$again" = 1 ] || { ok "nothing to undo: no $LIMINE_DROPIN"; return 0; }
-        warn "no $LIMINE_DROPIN, but the last limine-update failed: running it again"
-    else
-        new="$(printf '%s' "$cur" | python3 -I "$SHARE/kvm-cmdline.py" "$verb")" || rc=$?
-        [ "$rc" = 0 ] || [ "$rc" = 3 ] || die "could not edit $LIMINE_DROPIN"
-        if [ "$rc" != 3 ] && [ "$new" = "$cur" ]; then
-            local has; has="$([ "$verb" = apply ] && echo has || echo lacks)"
-            [ "$again" = 1 ] || { ok "$LIMINE_DROPIN already $has both switches"; return 0; }
-            warn "$LIMINE_DROPIN already $has both switches, but the last limine-update failed: running it again"
+    if ! legacy_kvm_dropin && [ ! -e "$KVM_PENDING" ]; then
+        ok "nothing to do: no old kvm switches in $LIMINE_DROPIN (QEMU enables the KVM capabilities per VM)"
+        return 0
+    fi
+    command -v limine-update >/dev/null || die "no limine-update: remove kvm.emulate_nisv_ldst and kvm.apple_pauth from $LIMINE_DROPIN yourself"
+    if legacy_kvm_dropin; then
+        mkdir -p -- "$(dirname -- "$KVM_PENDING")" && printf 'undo\n' > "$KVM_PENDING" ||
+            die "cannot write $KVM_PENDING"
+        new="$(sed -E -e "s/[[:space:]]*$LEGACY_KVM_WORD//g" \
+            -e '/^[[:space:]]*KERNEL_CMDLINE\[("?)default\1\][[:space:]]*\+?=[[:space:]]*(""|'"''"')[[:space:]]*(#.*)?$/d' \
+            -e 's/^([[:space:]]*KERNEL_CMDLINE\[("?)default\2\][[:space:]]*\+?=[[:space:]]*["'"'"'])[[:space:]]+/\1/' \
+            -- "$LIMINE_DROPIN")" || die "cannot read $LIMINE_DROPIN"
+        if ! grep -Evq '^[[:space:]]*(#.*)?$' <<<"$new"; then
+            as_root_for "$LIMINE_DROPIN" rm -f -- "$LIMINE_DROPIN"
+            ok "removed $LIMINE_DROPIN"
         else
-            mkdir -p -- "$(dirname -- "$KVM_PENDING")" && printf '%s\n' "$verb" > "$KVM_PENDING" ||
-                die "cannot write $KVM_PENDING"
-            if [ "$rc" = 3 ]; then
-                as_root_for "$LIMINE_DROPIN" rm -f -- "$LIMINE_DROPIN"
-                ok "removed $LIMINE_DROPIN"
-            else
-                local tmp; mktemp_var tmp
-                printf '%s\n' "$new" > "$tmp"
-                as_root_for "$LIMINE_DROPIN" install -D -m 644 -- "$tmp" "$LIMINE_DROPIN"
-                ok "$([ "$verb" = apply ] && echo "kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1 in" || echo "both switches taken out of") $LIMINE_DROPIN"
-            fi
+            local tmp; mktemp_var tmp
+            printf '%s\n' "$new" > "$tmp"
+            as_root_for "$LIMINE_DROPIN" install -D -m 644 -- "$tmp" "$LIMINE_DROPIN"
+            ok "took kvm.emulate_nisv_ldst and kvm.apple_pauth out of $LIMINE_DROPIN"
         fi
+    else
+        warn "the last limine-update failed: running it again"
     fi
     as_root_for "$LIMINE_DROPIN" limine-update >/dev/null ||
-        die "limine-update failed: the boot entries still have the old command line (fix it, then run omvm kvm-params $verb again)"
+        die "limine-update failed: the boot entries still have the old command line (fix it, then run omvm kvm-params undo again)"
     rm -f -- "$KVM_PENDING"
-    ok "Limine entries regenerated: reboot for the change to take effect (kvm.apple_pauth is read at boot only)"
+    ok "Limine entries regenerated: the old switches are gone from the next boot"
 }
 
 HELPERS_BIN=/usr/local/libexec/omvm-apple-helpers
@@ -544,12 +539,13 @@ cmd_doctor() {
     else warn "linux-aurora not installed (non-Omarchy hosts: build the kernel yourself)"; fi
     [ "$(getconf PAGESIZE)" = 16384 ] && ok "16K pages" || { bad "need a 16K-page kernel"; fails=1; }
     { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } && ok "/dev/kvm accessible" || { bad "no /dev/kvm access"; fails=1; }
-    if [ -e "$KVM_PARAMS_DIR/emulate_nisv_ldst" ]; then ok "running macOS-guest KVM kernel ($(uname -r))"; fi
     local p msg
-    for p in "${KVM_SWITCHES[@]}"; do
+    kvm_caps_read
+    for p in "${KVM_CAPS[@]}"; do
         if msg="$(kvm_problem "$p")"; then kvm_ok_line "$p"
         else bad "$msg"; fails=1; fi
     done
+    if legacy_kvm_dropin; then warn "$LIMINE_DROPIN still adds the old kvm.* switches: omvm kvm-params undo"; fi
     local q="$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64"
     if [ -x "$q" ]; then ok "QEMU fork built"
     elif [ -x "$PKG_QEMU" ]; then ok "QEMU fork packaged ($PKG_QEMU; omvm virt and gui)"
@@ -729,7 +725,7 @@ cmd_setup() {
     test -d "$src" || die "no restored bundle: run 'omvm ingest' first"
     v2_setup_env "$src" "$setup_tier"
     guest_size; export CPUS="$G_CPUS" RAM="$G_RAM"
-    need_kvm_switches
+    need_kvm_caps
     if [ -z "$GUEST_USER" ] && test -d "$v0"; then
         GUEST_USER="$LEGACY_GUEST_USER"
         cfg_save OMVM_GUEST_USER "$GUEST_USER"
@@ -795,7 +791,7 @@ cmd_run() {
     upstream >&2; guest_env; headless_env
     local img=""; [ "${1:-}" != -- ] && { img="$1"; shift; }; [ "${1:-}" = -- ] && shift
     [ $# -gt 0 ] || die "usage: omvm run [IMAGE] -- COMMAND"
-    need_kvm_switches
+    need_kvm_caps
     img="$(resolve_image "$img")"
     v2_setup_env "$img" >&2
     guest_size >&2
@@ -809,7 +805,7 @@ cmd_start() {
     upstream; guest_env; headless_env
     local name="${1:?usage: omvm start NAME [IMAGE]}" img; need_name "$name"; img="$(resolve_image "${2:-}")"
     need_guest_user
-    need_kvm_switches
+    need_kvm_caps
     v2_setup_env "$img"
     guest_size
     local port; port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
@@ -835,7 +831,7 @@ cmd_stop() {
 }
 
 need_start_board() {
-    need_kvm_switches
+    need_kvm_caps
     local sxml; sxml="$("${VIRSH[@]}" dumpxml --inactive "$1" 2>/dev/null || true)"
     if grep -q 'identity=on' <<<"$sxml" || [ -e "$IMAGES/vms/$1/apple_services" ]; then
         need_apple_services_board "$1"
@@ -879,7 +875,7 @@ cmd_power() {
 cmd_gui() {
     upstream
     local name="${1:?usage: omvm gui NAME [IMAGE]}" img v2=0 tier; need_name "$name"; img="$(resolve_image "${2:-}")"
-    need_kvm_switches
+    need_kvm_caps
     tier="$(omvm_tier)" || exit 1
     [ "$tier" = basic ] || warn "omvm gui runs the basic tier only (OMVM_TIER=$tier is ignored here; Apple services: omvm virt NAME --tier apple-services)"
     is_v2_bundle "$img" && v2=1
@@ -1756,7 +1752,7 @@ cmd_tier() {
     case "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" in
     running|paused) was=1 ;;
     esac
-    [ "$was" = 0 ] || need_kvm_switches
+    [ "$was" = 0 ] || need_kvm_caps
     if [ "$was" = 1 ]; then
         [ "$("${VIRSH[@]}" domstate "$n" 2>/dev/null)" != paused ] || "${VIRSH[@]}" resume "$n" >/dev/null
         vm_try_shutdown "$n" || die "$n is still running after 4 min: tier left unchanged (shut macOS down, then retry)"

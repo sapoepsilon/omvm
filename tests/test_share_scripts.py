@@ -145,222 +145,26 @@ class RunOnMacosKernelHintTests(unittest.TestCase):
     def test_hint_names_the_patched_kernel_the_readme_documents(self):
         script = (SHARE / "run-on-macos.sh").read_text()
         tail = script[script.index("ALL DONE."):]
-        self.assertIn("linux-aurora-vmapple", tail)
+        self.assertIn("KVM_CAP_ARM_NISV_LDST and KVM_CAP_ARM_APPLE_PAUTH", tail)
+        self.assertNotIn("linux-aurora-vmapple", tail)
         self.assertIn("omvm ingest && omvm setup --xcode", tail)
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("pick `linux-aurora-vmapple` in Limine", readme.replace("\n", " "))
+        self.assertIn("`KVM_CAP_ARM_NISV_LDST` (252)", readme)
 
 
 
-class ReadmeKernelRecipeTests(unittest.TestCase):
-    """README "Kernel", its sh blocks run as written in a temp HOME: the build
-    runs only in a fresh clone at the pin, of the known release, when every
-    substitution matched (an unmatched source line would build an unpatched
-    kernel under the vmapple name); pacman gets only the package just built;
-    the m1n1 pin backs up once and adds one block; and the docs match what
-    omvm checks."""
 
-    PKGBUILD = textwrap.dedent("""\
-        # Based on the asahi-alarm linux-asahi package by Jos Dehaes and Matthias Kurz.
-        _aurorarel=16
-        pkgbase=linux-aurora
-        pkgname=("$pkgbase" "$pkgbase-headers")
-        source=("linux::git+https://github.com/omacom/linux-aurora.git#commit=${_commit}")
-        package_linux() {
-          provides=(WIREGUARD-MODULE linux-asahi=${pkgver})
-          conflicts=(linux-asahi)
-          install -m755 x \\
-            "$pkgdir/usr/lib/linux-aurora/extract-mesa-calibration"
-        }
-        package_linux-headers() {
-          provides=(linux-asahi-headers=${pkgver})
-          conflicts=(linux-asahi-headers)
-        }
-        """)
-
-    PKG = "linux-aurora-vmapple-7.2.11.aurora16vmapple-1-aarch64.pkg.tar.zst"
-
-    def block(self, first_line):
-        """The README sh block that starts with first_line, run as written."""
-        readme = (ROOT / "README.md").read_text()
-        start = readme.index(first_line)
-        return readme[start:readme.index("\n```", start)] + "\n"
-
-    def stub_bin(self, base, makepkg_rc=0):
-        """makepkg -s leaves the package, its .sig, a -debug package and BUILT
-        (and exits makepkg_rc); --packagelist names both packages as makepkg
-        does. sudo appends its command to INSTALLED. A non-GNU sed gets -i ''."""
-        b = base / "bin"
-        stubs = {
-            "makepkg": textwrap.dedent(f"""\
-                if [ "$1" = --packagelist ]; then
-                  echo "$PWD/{self.PKG}"; echo "$PWD/{self.PKG.replace('vmapple-7', 'vmapple-debug-7')}"; exit 0
-                fi
-                touch "$TESTROOT/BUILT" "{self.PKG}" "{self.PKG}.sig" "{self.PKG.replace('vmapple-7', 'vmapple-debug-7')}"
-                exit {makepkg_rc}"""),
-            "sudo": 'echo "$*" >> "$TESTROOT/INSTALLED"',
-        }
-        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
-            stubs["sed"] = 'if [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"'
-        for name, body in stubs.items():
-            write_executable(b / name, f"#!/bin/sh\n{body}\n")
-        return b
-
-    def upstream(self, base, pkgbuild, pin=True):
-        """A synthetic omarchy-pkgs: one commit with the PKGBUILD, tagged with
-        the recipe's pin when pin is set (the README's clone URL is redirected
-        here)."""
-        repo = base / "upstream" / "omarchy-pkgs"
-        (repo / "pkgbuilds" / "linux-aurora").mkdir(parents=True)
-        (repo / "pkgbuilds" / "linux-aurora" / "PKGBUILD").write_text(pkgbuild)
-        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run(git[:3] + ["init", "-q"], check=True)
-        subprocess.run(git + ["add", "-A"], check=True)
-        subprocess.run(git + ["commit", "-qm", "synthetic"], check=True)
-        if pin:
-            subprocess.run(git + ["tag", "0d01c62212"], check=True)
-
-    def run_recipe(self, pkgbuild=None, runs=1, makepkg_rc=0, pin=True, setup=None):
-        """Run README's whole build block (clone to boot check) in a temp HOME
-        with makepkg and sudo stubbed. pkgbuild=None leaves the upstream
-        unreachable. Returns the last result, whether makepkg built, the
-        clone's PKGBUILD and the sudo log."""
-        if shutil.which("git") is None:
-            self.skipTest("needs git")
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            home = base / "home"
-            home.mkdir()
-            if pkgbuild is not None:
-                self.upstream(base, pkgbuild, pin)
-            if setup:
-                setup(home)
-            env = dict(PATH=f"{self.stub_bin(base, makepkg_rc)}:/usr/bin:/bin", HOME=str(home),
-                       TESTROOT=str(base), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{base}/upstream/.insteadOf",
-                       GIT_CONFIG_VALUE_0="https://github.com/omacom/")
-            script = self.block("git clone https://github.com/omacom/omarchy-pkgs")
-            for _ in range(runs):
-                r = subprocess.run(["bash", "-c", script], cwd=home, env=env,
-                                   capture_output=True, text=True, timeout=60)
-            tree = home / "omarchy-pkgs-vmapple" / "pkgbuilds" / "linux-aurora" / "PKGBUILD"
-            installed = (base / "INSTALLED").read_text() if (base / "INSTALLED").exists() else ""
-            return r, (base / "BUILT").exists(), tree.read_text() if tree.exists() else "", installed
-
-    def test_matching_pkgbuild_builds_and_installs_only_the_built_package(self):
-        r, built, out, installed = self.run_recipe(self.PKGBUILD)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(built, r.stderr)
-        self.assertIn("sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963", out)
-        self.assertIn("pkgbase=linux-aurora-vmapple\n", out)
-        lines = installed.splitlines()
-        self.assertEqual(len(lines), 2, installed)
-        self.assertRegex(lines[0], r"^pacman -U /\S+/omarchy-pkgs-vmapple/pkgbuilds/linux-aurora/"
-                         + self.PKG.replace(".", r"\.") + "$")
-        self.assertEqual(lines[1], "omarchy-apple-silicon-boot-check")
-
-    def test_failed_build_installs_nothing(self):
-        r, built, _, installed = self.run_recipe(self.PKGBUILD, makepkg_rc=1)
-        self.assertTrue(built, r.stderr)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(installed, "", "pacman -U ran after makepkg failed")
-
-    def stale_tree(self, home, dirname):
-        """A tree from an earlier or other recipe: edited PKGBUILD, old package."""
-        d = home / dirname / "pkgbuilds" / "linux-aurora"
-        d.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(home / dirname)], check=True)
-        (d / "PKGBUILD").write_text(self.PKGBUILD.replace("_aurorarel=16", "_aurorarel=16vmapple")
-                                    .replace("pkgbase=linux-aurora\n", "pkgbase=linux-aurora-vmapple\n"))
-        (d / self.PKG.replace("7.2.11", "7.2.10")).write_text("old")
-
-    def test_failed_clone_or_checkout_builds_and_installs_nothing(self):
-        for label, kw in (
-                ("upstream unreachable", dict(pkgbuild=None)),
-                ("upstream unreachable, earlier tree left",
-                 dict(pkgbuild=None, setup=lambda h: self.stale_tree(h, "omarchy-pkgs-vmapple"))),
-                ("upstream unreachable, other omarchy-pkgs clone",
-                 dict(pkgbuild=None, setup=lambda h: self.stale_tree(h, "omarchy-pkgs"))),
-                ("pinned commit missing", dict(pkgbuild=self.PKGBUILD, pin=False)),
-                ("earlier tree left, upstream fine",
-                 dict(pkgbuild=self.PKGBUILD, setup=lambda h: self.stale_tree(h, "omarchy-pkgs-vmapple")))):
-            with self.subTest(label):
-                r, built, _, installed = self.run_recipe(**kw)
-                self.assertNotEqual(r.returncode, 0)
-                self.assertFalse(built, f"{label}: makepkg ran")
-                self.assertEqual(installed, "", f"{label}: something was installed")
-
-    def test_rerun_refuses_the_old_tree_and_leaves_it_alone(self):
-        r, built, out, installed = self.run_recipe(self.PKGBUILD, runs=2)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("already exists", r.stderr)
-        self.assertIn("_aurorarel=16vmapple\n", out)
-        self.assertNotIn("vmapplevmapple", out)
-        self.assertEqual(len(installed.splitlines()), 2, "the second run installed again")
-
-    def test_pin_comes_before_the_install(self):
-        readme = (ROOT / "README.md").read_text()
-        self.assertLess(readme.index(self.block("f=/etc/default/update-m1n1\n")),
-                        readme.index(self.block("git clone https://github.com/omacom/omarchy-pkgs")))
-
-    def test_changed_pkgbuild_stops_before_makepkg(self):
-        for label, old, new in (
-                ("source line", "omacom/linux-aurora.git#commit=${_commit}", "omacom/linux-aurora.git#tag=v1"),
-                ("pkgbase", "pkgbase=linux-aurora\n", "pkgbase='linux-aurora'\n"),
-                ("conflicts", "  conflicts=(linux-asahi)\n", "  conflicts=(linux-asahi linux-foo)\n"),
-                ("provides", "linux-asahi=${pkgver})", "linux-asahi=${pkgver} foo)"),
-                ("mesa path", "\"$pkgdir/usr/lib/linux-aurora/extract", "\"${pkgdir}/usr/lib/linux-aurora/extract"),
-                ("pkgname", 'pkgname=("$pkgbase" "$pkgbase-headers")', 'pkgname=("$pkgbase" "${pkgbase}-headers")'),
-                ("another release", "_aurorarel=16\n", "_aurorarel=17\n"),
-                ("already renamed", "_aurorarel=16\n", "_aurorarel=16vmapple\n")):
-            with self.subTest(changed=label):
-                r, built, _, installed = self.run_recipe(self.PKGBUILD.replace(old, new))
-                self.assertFalse(built, f"{label}: makepkg ran on a PKGBUILD the sed did not fully edit")
-                self.assertEqual(installed, "", f"{label}: pacman -U ran on a PKGBUILD the sed did not fully edit")
-
-    def run_pin(self, original="ORIG=1\n", backup=None, runs=1):
-        """README's m1n1 pin block run against a temp copy of
-        /etc/default/update-m1n1 (sudo just runs the command)."""
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            write_executable(base / "bin" / "sudo", '#!/bin/sh\nexec "$@"\n')
-            f = base / "update-m1n1"
-            if original is not None:
-                f.write_text(original)
-            if backup is not None:
-                (base / "update-m1n1.pre-omvm").write_text(backup)
-            script = self.block("f=/etc/default/update-m1n1\n")
-            self.assertEqual(script.count("/etc/default/update-m1n1"), 1)
-            script = script.replace("/etc/default/update-m1n1", str(f))
-            for _ in range(runs):
-                r = subprocess.run(["bash", "-c", script], env={"PATH": f"{base / 'bin'}:/usr/bin:/bin"},
-                                   capture_output=True, text=True, timeout=30)
-            bak = base / "update-m1n1.pre-omvm"
-            return r, f.read_text() if f.exists() else None, bak.read_text() if bak.exists() else None
-
-    def test_pin_block_backs_up_once_and_adds_one_block(self):
-        r, conf, bak = self.run_pin(runs=2)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(bak, "ORIG=1\n")
-        self.assertTrue(conf.startswith("ORIG=1\n"))
-        self.assertEqual(conf.count("# omvm:"), 1)
-        self.assertEqual(conf.count("DTBS="), 1)
-
-    def test_pin_block_stops_without_a_fresh_backup(self):
-        r, conf, bak = self.run_pin(backup="OLDER=1\n")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual((conf, bak), ("ORIG=1\n", "OLDER=1\n"))
-        r, conf, bak = self.run_pin(original=None)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual((conf, bak), (None, None))
-
+class ReadmeKernelTests(unittest.TestCase):
     def test_docs_match_the_kvm_checks(self):
         readme = (ROOT / "README.md").read_text().replace("\n", " ")
-        self.assertIn("predates the `kvm.apple_pauth` switch", readme)
+        self.assertIn("`KVM_CAP_ARM_NISV_LDST` (252)", readme)
+        self.assertIn("`KVM_CAP_ARM_APPLE_PAUTH` (253)", readme)
+        self.assertIn("Nothing goes on the kernel command line", readme)
+        self.assertIn("`omvm kvm-params undo`", readme)
+        self.assertNotIn("omvm kvm-params apply", readme)
         lic = (ROOT / "LICENSING.md").read_text().replace("\n", " ")
-        self.assertNotIn("checks for the NISV one", lic)
-        self.assertIn("checks both switches", lic)
-        self.assertIn("stop here", readme)
+        self.assertIn("asks `/dev/kvm` for both capabilities", lic)
+        self.assertNotIn("kvm.apple_pauth", lic)
 
 
 if __name__ == "__main__":

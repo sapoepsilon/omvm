@@ -726,16 +726,14 @@ class FreshInstallPR3Tests(unittest.TestCase):
             self.assertIn("no guest image yet", r_doc.stdout)
             doc_out = r_doc.stdout + r_doc.stderr
             self.assertTrue(
-                "running macOS-guest KVM kernel (" in doc_out
-                or ("macOS-guest KVM patches missing from the running kernel (" in doc_out
-                    and "boot a linux-aurora built from sapoepsilon/linux-aurora branch vmapple/kvm-macos-guest" in doc_out
-                    and 'see README "Kernel"' in doc_out
-                    and "pacman -Syu" not in doc_out),
+                "KVM_CAP_ARM_NISV_LDST (252): offered by the running kernel" in doc_out
+                or "lacks KVM_CAP_ARM_NISV_LDST (252): boot a linux-aurora" in doc_out
+                or "cannot ask /dev/kvm" in doc_out,
                 doc_out,
             )
+            self.assertNotIn("pacman -Syu", doc_out)
             self.assertEqual(r_doc.returncode, 1 if "✗" in r_doc.stdout else 0, doc_out)
-            if "linux-aurora-" + "vmapple" in doc_out:
-                self.assertIn("keep linux-aurora-vmapple installed until then", doc_out)
+            self.assertNotIn("linux-aurora-" + "vmapple", doc_out)
             self.assertNotIn("omvm " + "kernel", doc_out)
 
             r_kern = subprocess.run(["bash", str(ROOT / "bin" / "omvm"), "kernel"],

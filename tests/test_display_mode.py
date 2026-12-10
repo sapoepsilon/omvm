@@ -334,7 +334,7 @@ class DisplayModeHarness:
             "OMVM_QEMU": str(self.basic_qemu),
             "OMVM_PKG_MESA": str(self.pkg_mesa),
             "OMVM_SYS_ICD": str(self.base / "no-system-icd" / "asahi_icd.aarch64.json"),
-            "OMVM_SYS_KVM_PARAMS": str(hz.fake_kvm_params(self.base / "sys-kvm-params")),
+            "OMVM_KVM_CAPS": str(hz.fake_kvm_caps(self.base / "kvm-caps")),
             "TMPDIR": str(self.tmp),
             "OMVM_TEST_DT_COMPAT": str(self.dt),
         }

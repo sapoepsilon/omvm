@@ -180,18 +180,16 @@ class RunStartDoctorTests(unittest.TestCase):
 
     def test_doctor_kernel_advice(self):
         h = hz.OmvmEnv(self.base)
-        h.set_kvm("emulate_nisv_ldst", None)
+        h.set_kvm("nisv_ldst", False)
         r = h.run("doctor")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("macOS-guest KVM patches missing from the running kernel (", r.stdout)
-        self.assertIn("boot a linux-aurora built from sapoepsilon/linux-aurora branch vmapple/kvm-macos-guest "
-                      "(keep linux-aurora-vmapple installed until then); see README \"Kernel\"", r.stdout)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252): boot a linux-aurora with the macOS-guest KVM support; "
+                      "see README \"Kernel\"", r.stdout)
         self.assertNotIn("pacman -Syu", r.stdout)
-        self.assertNotIn("running macOS-guest KVM kernel", r.stdout)
-        h.set_kvm("emulate_nisv_ldst", "Y")
+        h.set_kvm("nisv_ldst", True)
         r = h.run("doctor")
-        self.assertIn("running macOS-guest KVM kernel", r.stdout)
-        self.assertNotIn("macOS-guest KVM patches missing", r.stdout)
+        self.assertIn("KVM_CAP_ARM_NISV_LDST (252): offered by the running kernel", r.stdout)
+        self.assertNotIn("lacks KVM_CAP_ARM_NISV_LDST", r.stdout)
         self.assertNotIn("pacman -Syu", r.stdout)
 
     def test_doctor_apple_services_tier_checks_the_board(self):

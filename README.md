@@ -98,23 +98,23 @@ Xcode 27.2
   packaged `qemu-vmapple` (`/usr/lib/qemu-vmapple`, the optional dependency of
   omvm's package) has it, while an `omvm qemu build` fleet QEMU lacks it unless
   it carries `patches/graphics/qemu/0004`, and omvm refuses a v2 restore then.
-- **Apple Account sign-in (opt-in alpha tier, `OMVM_TIER=apple-services`,
-  J314c only):** an isolated experimental Linux SEP/FairPlay bridge completed sign-in in the
+- **Apple Account sign-in (opt-in alpha tier, `OMVM_TIER=apple-services`):**
+  an isolated experimental Linux SEP/FairPlay bridge completed sign-in in the
   existing test VM and a newly restored VM with a new identity; opt a VM in with
   `omvm virt NAME --experimental-apple-services`. The bridge is not required for
-  basic VMs and is not part of the default profile. It is only verified on the
-  14-inch MacBook Pro with M1 Max (J314c), and `omvm` refuses it on any other
-  board; see
+  basic VMs and is not part of the default profile. Which Macs may use it is
+  per model, in `share/apple-services-support.json`: the 14-inch MacBook Pro
+  with M1 Max (J314c) is `experimental`, every other model `unsupported`, and
+  `omvm` refuses the tier on an unsupported board; see
   [docs/apple-services.md](docs/apple-services.md) and the [work log](docs/log.md).
 
 ## Requirements
 
-- An Apple Silicon Mac running **Omarchy M** with a `linux-aurora` that carries
-  the two macOS-guest KVM patches (NISV MMIO emulation and Apple PAuth under
-  VHE): they are in `sapoepsilon/linux-aurora` (`vmapple/kvm-macos-guest`) and
-  proposed for Omarchy's own `linux-aurora` ([LICENSING.md](LICENSING.md)).
-  Stock `linux-aurora` doesn't carry them yet, so for now you need the extra
-  kernel described in [Kernel](#kernel). `omvm doctor` checks the running kernel.
+- An Apple Silicon Mac running **Omarchy M** with a `linux-aurora` 7.3 that
+  offers the two macOS-guest KVM capabilities, `KVM_CAP_ARM_NISV_LDST` (NISV
+  MMIO emulation) and `KVM_CAP_ARM_APPLE_PAUTH` (Apple PAuth under VHE); see
+  [Kernel](#kernel) and [LICENSING.md](LICENSING.md). `omvm doctor` checks the
+  running kernel.
 - **macOS still installed** on the same Mac, used once. Only real macOS can
   create the VM: Apple personalises the restore for each VM, and the VM boot ROM
   ships inside macOS. Plan on ~100 GB of free space in macOS, though the space
@@ -132,133 +132,37 @@ Xcode 27.2
 
 ## Kernel
 
-omvm needs a kernel with the two macOS-guest KVM patches. Stock `linux-aurora`
-doesn't have them yet: they're proposed for it, and until they land there you
-need a second, patched kernel next to the stock one. This is temporary; once
-stock `linux-aurora` carries the patches, the extra kernel can go (see
+omvm needs a `linux-aurora` 7.3 with the macOS-guest KVM support: the
+`omacom/linux-aurora` branches `feat/kvm-nisv-emulation` and
+`feat/kvm-apple-pauth` (stacked on it), on `integration/aurora-7.3`. They are
+proposed for Omarchy's own `linux-aurora` and not in a stock release yet.
+
+The kernel offers two per-VM capabilities and QEMU's vmapple machine (the
+packaged `qemu-vmapple`) turns them on for each guest it starts:
+
+- `KVM_CAP_ARM_NISV_LDST` (252): KVM emulates the writeback MMIO loads and
+  stores macOS makes, which trap without an instruction syndrome.
+- `KVM_CAP_ARM_APPLE_PAUTH` (253): KVM switches Apple's pointer-authentication
+  registers for the guest. The host has to be an M1 or M2 with KVM in VHE mode
+  on bare metal; elsewhere the kernel reports the capability as absent.
+
+Nothing goes on the kernel command line, and other VMs are unaffected. QEMU
+stops with an error naming the missing capability when the kernel lacks one,
+and `omvm doctor` and `omvm kvm-params` show what the running kernel offers
+(they ask `/dev/kvm`, through `share/kvm-caps.py`). Every command that starts a
+guest checks the same first and stops with the fix.
+
+The 7.2 side kernel an older omvm built or described (`linux-aurora-vmapple`,
+`sapoepsilon/linux-aurora` `vmapple/kvm-macos-guest`) has no capabilities: the
+current `qemu-vmapple` refuses to start guests on it. An older omvm also kept
+`kvm.emulate_nisv_ldst=1 kvm.apple_pauth=1` in
+`/etc/limine-entry-tool.d/omvm-kvm.conf`; 7.3 kernels have no such switches,
+and `omvm kvm-params undo` takes them out (see
 [Upgrading](#upgrading-from-an-omvm-that-built-its-own-kernel)).
 
-**If an older omvm already built `linux-aurora-vmapple` for you,** keep it
-installed and boot it (pick it in the Limine menu). That's the tested setup.
-`omvm doctor` should then report the macOS-guest KVM kernel. That kernel, like
-the one the recipe below builds, predates the `kvm.apple_pauth` switch (it was
-added later, default off, on a branch not yet public): its Apple PAuth handling
-has no switch and is always on, so `omvm doctor` and `omvm kvm-params` warn
-that the switch is not in this kernel, and guests start. Nothing needs
-rebuilding.
-
-**Otherwise, build it.** `sapoepsilon/linux-aurora` branch
-`vmapple/kvm-macos-guest` is `linux-aurora` 7.2.11.aurora16 (`omacom/linux-aurora`
-`bed544b`) plus the two KVM commits. Build it with Omarchy's PKGBUILD for that
-release, renamed to `linux-aurora-vmapple` so it installs next to the stock
-kernel, the way `omvm kernel build` used to.
-
-First, before anything is installed, keep m1n1's device trees on the stock
-kernel, as the old `omvm kernel install` did: a same-version
-`…aurora16vmapple` sorts above the stock kernel, so `update-m1n1` would
-otherwise take its device trees from the side kernel. Skip this if
-`grep -qs dtb_overlays_kernel_modules /usr/lib/omarchy-mac/boot/dtb-overlays.sh`
-succeeds (omarchy-mac-boot already takes them from `linux-aurora`). The block
-adds nothing when the `omvm:` block is already there, and stops without adding
-it if the backup exists already or can't be made:
-
-```sh
-f=/etc/default/update-m1n1
-if grep -qs '^# omvm:' "$f"; then echo "$f already has the omvm block"
-elif [ -e "$f.pre-omvm" ]; then echo "$f.pre-omvm exists: compare it with $f first" >&2; false
-else sudo cp "$f" "$f.pre-omvm" && sudo tee -a "$f" >/dev/null <<'EOF'
-
-# omvm: m1n1's device trees always come from the newest stock kernel, never
-# linux-aurora-vmapple. Remove this block (and the kernel) to undo.
-_stock_mods="$(/bin/ls -d /lib/modules/*-ARCH | grep -v vmapple | sort -rV | head -1)"
-if [ -n "$_stock_mods" ]; then DTBS="$_stock_mods/dtbs/*.dtb"; fi
-EOF
-fi
-```
-
-Then build and install it. The recipe is one `&&` chain: it builds only in a
-fresh clone checked out at `0d01c62212` (linux-aurora 7.2.11.aurora16), so a
-failed clone or checkout, a leftover `~/omarchy-pkgs-vmapple` (the clone
-refuses it: remove it to start again) or an unexpected PKGBUILD stops it before
-`makepkg`, and `pacman -U` gets the one package file this build made (no
-`.sig`, `-debug` or older package):
-
-```sh
-git clone https://github.com/omacom/omarchy-pkgs ~/omarchy-pkgs-vmapple &&
-  cd ~/omarchy-pkgs-vmapple && git checkout --detach 0d01c62212 &&
-  cd pkgbuilds/linux-aurora && grep -q '^_aurorarel=16$' PKGBUILD &&
-  sed -i -e '/^_aurorarel=.*vmapple$/!s/^_aurorarel=\(.*\)$/_aurorarel=\1vmapple/' \
-  -e 's/^pkgbase=linux-aurora$/pkgbase=linux-aurora-vmapple/' \
-  -e 's|git+https://github.com/omacom/linux-aurora.git#commit=${_commit}|git+https://github.com/sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963|' \
-  -e 's/^  provides=(WIREGUARD-MODULE linux-asahi=${pkgver})$/  provides=(WIREGUARD-MODULE)/' \
-  -e '/^  conflicts=(linux-asahi)$/d' \
-  -e 's|"$pkgdir/usr/lib/linux-aurora/extract-mesa-calibration"|"$pkgdir/usr/lib/$pkgbase/extract-mesa-calibration"|' \
-  -e 's/^pkgname=("$pkgbase" "$pkgbase-headers")$/pkgname=("$pkgbase")/' PKGBUILD &&
-  grep -q 'sapoepsilon/linux-aurora.git#commit=5cff73a46900a12ede1cea4404da899f21846963' PKGBUILD &&
-  grep -q '^pkgbase=linux-aurora-vmapple$' PKGBUILD && grep -q '^_aurorarel=16vmapple$' PKGBUILD &&
-  grep -q '^pkgname=("$pkgbase")$' PKGBUILD && grep -q '^  provides=(WIREGUARD-MODULE)$' PKGBUILD &&
-  ! grep -q -e '^  conflicts=(linux-asahi[) ]' -e '/usr/lib/linux-aurora/extract-mesa' PKGBUILD &&
-  makepkg -s &&
-  pkg="$(makepkg --packagelist | grep '/linux-aurora-vmapple-[0-9][^/]*\.pkg\.tar\.[^/]*$')" &&
-  [ -f "$pkg" ] && sudo pacman -U "$pkg" &&
-  sudo omarchy-apple-silicon-boot-check
-```
-
-Every `sed` substitution must have matched, or this would build an unpatched
-kernel under the vmapple name: the `grep`s after it stop the chain otherwise.
-`makepkg -s` takes 30-60 minutes.
-
-The recipe drops the `-headers` package (as the old `omvm kernel build` did),
-so no out-of-tree module can be built against this kernel: the apple-services tier's `uid1-provider` module
-(`contrib/apple-services`) needs the running kernel's headers and can't be
-built on it. The basic tier needs no module.
-
-`5cff73a469` is the branch head at the time of writing (`git ls-remote
-https://github.com/sapoepsilon/linux-aurora vmapple/kvm-macos-guest` shows the
-current one). Then reboot, pick `linux-aurora-vmapple` in Limine and run
-`omvm doctor`. Caveats: this recipe is not tested on hosts already moved to
-the 7.3 kernel; if `makepkg` or `pacman` stops (a patch, the config check or a
-dependency such as `m1n1`), keep the kernel you have and don't force it. The
-two commits don't apply cleanly to the 7.3 tree, so don't add them to the
-current stock PKGBUILD instead.
-
-To boot it by default, put `linux-aurora-vmapple, ` at the front of
-`BOOT_ORDER` in `/etc/default/limine` (copy the file to
-`/etc/default/limine.pre-omvm` first) and run `sudo limine-update`; the stock
-kernel stays in the menu. `omarchy update` updates only the stock
-`linux-aurora`, which doesn't have the patches yet: run it booted into the
-stock kernel (its boot check expects `linux-aurora`), then check that Limine
-still defaults to `linux-aurora-vmapple` and that `omvm doctor` passes from it.
-
-**Kernel command line.** A patched kernel with both switches keeps both KVM
-behaviours off unless its command line turns them on: `kvm.emulate_nisv_ldst=1`
-and `kvm.apple_pauth=1`. Without `kvm.apple_pauth` QEMU can't set the Apple
-PAuth registers (`KVM_SET_ONE_REG` fails with ENOENT). The kernel the recipe
-above builds (and an older omvm's side kernel) predates `kvm.apple_pauth`: only
-the NISV switch applies there, and its PAuth handling is always on. Add both
-once, then reboot:
-
-```sh
-omvm kvm-params apply   # writes /etc/limine-entry-tool.d/omvm-kvm.conf, runs limine-update (sudo)
-omvm kvm-params         # after the reboot: each switch the kernel has should read Y
-```
-
-`omvm kvm-params` exits 0 when every switch the kernel has reads Y; on a kernel
-that predates `kvm.apple_pauth` it warns that the switch is not in the kernel
-and still exits 0.
-
-The drop-in extends the default command line of every Limine entry (a
-kernel's own `KERNEL_CMDLINE` key would replace its whole line); a kernel
-without the patches ignores both. Rerunning `apply` adds nothing twice and
-turns an existing `=0` into `=1`; `omvm kvm-params undo` takes out exactly
-these two arguments. If `limine-update` fails, rerun the same command once
-it's fixed: omvm remembers the boot entries are behind and runs it again, and
-`omvm kvm-params` (status) exits 1 until then, or while a switch is off or
-missing. `kvm.emulate_nisv_ldst` can also be turned on for the
-current boot (`echo Y | sudo tee /sys/module/kvm/parameters/emulate_nisv_ldst`);
-`kvm.apple_pauth` is read at boot only, and reads `N` when the kernel refused
-it (`sudo dmesg | grep -i pauth` says why). `omvm doctor` checks both, and
-every command that starts a guest stops early with the fix when either is off.
+The apple-services tier's `uid1-provider` module (`contrib/apple-services`) is
+built against the running kernel, so that kernel's headers (or the package
+that builds the module with it) are needed; the basic tier needs no module.
 
 ## Install
 
@@ -313,7 +217,7 @@ a macOS update brings Setup Assistant back.
 
 | Piece | What it is | Where it comes from |
 | --- | --- | --- |
-| `linux-aurora` + KVM patches | Omarchy's kernel with the two macOS-guest KVM patches (Apple PAuth state under VHE, and emulating one MMIO store XNU makes) | `sapoepsilon/linux-aurora` (`vmapple/kvm-macos-guest`), built locally as `linux-aurora-vmapple` ([Kernel](#kernel)); proposed for Omarchy's standard kernel package |
+| `linux-aurora` 7.3 + KVM capabilities | Omarchy's kernel with the two per-VM macOS-guest KVM capabilities (Apple PAuth state under VHE, and emulating the MMIO stores XNU makes) | `omacom/linux-aurora` `feat/kvm-nisv-emulation` and `feat/kvm-apple-pauth` ([Kernel](#kernel)); proposed for Omarchy's standard kernel package |
 | QEMU `vmapple` fork | QEMU's Apple VM machine type, made to work on KVM | `aquarat/qemu-reims-vgpu`, built locally |
 | AVPBooter | The VM boot ROM | Copied from **your** macOS install, never distributed |
 | Restore image (IPSW) | macOS itself | Downloaded from **Apple's CDN** by the macOS-side script |
@@ -350,37 +254,31 @@ a macOS update brings Setup Assistant back.
 
 ## Upgrading from an omvm that built its own kernel
 
-Older omvm versions built a side kernel (`omvm kernel build/install/default`).
-That command is gone, but stock `linux-aurora` doesn't carry the KVM patches
-yet, so **keep `linux-aurora-vmapple` installed**: it's still the kernel that
-runs guests ([Kernel](#kernel)).
+Older omvm versions built a side kernel (`omvm kernel build/install/default`)
+or described one (`linux-aurora-vmapple`, 7.2). The current `qemu-vmapple`
+needs the 7.3 capabilities instead ([Kernel](#kernel)), so once a
+`linux-aurora` that offers both is installed, you've booted into it and
+`omvm doctor` passes there:
 
-Undo the rest only once another `linux-aurora` that carries the patches (a
-stock release that has them, or one you built under a package name other than
-`linux-aurora-vmapple`) is installed, you've booted into it, and `omvm doctor`
-passes there. The [Kernel](#kernel) recipe's kernel *is* `linux-aurora-vmapple`:
-if that's the one you're running, keep it and stop here. Otherwise, from that
-other kernel:
-
+- `omvm kvm-params undo` removes the old `kvm.emulate_nisv_ldst=1
+  kvm.apple_pauth=1` arguments from `/etc/limine-entry-tool.d/omvm-kvm.conf`
+  (the file goes when nothing else is left) and regenerates the Limine entries;
+  `omvm kvm-params` and `omvm doctor` warn while they are still there
 - if `omvm kernel default` changed the boot order, restore its backup and
   regenerate the menu: `sudo cp /etc/default/limine.pre-omvm
   /etc/default/limine && sudo limine-update` (or take `linux-aurora-vmapple, `
   off the front of `BOOT_ORDER` by hand if you've edited the file since)
 - `sudo pacman -R linux-aurora-vmapple`
-- keep the `omvm kvm-params apply` drop-in while any kernel you boot carries the
-  patches (they stay off without it); `omvm kvm-params undo` removes both
-  arguments and regenerates the Limine entries
 - remove the block marked `omvm` from `/etc/default/update-m1n1` (the original
   is in `/etc/default/update-m1n1.pre-omvm`), then run `sudo update-m1n1`
 
 ## Troubleshooting
 
 - `omvm doctor` shows what's missing.
-- **Guest stops early in boot** with `failed to service VMApple PAC HVC`, or
-  QEMU fails `KVM_SET_ONE_REG` with ENOENT: Apple PAuth isn't on in the
-  running kernel. `omvm kvm-params` says whether the patch is missing (boot a
-  kernel built as in [Kernel](#kernel)), the switch is off (`omvm kvm-params
-  apply`, then reboot) or the kernel refused it (`sudo dmesg | grep -i pauth`).
+- **QEMU stops at start** naming `KVM_CAP_ARM_NISV_LDST` or
+  `KVM_CAP_ARM_APPLE_PAUTH`: the running kernel doesn't offer it. `omvm
+  kvm-params` shows both; boot a kernel as in [Kernel](#kernel). Apple PAuth
+  also needs an M1 or M2 host with KVM in VHE mode, not nested.
 - **macOS restore fails with "restore image does not exist":** the IPSW is a
   symlink. Copy it instead.
 - **Logs** for each run are in `<data>/upstream/artifacts/runs/<name>/logs/`.
