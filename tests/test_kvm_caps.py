@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The macOS-guest KVM capabilities (KVM_CAP_ARM_NISV_LDST 252,
-KVM_CAP_ARM_APPLE_PAUTH 253): share/kvm-caps.py's probe, `omvm kvm-params`
+"""The macOS-guest KVM capabilities (KVM_CAP_ARM_NISV_LDST 0x1000,
+KVM_CAP_ARM_APPLE_PAUTH 0x1001): share/kvm-caps.py's probe, `omvm kvm-params`
 (status, and the cleanup of an old omvm's kvm.* Limine drop-in), the doctor's
 checks and the start gate. Offline: the probe's answer and the Limine drop-in
 are files in the test directory (tests/omvm_harness.py)."""
@@ -41,20 +41,27 @@ class ProbeTests(unittest.TestCase):
         return caps, calls
 
     def test_asks_check_extension_for_both_numbers(self):
-        caps, calls = self.probe({252: 1, 253: 1})
+        caps, calls = self.probe({0x1000: 1, 0x1001: 1})
         self.assertEqual(caps, {"nisv_ldst": True, "apple_pauth": True})
-        self.assertEqual(calls, [(7, 0xAE03, 252), (7, 0xAE03, 253)])
+        self.assertEqual(calls, [(7, 0xAE03, 0x1000), (7, 0xAE03, 0x1001)])
 
     def test_zero_is_not_offered(self):
-        caps, _ = self.probe({252: 1, 253: 0})
+        caps, _ = self.probe({0x1000: 1, 0x1001: 0})
         self.assertEqual(caps, {"nisv_ldst": True, "apple_pauth": False})
 
     def test_output_and_exit_codes(self):
         out = io.StringIO()
         with mock.patch.object(CAPS, "probe", return_value={"nisv_ldst": True, "apple_pauth": False}), \
+                mock.patch.object(CAPS, "chip", return_value=("M3", False)), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(CAPS.main(["kvm-caps.py"]), 0)
-        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 0\n")
+        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 0\nchip M3\nchip_pauth 0\n")
+        out = io.StringIO()
+        with mock.patch.object(CAPS, "probe", return_value={"nisv_ldst": True, "apple_pauth": True}), \
+                mock.patch.object(CAPS, "chip", return_value=("unknown", None)), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(CAPS.main(["kvm-caps.py"]), 0)
+        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 1\nchip unknown\nchip_pauth unknown\n")
         err = io.StringIO()
         with mock.patch.object(CAPS, "probe", side_effect=PermissionError(13, "Permission denied")), \
                 contextlib.redirect_stderr(err):
@@ -62,6 +69,54 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("Permission denied", err.getvalue())
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(CAPS.main(["kvm-caps.py", "a", "b"]), 2)
+
+
+class ChipTests(unittest.TestCase):
+    def chip(self, midrs=(), cpuinfo=None, compatible=None):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for n, midr in enumerate(midrs):
+                f = root / f"cpu{n}" / "regs" / "identification" / "midr_el1"
+                f.parent.mkdir(parents=True)
+                f.write_text(f"0x{midr:016x}\n")
+            info = root / "cpuinfo"
+            if cpuinfo is not None:
+                info.write_text(cpuinfo)
+            dt = root / "compatible"
+            if compatible is not None:
+                dt.write_bytes(b"\0".join(c.encode() for c in compatible) + b"\0")
+            with mock.patch.object(CAPS, "MIDR_GLOB", str(root / "cpu[0-9]*" / "regs" / "identification" / "midr_el1")), \
+                    mock.patch.object(CAPS, "CPUINFO", str(info)), \
+                    mock.patch.object(CAPS, "COMPATIBLE", (str(dt),)):
+                return CAPS.chip()
+
+    @staticmethod
+    def midr(part, implementer=0x61):
+        return (implementer << 24) | (0xF << 16) | (part << 4) | 1
+
+    def test_m1_max_cores_get_pauth(self):
+        self.assertEqual(self.chip([self.midr(0x028), self.midr(0x029)], compatible=["apple,j314c", "apple,t6001", "apple,arm-platform"]),
+                         ("M1 Max", True))
+        self.assertEqual(self.chip([self.midr(0x032), self.midr(0x033)]), ("M2", True))
+
+    def test_m3_and_m4_cores_do_not(self):
+        self.assertEqual(self.chip([self.midr(0x048), self.midr(0x049)], compatible=["apple,j504", "apple,t8122"]),
+                         ("M3", False))
+        self.assertEqual(self.chip([self.midr(0x052)], compatible=["apple,t6041"]), ("M4 Max", False))
+        self.assertEqual(self.chip([self.midr(0x052)]), ("unknown", False))
+        self.assertEqual(self.chip([self.midr(0x022), self.midr(0xd0b, implementer=0x41)]), ("unknown", False))
+
+    def test_cpuinfo_when_sysfs_has_no_midr(self):
+        info = ("processor\t: 0\nCPU implementer\t: 0x61\nCPU part\t: 0x038\n\n"
+                "processor\t: 1\nCPU implementer\t: 0x61\nCPU part\t: 0x039\n")
+        self.assertEqual(self.chip(cpuinfo=info), ("M2 Max", True))
+        info = "processor\t: 0\nCPU implementer\t: 0x61\nCPU part\t: 0x049\n"
+        self.assertEqual(self.chip(cpuinfo=info, compatible=["apple,t8122"]), ("M3", False))
+
+    def test_device_tree_alone_and_nothing(self):
+        self.assertEqual(self.chip(compatible=["apple,j493", "apple,t8112"]), ("M2", True))
+        self.assertEqual(self.chip(compatible=["apple,t8132"]), ("M4", False))
+        self.assertEqual(self.chip(), ("unknown", None))
 
 
 class KvmParamsCommandTests(unittest.TestCase):
@@ -83,8 +138,8 @@ class KvmParamsCommandTests(unittest.TestCase):
     def test_status_with_both_offered_needs_no_switches(self):
         r = self.h.run("kvm-params")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("KVM_CAP_ARM_NISV_LDST (252): offered", r.stdout)
-        self.assertIn("KVM_CAP_ARM_APPLE_PAUTH (253): offered", r.stdout)
+        self.assertIn("KVM_CAP_ARM_NISV_LDST (0x1000): offered", r.stdout)
+        self.assertIn("KVM_CAP_ARM_APPLE_PAUTH (0x1001): offered", r.stdout)
         self.assertIn("no kernel command line switches needed", r.stdout)
         self.assertNotIn("limine-update", self.h.calls())
 
@@ -193,17 +248,32 @@ class DoctorTests(unittest.TestCase):
 
     def test_both_offered(self):
         out = self.doctor()
-        self.assertEqual(self.marker(out, "KVM_CAP_ARM_NISV_LDST (252): offered"), "✓")
-        self.assertEqual(self.marker(out, "KVM_CAP_ARM_APPLE_PAUTH (253): offered"), "✓")
+        self.assertEqual(self.marker(out, "KVM_CAP_ARM_NISV_LDST (0x1000): offered"), "✓")
+        self.assertEqual(self.marker(out, "KVM_CAP_ARM_APPLE_PAUTH (0x1001): offered"), "✓")
         self.assertNotIn("kvm.apple_pauth", out)
 
     def test_a_missing_capability_is_a_failure(self):
         out = self.doctor(nisv_ldst=False)
-        self.assertEqual(self.marker(out, "lacks KVM_CAP_ARM_NISV_LDST (252)"), "✗")
-        self.assertEqual(self.marker(out, "KVM_CAP_ARM_APPLE_PAUTH (253): offered"), "✓")
+        self.assertEqual(self.marker(out, "lacks KVM_CAP_ARM_NISV_LDST (0x1000)"), "✗")
+        self.assertEqual(self.marker(out, "KVM_CAP_ARM_APPLE_PAUTH (0x1001): offered"), "✓")
         out = self.doctor(apple_pauth=False)
-        self.assertEqual(self.marker(out, "does not offer KVM_CAP_ARM_APPLE_PAUTH (253)"), "✗")
+        self.assertEqual(self.marker(out, "does not offer KVM_CAP_ARM_APPLE_PAUTH (0x1001)"), "✗")
         self.assertIn("M1/M2 only, KVM in VHE mode", out)
+
+    def test_pauth_missing_on_an_m3_names_the_chip(self):
+        out = self.doctor(apple_pauth=False, chip="M3", chip_pauth="0")
+        self.assertEqual(self.marker(out, "this Mac's chip (M3) doesn't give VMs Apple's pointer-authentication "
+                                          "registers; macOS VMs need an M1 or M2 Mac"), "✗")
+        self.assertNotIn("does not offer KVM_CAP_ARM_APPLE_PAUTH", out)
+        self.assertEqual(self.marker(out, "KVM_CAP_ARM_NISV_LDST (0x1000): offered"), "✓")
+        out = self.doctor(apple_pauth=False, chip="unknown", chip_pauth="0")
+        self.assertEqual(self.marker(out, "this Mac's chip doesn't give VMs"), "✗")
+
+    def test_pauth_missing_on_an_m1_blames_the_kernel(self):
+        out = self.doctor(apple_pauth=False, chip="M1 Max", chip_pauth="1")
+        self.assertEqual(self.marker(out, "lacks macOS-guest KVM support: it does not offer "
+                                          "KVM_CAP_ARM_APPLE_PAUTH (0x1001) on this M1 Max"), "✗")
+        self.assertNotIn("doesn't give VMs", out)
 
     def test_an_old_drop_in_is_a_warning(self):
         out = self.doctor(dropin=OLD_DROPIN)
@@ -223,8 +293,18 @@ class StartGateTests(unittest.TestCase):
         self.h.set_kvm("apple_pauth", False)
         r = self.h.run("start", "macos")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("does not offer KVM_CAP_ARM_APPLE_PAUTH (253)", r.stderr)
+        self.assertIn("does not offer KVM_CAP_ARM_APPLE_PAUTH (0x1001)", r.stderr)
         self.assertEqual(self.h.state("macos"), "shut off")
+        self.assertNotIn("virsh start", self.h.calls())
+
+    def test_start_on_an_m3_names_the_chip_before_the_kernel(self):
+        for name, value in (("nisv_ldst", False), ("apple_pauth", False), ("chip", "M4 Pro"), ("chip_pauth", "0")):
+            self.h.set_kvm(name, value)
+        r = self.h.run("start", "macos")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("this Mac's chip (M4 Pro) doesn't give VMs Apple's pointer-authentication registers; "
+                      "macOS VMs need an M1 or M2 Mac", r.stderr)
+        self.assertNotIn("lacks KVM_CAP_ARM_NISV_LDST", r.stderr)
         self.assertNotIn("virsh start", self.h.calls())
 
     def test_virt_restart_checks_before_the_shutdown(self):
@@ -232,7 +312,7 @@ class StartGateTests(unittest.TestCase):
         self.h.set_kvm("nisv_ldst", False)
         r = self.h.run("restart", "macos")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252)", r.stderr)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000)", r.stderr)
         self.assertEqual(self.h.state("macos"), "running")
 
     def test_tier_checks_before_the_shutdown(self):
@@ -252,7 +332,7 @@ class StartGateTests(unittest.TestCase):
         self.h.set_kvm("nisv_ldst", False)
         r = self.h.run("tier", "macos", "basic", OMVM_FAIRPLAY="0")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252)", r.stderr)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000)", r.stderr)
         self.assertEqual(self.h.state("macos"), "running")
         self.assertNotIn("virsh shutdown", self.h.calls())
         self.assertIn("identity=on", self.h.domain_path("macos").read_text())
@@ -266,12 +346,12 @@ class StartGateTests(unittest.TestCase):
         self.h.set_kvm("nisv_ldst", False)
         r = self.h.run("gui", "macos")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252)", r.stderr)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000)", r.stderr)
         self.assertNotIn("vm-run.sh", self.h.calls())
         (self.h.images / (hz.BUNDLE.rsplit("-v", 1)[0] + "-restore")).mkdir(parents=True)
         r = self.h.run("setup", OMVM_GUEST_USER="testuser")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252)", r.stderr)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000)", r.stderr)
         self.h.set_kvm("nisv_ldst", True)
         r = self.h.run("gui", "macos")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -297,10 +377,10 @@ class StartGateTests(unittest.TestCase):
         self.h.set_kvm("apple_pauth", False)
         r = self.h.run("run", "--", "true")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252)", r.stderr)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000)", r.stderr)
         r = self.h.run("start", "scratch", hz.BUNDLE)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252)", r.stderr)
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000)", r.stderr)
         self.assertNotIn("vm-job.sh", self.h.calls())
         self.assertNotIn("vm-run.sh", self.h.calls())
 

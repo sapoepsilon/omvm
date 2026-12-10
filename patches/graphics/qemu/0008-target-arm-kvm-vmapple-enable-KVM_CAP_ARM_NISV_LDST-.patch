@@ -1,6 +1,6 @@
-From 0b16fc4aeb2f6375cf8e4231bce5d046bccc32ee Mon Sep 17 00:00:00 2001
+From 5840c4a91ebe006e3a5745e0a63d8b5036e069ca Mon Sep 17 00:00:00 2001
 From: Izzy Mansurov <47342870+sapoepsilon@users.noreply.github.com>
-Date: Thu, 10 Dec 2026 14:30:35 -0700
+Date: Thu, 10 Dec 2026 16:50:29 -0700
 Subject: [PATCH] target/arm/kvm-vmapple: enable KVM_CAP_ARM_NISV_LDST and
  KVM_CAP_ARM_APPLE_PAUTH
 
@@ -13,14 +13,15 @@ macOS guests cannot boot without either: they stop at the first MMIO
 access with base-register writeback, or cannot set their
 pointer-authentication keys (APCTL_EL12 and the kernel key registers
 only exist on a VM with KVM_CAP_ARM_APPLE_PAUTH). A host that lacks one
-is reported by name and KVM initialisation fails. Other machines are
-unaffected.
+is reported by name and KVM initialisation fails; the kernel offers
+KVM_CAP_ARM_APPLE_PAUTH only on M1 and M2 cores, so the error points
+there. Other machines are unaffected.
 ---
- target/arm/kvm-vmapple.c | 40 ++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 40 insertions(+)
+ target/arm/kvm-vmapple.c | 42 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
 
 diff --git a/target/arm/kvm-vmapple.c b/target/arm/kvm-vmapple.c
-index 3c042761d2..d5e00b68cb 100644
+index 3c042761d2..b5628ad88f 100644
 --- a/target/arm/kvm-vmapple.c
 +++ b/target/arm/kvm-vmapple.c
 @@ -32,6 +32,13 @@
@@ -28,16 +29,16 @@ index 3c042761d2..d5e00b68cb 100644
  #include "kvm_arm.h"
  
 +#ifndef KVM_CAP_ARM_NISV_LDST
-+#define KVM_CAP_ARM_NISV_LDST 252
++#define KVM_CAP_ARM_NISV_LDST 0x1000
 +#endif
 +#ifndef KVM_CAP_ARM_APPLE_PAUTH
-+#define KVM_CAP_ARM_APPLE_PAUTH 253
++#define KVM_CAP_ARM_APPLE_PAUTH 0x1001
 +#endif
 +
  #define VMAPPLE_HVC_FIRST 0xc1000000u
  #define VMAPPLE_HVC_COUNT 0x100u
  
-@@ -182,6 +189,26 @@ static int vmapple_pac_call(CPUState *cs, unsigned fn)
+@@ -182,6 +189,28 @@ static int vmapple_pac_call(CPUState *cs, unsigned fn)
      }
  }
  
@@ -47,14 +48,16 @@ index 3c042761d2..d5e00b68cb 100644
 +    int ret;
 +
 +    if (kvm_vm_check_extension(s, nr) <= 0) {
-+        error_report("vmapple: the host kernel lacks KVM capability %s (%u), "
-+                     "which macOS guests need: %s. Use a linux-aurora "
-+                     "with the macOS-guest KVM support", name, nr, why);
++        error_report("vmapple: the host kernel lacks KVM capability %s "
++                     "(0x%x), which macOS guests need: %s. Use a "
++                     "linux-aurora with the macOS-guest KVM support on an "
++                     "M1 or M2 Mac; later chips don't give VMs Apple's "
++                     "pointer-authentication registers", name, nr, why);
 +        return -EINVAL;
 +    }
 +    ret = kvm_vm_enable_cap(s, nr, 0);
 +    if (ret < 0) {
-+        error_report("vmapple: cannot enable KVM capability %s (%u): %s",
++        error_report("vmapple: cannot enable KVM capability %s (0x%x): %s",
 +                     name, nr, strerror(-ret));
 +        return ret;
 +    }
@@ -64,7 +67,7 @@ index 3c042761d2..d5e00b68cb 100644
  int kvm_arm_vmapple_init(MachineState *ms, KVMState *s)
  {
      struct kvm_smccc_filter filter = {
-@@ -200,6 +227,19 @@ int kvm_arm_vmapple_init(MachineState *ms, KVMState *s)
+@@ -200,6 +229,19 @@ int kvm_arm_vmapple_init(MachineState *ms, KVMState *s)
          !g_getenv("QEMU_VMAPPLE_KVM_HVC")) {
          return 0;
      }

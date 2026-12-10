@@ -110,11 +110,12 @@ Xcode 27.2
 
 ## Requirements
 
-- An Apple Silicon Mac running **Omarchy M** with a `linux-aurora` 7.3 that
-  offers the two macOS-guest KVM capabilities, `KVM_CAP_ARM_NISV_LDST` (NISV
-  MMIO emulation) and `KVM_CAP_ARM_APPLE_PAUTH` (Apple PAuth under VHE); see
-  [Kernel](#kernel) and [LICENSING.md](LICENSING.md). `omvm doctor` checks the
-  running kernel.
+- An **M1 or M2** Mac (any M1/M2 model, including Pro, Max and Ultra) running
+  **Omarchy M** with a `linux-aurora` 7.3 that offers the two macOS-guest KVM
+  capabilities, `KVM_CAP_ARM_NISV_LDST` (NISV MMIO emulation) and
+  `KVM_CAP_ARM_APPLE_PAUTH` (Apple PAuth under VHE); see [Kernel](#kernel) and
+  [LICENSING.md](LICENSING.md). `omvm doctor` checks the chip and the running
+  kernel.
 - **macOS still installed** on the same Mac, used once. Only real macOS can
   create the VM: Apple personalises the restore for each VM, and the VM boot ROM
   ships inside macOS. Plan on ~100 GB of free space in macOS, though the space
@@ -130,6 +131,11 @@ Xcode 27.2
   bare number of MiB), override it for every command; `omvm doctor` shows the
   size in use (policy in `share/vm-size.py`).
 
+> **M3, M4 and later: not supported yet.** Every macOS guest needs Apple's
+> pointer-authentication registers, and the kernel gives them to VMs only on
+> M1 and M2 cores. M3 is untested; M4 and later lock those registers. On such
+> a Mac `omvm doctor` and every start say so instead of blaming the kernel.
+
 ## Kernel
 
 omvm needs a `linux-aurora` 7.3 with the macOS-guest KVM support: the
@@ -140,11 +146,14 @@ proposed for Omarchy's own `linux-aurora` and not in a stock release yet.
 The kernel offers two per-VM capabilities and QEMU's vmapple machine (the
 packaged `qemu-vmapple`) turns them on for each guest it starts:
 
-- `KVM_CAP_ARM_NISV_LDST` (252): KVM emulates the writeback MMIO loads and
+- `KVM_CAP_ARM_NISV_LDST` (`0x1000`): KVM emulates the writeback MMIO loads and
   stores macOS makes, which trap without an instruction syndrome.
-- `KVM_CAP_ARM_APPLE_PAUTH` (253): KVM switches Apple's pointer-authentication
+- `KVM_CAP_ARM_APPLE_PAUTH` (`0x1001`): KVM switches Apple's pointer-authentication
   registers for the guest. The host has to be an M1 or M2 with KVM in VHE mode
   on bare metal; elsewhere the kernel reports the capability as absent.
+
+Both numbers are placeholders until the KVM maintainers assign real ones; the
+kernel, `qemu-vmapple` and omvm have to agree on them.
 
 Nothing goes on the kernel command line, and other VMs are unaffected. QEMU
 stops with an error naming the missing capability when the kernel lacks one,
@@ -278,7 +287,8 @@ needs the 7.3 capabilities instead ([Kernel](#kernel)), so once a
 - **QEMU stops at start** naming `KVM_CAP_ARM_NISV_LDST` or
   `KVM_CAP_ARM_APPLE_PAUTH`: the running kernel doesn't offer it. `omvm
   kvm-params` shows both; boot a kernel as in [Kernel](#kernel). Apple PAuth
-  also needs an M1 or M2 host with KVM in VHE mode, not nested.
+  also needs an M1 or M2 host with KVM in VHE mode, not nested: on an M3, M4 or
+  later Mac `omvm kvm-params` says the chip, not the kernel, is the problem.
 - **macOS restore fails with "restore image does not exist":** the IPSW is a
   symlink. Copy it instead.
 - **Logs** for each run are in `<data>/upstream/artifacts/runs/<name>/logs/`.

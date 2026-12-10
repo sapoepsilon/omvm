@@ -486,12 +486,13 @@ class OmvmEnv:
 
     def set_kvm(self, name, offered):
         """Whether the running kernel offers capability NAME (nisv_ldst,
-        apple_pauth); None: the capability probe itself fails."""
+        apple_pauth); None: the capability probe itself fails. A string is
+        written as is (chip: "M3", chip_pauth: "0")."""
         if offered is None:
             self.kvm_caps.unlink(missing_ok=True)
             return
-        caps = dict(line.split() for line in self.kvm_caps.read_text().splitlines())
-        caps[name] = "1" if offered else "0"
+        caps = dict(line.split(None, 1) for line in self.kvm_caps.read_text().splitlines())
+        caps[name] = offered if isinstance(offered, str) else "1" if offered else "0"
         self.kvm_caps.write_text("".join(f"{k} {v}\n" for k, v in caps.items()))
 
     def set_cfg(self, text):

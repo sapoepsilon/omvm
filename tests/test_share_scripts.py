@@ -149,7 +149,7 @@ class RunOnMacosKernelHintTests(unittest.TestCase):
         self.assertNotIn("linux-aurora-vmapple", tail)
         self.assertIn("omvm ingest && omvm setup --xcode", tail)
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("`KVM_CAP_ARM_NISV_LDST` (252)", readme)
+        self.assertIn("`KVM_CAP_ARM_NISV_LDST` (`0x1000`)", readme)
 
 
 
@@ -157,8 +157,8 @@ class RunOnMacosKernelHintTests(unittest.TestCase):
 class ReadmeKernelTests(unittest.TestCase):
     def test_docs_match_the_kvm_checks(self):
         readme = (ROOT / "README.md").read_text().replace("\n", " ")
-        self.assertIn("`KVM_CAP_ARM_NISV_LDST` (252)", readme)
-        self.assertIn("`KVM_CAP_ARM_APPLE_PAUTH` (253)", readme)
+        self.assertIn("`KVM_CAP_ARM_NISV_LDST` (`0x1000`)", readme)
+        self.assertIn("`KVM_CAP_ARM_APPLE_PAUTH` (`0x1001`)", readme)
         self.assertIn("Nothing goes on the kernel command line", readme)
         self.assertIn("`omvm kvm-params undo`", readme)
         self.assertNotIn("omvm kvm-params apply", readme)

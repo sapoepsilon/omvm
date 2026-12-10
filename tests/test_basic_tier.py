@@ -726,8 +726,8 @@ class FreshInstallPR3Tests(unittest.TestCase):
             self.assertIn("no guest image yet", r_doc.stdout)
             doc_out = r_doc.stdout + r_doc.stderr
             self.assertTrue(
-                "KVM_CAP_ARM_NISV_LDST (252): offered by the running kernel" in doc_out
-                or "lacks KVM_CAP_ARM_NISV_LDST (252): boot a linux-aurora" in doc_out
+                "KVM_CAP_ARM_NISV_LDST (0x1000): offered by the running kernel" in doc_out
+                or "lacks KVM_CAP_ARM_NISV_LDST (0x1000): boot a linux-aurora" in doc_out
                 or "cannot ask /dev/kvm" in doc_out,
                 doc_out,
             )

@@ -464,8 +464,8 @@ class PrerequisitesProvenanceTest(ProvenanceTestCase):
     def test_kvm_support_is_per_vm_capabilities(self):
         """The README names the per-VM KVM capabilities, not boot parameters."""
         flat = " ".join(self.readme().split())
-        self.assertIn("`KVM_CAP_ARM_NISV_LDST`, 252", flat)
-        self.assertIn("`KVM_CAP_ARM_APPLE_PAUTH`, 253", flat)
+        self.assertIn("`KVM_CAP_ARM_NISV_LDST`, `0x1000`", flat)
+        self.assertIn("`KVM_CAP_ARM_APPLE_PAUTH`, `0x1001`", flat)
         self.assertIn("`feat/kvm-nisv-emulation`", flat)
         self.assertIn("`feat/kvm-apple-pauth`", flat)
         for stale in ("kvm.emulate_nisv_ldst", "kvm.apple_pauth", "kvm-params"):

@@ -183,12 +183,12 @@ class RunStartDoctorTests(unittest.TestCase):
         h.set_kvm("nisv_ldst", False)
         r = h.run("doctor")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (252): boot a linux-aurora with the macOS-guest KVM support; "
+        self.assertIn("lacks KVM_CAP_ARM_NISV_LDST (0x1000): boot a linux-aurora with the macOS-guest KVM support; "
                       "see README \"Kernel\"", r.stdout)
         self.assertNotIn("pacman -Syu", r.stdout)
         h.set_kvm("nisv_ldst", True)
         r = h.run("doctor")
-        self.assertIn("KVM_CAP_ARM_NISV_LDST (252): offered by the running kernel", r.stdout)
+        self.assertIn("KVM_CAP_ARM_NISV_LDST (0x1000): offered by the running kernel", r.stdout)
         self.assertNotIn("lacks KVM_CAP_ARM_NISV_LDST", r.stdout)
         self.assertNotIn("pacman -Syu", r.stdout)
 

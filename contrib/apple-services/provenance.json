@@ -237,7 +237,7 @@
       "name": "Linux SEP and AES integration",
       "base_commit": "13297cb490f2f46f67ad17c74886578ffd456371",
       "license": "GPL-2.0-only; export-attestation.patch files are GPL-2.0-only OR MIT; UAPI SPDX exceptions retained",
-      "limitation": "2026-12-10 kernel 7.3 resync: the 7.3 base carries the SEP stack and the in-tree SIO AES driver and device-tree node, so the SEP prerequisite, the AES snapshot series and the UID1 DT IRQ patch are removed. Only the SEP export patch is included; the out-of-tree UID1 provider binds the in-tree AES node after apple-sio-aes-crypto is unbound. The KVM features (linux-aurora feat/kvm-nisv-emulation, feat/kvm-apple-pauth: per-VM KVM_CAP_ARM_NISV_LDST 252 and KVM_CAP_ARM_APPLE_PAUTH 253) remain a separate build dependency.",
+      "limitation": "2026-12-10 kernel 7.3 resync: the 7.3 base carries the SEP stack and the in-tree SIO AES driver and device-tree node, so the SEP prerequisite, the AES snapshot series and the UID1 DT IRQ patch are removed. Only the SEP export patch is included; the out-of-tree UID1 provider binds the in-tree AES node after apple-sio-aes-crypto is unbound. The KVM features (linux-aurora feat/kvm-nisv-emulation, feat/kvm-apple-pauth: per-VM KVM_CAP_ARM_NISV_LDST 0x1000 and KVM_CAP_ARM_APPLE_PAUTH 0x1001) remain a separate build dependency.",
       "repository": "https://github.com/omacom/linux-aurora.git",
       "base_branch": "integration/aurora-7.3"
     }

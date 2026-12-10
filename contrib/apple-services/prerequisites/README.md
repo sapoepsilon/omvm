@@ -50,7 +50,7 @@ before any deployment.
 These are the identity source prerequisites only. macOS guests also need the
 two KVM features from the linux-aurora branches `feat/kvm-nisv-emulation` and
 `feat/kvm-apple-pauth`, which are per-VM capabilities
-(`KVM_CAP_ARM_NISV_LDST`, 252, and `KVM_CAP_ARM_APPLE_PAUTH`, 253) that QEMU's
+(`KVM_CAP_ARM_NISV_LDST`, `0x1000`, and `KVM_CAP_ARM_APPLE_PAUTH`, `0x1001`) that QEMU's
 `vmapple` machine enables; they are not in the 7.3 base. omvm builds no
 kernel; see the repository [README "Kernel"](../../../README.md#kernel) and
 [licensing notes](../../../LICENSING.md).
