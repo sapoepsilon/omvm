@@ -578,9 +578,12 @@ def theme():
     return None, {}, None
 
 
-def mono_font():
-    rc, out, _ = run_sync(["fc-match", "monospace", "-f", "%{family}"], timeout=5)
-    return out.split(",")[0].strip() if rc == 0 and out.strip() else "monospace"
+def mono_font(run_fn=None):
+    """fc-match's monospace family; "monospace" on failure or a name unsafe inside CSS quotes."""
+    runner = run_fn if run_fn is not None else run_sync
+    rc, out, _ = runner(["fc-match", "monospace", "-f", "%{family}"], 5)
+    fam = out.split(",")[0].strip() if rc == 0 and out else ""
+    return fam if fam and len(fam) <= 128 and not re.search(r'["\\{};\n\r]', fam) else "monospace"
 
 
 def hypr_rounding(run_fn=None):
@@ -1694,6 +1697,7 @@ def main_gui():
             super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
             self.css = None
             self.err_color = None
+            self._font, self._rounding = "monospace", 0  # until the first async lookup lands
 
         def do_startup(self):
             Adw.Application.do_startup(self)
@@ -1711,14 +1715,38 @@ def main_gui():
                                                              False)[2])
 
         def apply_theme(self):
+            """Apply the current theme now from local files only; the fc-match / hyprctl lookups
+            (up to seconds against a slow compositor) run off the UI thread and re-render when
+            they land. Until then the last known font/rounding are kept (defaults on startup)."""
             name, colors, tdir = theme()
             pal = resolve_palette(colors, theme_dir=tdir)
             sm = Adw.StyleManager.get_default()
             mode = pal.get("mode")
             sm.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT if mode == "light" else
                                 Adw.ColorScheme.FORCE_DARK if mode == "dark" else Adw.ColorScheme.PREFER_DARK)
+            self._theme = (pal, tdir)
+            self._theme_gen = getattr(self, "_theme_gen", 0) + 1
+            gen = self._theme_gen
+            self._load_css()
+
+            def work():
+                font, rounding = mono_font(), hypr_rounding()
+                GLib.idle_add(finish, font, rounding)
+
+            def finish(font, rounding):
+                if gen != self._theme_gen:  # a newer apply_theme() owns the CSS now
+                    return False
+                if (font, rounding) != (self._font, self._rounding):
+                    self._font, self._rounding = font, rounding
+                    self._load_css()
+                return False
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _load_css(self):
+            pal, tdir = self._theme
             prov = Gtk.CssProvider()
-            prov.load_from_string(theme_css(pal, mono_font(), theme_dir=tdir))
+            prov.load_from_string(theme_css(pal, self._font, rounding=self._rounding, theme_dir=tdir))
             disp = Gdk.Display.get_default()
             if self.css:
                 Gtk.StyleContext.remove_provider_for_display(disp, self.css)
