@@ -81,9 +81,9 @@ cache, AES m1n1 image, that QEMU) come from another Linux install on the same
 Mac: `omarchy-macos-vm apple-services import old-root|SRC`, then
 `omarchy-macos-vm apple-services enable` per VM (omarchy-mac-pkgs
 `omarchy-macos-vm/README.md`). They cannot ship in a package. A later
-`linux-aurora` or omvm update needs no other install: omvm's pacman hook copies
-the new helpers over the installed ones and re-pins the UID1 module to the one
-the kernel package now owns (`sudo /usr/lib/omvm/share/install-apple-helpers.py
+`linux-aurora`, `omvm-uid1-provider` or omvm update needs no other install:
+omvm's pacman hook copies the new helpers over the installed ones and re-pins
+the UID1 module to the one the `omvm-uid1-provider` package now installs (`sudo /usr/lib/omvm/share/install-apple-helpers.py
 --refresh` by hand; [helper guide](apple-helpers.md#kernel-and-omvm-updates)).
 
 A **factory-model restore** (the restore image's own `VZMacHardwareModel`,

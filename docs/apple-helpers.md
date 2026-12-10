@@ -118,7 +118,7 @@ vermagic check then binds the module to). The manifest is therefore the trust
 anchor for the module: a new provider build still needs a new review before its
 hash goes into the manifest; do not update a manifest merely to silence a
 mismatch. The packaged module a kernel update replaces is re-pinned only through
-`repin` (below), which trusts pacman's record of the installed kernel package.
+`repin` (below), which trusts pacman's record of the installed packages.
 
 `share/apple-helpers.py` no longer carries a hardcoded kernel release or
 module SHA-256 (they were one machine's values). Trust for this root helper,
@@ -132,9 +132,16 @@ kernel.
 
 ## Kernel and omvm updates
 
-The unified `linux-aurora` package ships the module at
-`/usr/lib/omvm-apple-services/omvm-uid1-provider.ko`, and every kernel update
-rebuilds it, so its digest always changes. The one exception to "a new build
+The `omvm-uid1-provider` package ships the module at
+`/usr/lib/omvm-apple-services/omvm-uid1-provider.ko`. Its recipe is
+`packaging/omvm-uid1-provider/PKGBUILD`: it builds
+`contrib/apple-services/patches/standalone-fairplay/uid1-provider/` out of tree
+against `linux-aurora-headers` (`/usr/lib/modules/RELEASE/build`, LLVM) and
+depends on the exact `linux-aurora` version it was built for, so every kernel
+update brings a rebuilt module and its digest always changes. Only Apple
+Services need it: omarchy-mac-pkgs' `apple-services import` and `enable`
+install it, and the basic tier never does. Older `linux-aurora` packages
+shipped the module themselves; `repin` accepts either owner. The one exception to "a new build
 needs a new manifest" is that packaged module: `apple-helpers.py repin`
 re-pins the manifest's `provider.module` and `provider.kernel` (and the same two
 fields of `/etc/omvm/apple-helpers.template.json`, which omarchy-mac-pkgs'
@@ -142,11 +149,12 @@ fields of `/etc/omvm/apple-helpers.template.json`, which omarchy-mac-pkgs'
 
 - the manifest already pins that packaged path (a module copied in by an older
   import, anywhere else, is never re-pinned: import again);
-- `linux-aurora` is installed and lists the module among its files in pacman's
-  local database (`/var/lib/pacman/local`, root-owned, read with the same
-  `secure_file` checks), and the module's bytes match the `sha256digest`
-  pacman recorded for it in that package's mtree;
-- the kernel release in the module's vermagic is one the same package installs
+- `omvm-uid1-provider` (or, before the split, `linux-aurora`) is installed and
+  lists the module among its files in pacman's local database
+  (`/var/lib/pacman/local`, root-owned, read with the same `secure_file`
+  checks), and the module's bytes match the `sha256digest` pacman recorded for
+  it in that package's mtree;
+- the kernel release in the module's vermagic is one `linux-aurora` installs
   (`usr/lib/modules/RELEASE/vmlinuz` in its file list);
 - the resulting manifest validates.
 

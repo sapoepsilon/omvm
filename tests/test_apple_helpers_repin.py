@@ -218,6 +218,61 @@ class PackagedModuleTests(unittest.TestCase):
         with patched(host), self.assertRaisesRegex(h.Failure, 'is not owned by linux-aurora'):
             h.packaged_module()
 
+    def split(self, host, uid1ver='7.2.11.aurora15.6.1', kver=NEW_KVER, kernel=True):
+        aurora = host.entry()
+        for f in ('desc', 'files', 'mtree'):
+            (aurora / f).unlink()
+        aurora.rmdir()
+        if kernel:
+            host.package('linux-aurora', '7.2.11.aurora15-6', kver, None,
+                         files=['usr/', f'usr/lib/modules/{kver}/', f'usr/lib/modules/{kver}/vmlinuz'])
+        host.package('omvm-uid1-provider', uid1ver, kver, host.ko.read_bytes(),
+                     files=['usr/', 'usr/lib/', 'usr/lib/omvm-apple-services/',
+                            'usr/lib/omvm-apple-services/omvm-uid1-provider.ko'])
+
+    def test_module_from_its_own_package_is_pinned_to_the_kernel_linux_aurora_installs(self):
+        host = Host(self.root)
+        self.split(host)
+        with patched(host):
+            new = h.packaged_module()
+        self.assertEqual(new['kernel'], NEW_KVER)
+        self.assertEqual(new['module'], {'path': str(host.ko), 'sha256': sha(b'uid1-ko-new')})
+        self.assertEqual(new['package'], 'omvm-uid1-provider 7.2.11.aurora15.6.1')
+
+    def test_own_package_module_for_a_kernel_linux_aurora_lacks_is_refused(self):
+        host = Host(self.root)
+        self.split(host)
+        host.vermagic = '7.2.11-99-1-ARCH SMP preempt mod_unload aarch64\n'
+        with patched(host), self.assertRaisesRegex(
+                h.Failure, 'from omvm-uid1-provider .* built for kernel 7.2.11-99-1-ARCH, which linux-aurora '
+                           '7.2.11.aurora15-6 does not install'):
+            h.packaged_module()
+
+    def test_own_package_without_linux_aurora_is_refused(self):
+        host = Host(self.root)
+        self.split(host, kernel=False)
+        with patched(host), self.assertRaisesRegex(h.Failure, 'linux-aurora is not installed'):
+            h.packaged_module()
+
+    def test_own_package_bytes_that_differ_are_refused(self):
+        host = Host(self.root)
+        self.split(host)
+        host.ko.write_bytes(b'replaced-after-install')
+        with patched(host), self.assertRaisesRegex(h.Failure, 'differs from what omvm-uid1-provider .* installed'):
+            h.packaged_module()
+
+    def test_neither_package_owning_the_module_is_refused(self):
+        host = Host(self.root)
+        self.split(host)
+        entry = host.entry('omvm-uid1-provider')
+        for f in ('desc', 'files', 'mtree'):
+            (entry / f).unlink()
+        entry.rmdir()
+        with patched(host), self.assertRaisesRegex(
+                h.Failure, 'no package owns the UID1 module .*omvm-uid1-provider is not installed.*'
+                           'is not owned by linux-aurora'):
+            h.packaged_module()
+
     def test_module_for_a_kernel_the_package_does_not_install_is_refused(self):
         host = Host(self.root)
         host.vermagic = '7.2.11-99-1-ARCH SMP preempt mod_unload aarch64\n'
@@ -227,7 +282,7 @@ class PackagedModuleTests(unittest.TestCase):
     def test_missing_package_missing_digest_or_non_file_entry_is_refused(self):
         for label, change, error in (
             ('not installed', lambda host: [p.joinpath(f).unlink() for p in [host.entry()] for f in ('desc',)],
-             'no kernel package owns the UID1 module'),
+             'no package owns the UID1 module'),
             ('no sha256', lambda host: (host.entry() / 'mtree').write_bytes(gzip.compress(
                 gzip.decompress((host.entry() / 'mtree').read_bytes()).replace(b'sha256digest=', b'shaXdigest='))),
              'recorded no SHA256'),
@@ -374,7 +429,7 @@ class RepinTests(unittest.TestCase):
     def test_two_packages_named_linux_aurora_or_no_mtree_line_are_refused(self):
         host = Host(self.root)
         host.package('linux-aurora', '7.2.11.aurora15-7', NEW_KVER, b'uid1-ko-new')
-        with patched(host), self.assertRaisesRegex(h.Failure, 'no kernel package owns the UID1 module'):
+        with patched(host), self.assertRaisesRegex(h.Failure, 'no package owns the UID1 module'):
             h.packaged_module()
         with tempfile.TemporaryDirectory() as d:
             host = Host(Path(d))
@@ -751,6 +806,19 @@ class PackagingTests(unittest.TestCase):
         self.assertRegex(text, r'(?m)^epoch=1$')
         self.assertIn('install -Dm644 packaging/pacman/omvm-apple-helpers.hook '
                       '"$pkgdir/usr/share/libalpm/hooks/omvm-apple-helpers.hook"', text)
+
+    def test_uid1_recipe_builds_the_contrib_module_for_one_exact_linux_aurora(self):
+        text = (ROOT / 'packaging/omvm-uid1-provider/PKGBUILD').read_text()
+        self.assertRegex(text, r'(?m)^pkgname=omvm-uid1-provider$')
+        kernel = re.search(r'(?m)^_kernelpkgver=(\S+)$', text).group(1)
+        self.assertRegex(kernel, r'^[0-9][^-\s]*-[0-9]+$')
+        self.assertIn('depends=("linux-aurora=$_kernelpkgver")', text)
+        self.assertIn('makedepends=("linux-aurora-headers=$_kernelpkgver"', text)
+        self.assertIn('_src=contrib/apple-services/patches/standalone-fairplay/uid1-provider', text)
+        self.assertTrue((ROOT / 'contrib/apple-services/patches/standalone-fairplay/uid1-provider/Makefile').is_file())
+        self.assertIn('make -C "$kbuild" M="$srcdir/omvm/$_src" LLVM=1 modules', text)
+        self.assertIn('"$pkgdir/' + h.PACKAGED_MODULE_IN_PACKAGE + '"', text)
+        self.assertEqual(h.MODULE_PACKAGES[0], 'omvm-uid1-provider')
 
     def test_sep_signer_waits_for_its_device(self):
         text = (SHARE / 'omvm-sep-identity.service').read_text()

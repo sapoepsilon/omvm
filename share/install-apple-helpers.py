@@ -74,7 +74,7 @@ def place(target,source,mode):
 
 
 def refresh():
-    """Idempotent: run by the omvm pacman hook after omvm or the kernel package
+    """Idempotent: run by the omvm pacman hook after omvm or the UID1 module's package
     changes, and by `omarchy-macos-vm apple-services repin`. Only acts where the
     helpers are installed; never starts, stops or restarts a service."""
     helpers.require(os.geteuid()==0,'run installer as root')
@@ -105,7 +105,7 @@ def refresh():
     pinned=module.get('path') if isinstance(module,dict) else None
     if isinstance(pinned,str) and pinned!=str(helpers.PACKAGED_MODULE):
         print(f'UID1 provider pins the imported module {pinned}, which kernel updates do not '
-              'replace: not re-pinned (import the Apple services again to follow the kernel package)')
+              'replace: not re-pinned (import the Apple services again to follow the packaged module)')
     elif cfg is not None:
         try:
             helpers.repin()

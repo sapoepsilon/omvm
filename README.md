@@ -170,8 +170,10 @@ and `omvm kvm-params undo` takes them out (see
 [Upgrading](#upgrading-from-an-omvm-that-built-its-own-kernel)).
 
 The apple-services tier's `uid1-provider` module (`contrib/apple-services`) is
-built against the running kernel, so that kernel's headers (or the package
-that builds the module with it) are needed; the basic tier needs no module.
+built against the running kernel: the `omvm-uid1-provider` package
+(`packaging/omvm-uid1-provider/PKGBUILD`) builds it against
+`linux-aurora-headers` and depends on that exact `linux-aurora`. Only Apple
+Services install it; the basic tier needs no module.
 
 ## Install
 

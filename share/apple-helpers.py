@@ -49,7 +49,8 @@ REVIEWED_DIAGNOSTIC_SHA256 = {
 SEEDS_SHA256 = '1c6a5cc41f941e0788e436148f280dd5a875caf57929811b802aadca9e253c8d'
 PACKAGED_MODULE_IN_PACKAGE = 'usr/lib/omvm-apple-services/omvm-uid1-provider.ko'
 PACKAGED_MODULE = Path('/' + PACKAGED_MODULE_IN_PACKAGE)
-MODULE_PACKAGES = ('linux-aurora',)
+MODULE_PACKAGES = ('omvm-uid1-provider', 'linux-aurora')
+KERNEL_PACKAGE = 'linux-aurora'
 PACMAN_LOCAL = Path('/var/lib/pacman/local')
 TEMPLATE = Path('/etc/omvm/apple-helpers.template.json')
 BACKUPS = Path('/var/lib/omvm/apple-helpers/install-backups')
@@ -166,7 +167,7 @@ def validate_provider(p):
     except Failure as exc:
         if (str(exc) == 'artifact digest mismatch' and isinstance(p['module'], dict)
                 and p['module'].get('path') == str(PACKAGED_MODULE)):
-            raise Failure('UID1 module changed since it was pinned (kernel package update?); '
+            raise Failure('UID1 module changed since it was pinned (kernel or omvm-uid1-provider package update?); '
                           're-pin it to the package-owned module: ' + REPIN_HINT) from None
         raise
     artifact(p['diagnostic'])
@@ -486,10 +487,12 @@ def packaged_module():
     """Verify the package-owned UID1 module and return the pins it calls for:
     {'kernel': release, 'module': {'path', 'sha256'}, 'package': 'name version'}.
 
-    Fails closed unless a MODULE_PACKAGES package is installed, lists both the
-    module and its kernel's usr/lib/modules/RELEASE/vmlinuz among its files,
-    and recorded exactly the module's current bytes in its mtree. RELEASE comes
-    from the module's own vermagic."""
+    Fails closed unless a MODULE_PACKAGES package is installed, lists the
+    module among its files and recorded exactly the module's current bytes in
+    its mtree, and the module's kernel (RELEASE, from its own vermagic) is one
+    that package or KERNEL_PACKAGE installs (usr/lib/modules/RELEASE/vmlinuz).
+    omvm-uid1-provider is the module's own package; linux-aurora shipped it
+    before the split."""
     relative = PACKAGED_MODULE_IN_PACKAGE
     errors = []
     for package in MODULE_PACKAGES:
@@ -499,7 +502,9 @@ def packaged_module():
             errors.append(str(exc))
             continue
         name = f'{package} {version}'
-        require(relative in files, f'{PACKAGED_MODULE} is not owned by {name}')
+        if relative not in files:
+            errors.append(f'{PACKAGED_MODULE} is not owned by {name}')
+            continue
         digest = mtree_sha256(entry, relative)
         require(hashlib.sha256(secure_file(PACKAGED_MODULE)).hexdigest() == digest,
                 f'{PACKAGED_MODULE} differs from what {name} installed; not re-pinned')
@@ -507,15 +512,22 @@ def packaged_module():
         words = vermagic.decode('utf-8', 'replace').split()
         require(bool(words) and bool(KERNEL.fullmatch(words[0])), 'the UID1 module has no usable vermagic')
         release = words[0]
-        require(f'usr/lib/modules/{release}/vmlinuz' in files,
-                f'the UID1 module is built for kernel {release}, which {name} does not install')
+        kernel_image = f'usr/lib/modules/{release}/vmlinuz'
+        if kernel_image not in files:
+            require(package != KERNEL_PACKAGE,
+                    f'the UID1 module is built for kernel {release}, which {name} does not install')
+            kernel_version, _, kernel_files = pacman_entry(KERNEL_PACKAGE)
+            require(kernel_image in kernel_files,
+                    f'the UID1 module from {name} is built for kernel {release}, which '
+                    f'{KERNEL_PACKAGE} {kernel_version} does not install')
         return {'kernel': release, 'module': {'path': str(PACKAGED_MODULE), 'sha256': digest}, 'package': name}
-    raise Failure('no kernel package owns the UID1 module (' + '; '.join(errors) + ')')
+    raise Failure('no package owns the UID1 module (' + '; '.join(errors) + ')')
 
 
 def repin():
-    """After a kernel package update, re-pin the manifest's (and the import
-    template's) UID1 module and kernel to the package-owned module. Nothing else
+    """After a kernel or omvm-uid1-provider package update, re-pin the
+    manifest's (and the import template's) UID1 module and kernel to the
+    package-owned module. Nothing else
     in either file changes, and the new manifest must validate before it
     replaces the old one (kept under BACKUPS). Returns True when a pin changed."""
     require_supported_board()
@@ -562,7 +574,7 @@ def repin():
 
 def provider_pin_stale(cfg):
     """True when the manifest pins the packaged module and that file no longer
-    matches the pin (a kernel package update replaced it)."""
+    matches the pin (a package update replaced it)."""
     provider = cfg.get('provider') if isinstance(cfg, dict) else None
     module = provider.get('module') if isinstance(provider, dict) else None
     if not isinstance(module, dict) or module.get('path') != str(PACKAGED_MODULE):

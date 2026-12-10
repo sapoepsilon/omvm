@@ -1,0 +1,51 @@
+# Maintainer: Izzy Mansurov <47342870+sapoepsilon@users.noreply.github.com>
+pkgname=omvm-uid1-provider
+_kernelpkgver=7.3.0.aurora11-2
+_omvm_commit=6694e162b4f441dc5fcef08bece1da24fb7f273b
+pkgver=${_kernelpkgver/-/.}
+pkgrel=1
+pkgdesc="omvm's out-of-tree UID1 provider module for the Apple Services tier, built for one linux-aurora"
+arch=('aarch64')
+url="https://github.com/sapoepsilon/omvm"
+license=('GPL-2.0-only')
+depends=("linux-aurora=$_kernelpkgver")
+makedepends=("linux-aurora-headers=$_kernelpkgver" 'git' 'kmod' 'pahole' 'clang>=18' 'llvm>=18' 'lld>=18')
+options=('!strip' '!debug')
+source=("omvm::git+$url.git#commit=$_omvm_commit")
+sha256sums=('SKIP')
+
+_src=contrib/apple-services/patches/standalone-fairplay/uid1-provider
+
+_kbuild() {
+  local version
+  version="$(pacman -Qlq linux-aurora-headers | sed -n 's|^\(/usr/lib/modules/[^/]*/build\)/version$|\1|p')"
+  [[ -n $version && $(wc -l <<<"$version") == 1 ]] || {
+    echo 'linux-aurora-headers has no single /usr/lib/modules/*/build tree' >&2; return 1;
+  }
+  printf '%s\n' "$version"
+}
+
+build() {
+  local kbuild
+  kbuild="$(_kbuild)"
+  make -C "$kbuild" M="$srcdir/omvm/$_src" LLVM=1 modules
+}
+
+check() {
+  local kbuild release vermagic
+  kbuild="$(_kbuild)"
+  release="$(<"$kbuild/version")"
+  vermagic="$(modinfo -F vermagic "$srcdir/omvm/$_src/omvm-uid1-provider.ko")"
+  [[ ${vermagic%% *} == "$release" ]] || {
+    echo "omvm-uid1-provider.ko is built for ${vermagic%% *}, not $release" >&2; return 1;
+  }
+  [[ -e /usr/lib/modules/$release/vmlinuz ]] || {
+    echo "linux-aurora $_kernelpkgver does not install kernel $release" >&2; return 1;
+  }
+}
+
+package() {
+  install -Dm644 "$srcdir/omvm/$_src/omvm-uid1-provider.ko" \
+    "$pkgdir/usr/lib/omvm-apple-services/omvm-uid1-provider.ko"
+  install -Dm644 "$srcdir/omvm/$_src/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
