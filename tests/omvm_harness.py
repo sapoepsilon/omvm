@@ -72,6 +72,7 @@ BUNDLE = "tahoe-26.4-25E246-v1"
 
 J314C = b"apple,j314c\0apple,t6001\0apple,arm-platform\0"
 J413 = b"apple,j413\0apple,t8112\0apple,arm-platform\0"
+J504 = b"apple,j504\0apple,t8122\0apple,arm-platform\0"
 DEFAULT_BOARD = J413
 _DEFAULT = object()
 
@@ -487,7 +488,7 @@ class OmvmEnv:
     def set_kvm(self, name, offered):
         """Whether the running kernel offers capability NAME (nisv_ldst,
         apple_pauth); None: the capability probe itself fails. A string is
-        written as is (chip: "M3", chip_pauth: "0")."""
+        written as is (chip: "M3", chip_tested: "0")."""
         if offered is None:
             self.kvm_caps.unlink(missing_ok=True)
             return

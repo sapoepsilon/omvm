@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Which macOS-guest KVM capabilities the running kernel offers, and whether
-this Mac's chip can offer Apple PAuth to VMs at all.
+macOS VMs are tested on this Mac's chip.
 
     kvm-caps.py [DEVICE]   one line per capability: NAME 0|1, then
                            chip NAME (M1, M2 Pro, M3, ... or unknown) and
-                           chip_pauth 0|1|unknown
+                           chip_tested 0|1|unknown
 
 QEMU's vmapple machine enables the capabilities per VM with KVM_ENABLE_CAP;
 this only asks /dev/kvm (KVM_CHECK_EXTENSION), so it needs read access to it.
-Exit 2 when the device cannot be opened or queried. The kernel offers
-KVM_CAP_ARM_APPLE_PAUTH only on M1 and M2 cores (their MIDR parts below).
+Exit 2 when the device cannot be opened or queried. The kernel decides
+KVM_CAP_ARM_APPLE_PAUTH by probing the CPU's Apple PAuth registers, not by
+chip; chip_tested only says whether macOS VMs were tested on this chip (M1
+and M2 cores, their MIDR parts below).
 """
 import fcntl
 import glob
@@ -20,7 +22,7 @@ import sys
 KVM_CHECK_EXTENSION = 0xAE03
 CAPS = (("nisv_ldst", 0x1000), ("apple_pauth", 0x1001))
 APPLE = 0x61
-PAUTH_PARTS = {
+TESTED_PARTS = {
     0x022: "M1", 0x023: "M1", 0x024: "M1 Pro", 0x025: "M1 Pro", 0x028: "M1 Max", 0x029: "M1 Max",
     0x032: "M2", 0x033: "M2", 0x034: "M2 Pro", 0x035: "M2 Pro", 0x038: "M2 Max", 0x039: "M2 Max",
 }
@@ -28,8 +30,10 @@ SOCS = {
     "t8103": ("M1", True), "t6000": ("M1 Pro", True), "t6001": ("M1 Max", True),
     "t6002": ("M1 Ultra", True), "t8112": ("M2", True), "t6020": ("M2 Pro", True),
     "t6021": ("M2 Max", True), "t6022": ("M2 Ultra", True), "t8122": ("M3", False),
-    "t6030": ("M3 Pro", False), "t6031": ("M3 Max", False), "t6034": ("M3 Max", False),
-    "t8132": ("M4", False), "t6040": ("M4 Pro", False), "t6041": ("M4 Max", False),
+    "t6030": ("M3 Pro", False), "t6031": ("M3 Max", False), "t6032": ("M3 Ultra", False),
+    "t6034": ("M3 Max", False), "t8132": ("M4", False), "t6040": ("M4 Pro", False),
+    "t6041": ("M4 Max", False), "t8142": ("M5", False), "t6050": ("M5 Pro", False),
+    "t6051": ("M5 Max", False),
 }
 MIDR_GLOB = "/sys/devices/system/cpu/cpu[0-9]*/regs/identification/midr_el1"
 CPUINFO = "/proc/cpuinfo"
@@ -93,14 +97,14 @@ def chip():
     board = soc()
     cores = midr_cores()
     if cores:
-        pauth = all(i == APPLE and p in PAUTH_PARTS for i, p in cores)
+        tested = all(i == APPLE and p in TESTED_PARTS for i, p in cores)
         if board:
             name = board[0]
-        elif pauth:
-            name = PAUTH_PARTS[max(p for _, p in cores)]
+        elif tested:
+            name = TESTED_PARTS[max(p for _, p in cores)]
         else:
             name = "unknown"
-        return name, pauth
+        return name, tested
     if board:
         return board
     return "unknown", None
@@ -117,9 +121,9 @@ def main(argv):
         return 2
     for name, _number in CAPS:
         print(name, int(caps[name]))
-    name, pauth = chip()
+    name, tested = chip()
     print("chip", name)
-    print("chip_pauth", "unknown" if pauth is None else int(pauth))
+    print("chip_tested", "unknown" if tested is None else int(tested))
     return 0
 
 

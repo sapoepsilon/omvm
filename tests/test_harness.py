@@ -40,9 +40,11 @@ esac
 
 
 class WrapperOverrideTests(unittest.TestCase):
-    def probe(self, board, cmd="__probe_hw", **env_extra):
+    def probe(self, board, cmd="__probe_hw", kvm=(), **env_extra):
         with tempfile.TemporaryDirectory() as td:
             env = hz.OmvmEnv(Path(td), board=board)
+            for name, value in kvm:
+                env.set_kvm(name, value)
             hz.write_executable(env.bin / "omarchy-hw-match-device-tree",
                                 f"#!/usr/bin/env bash\necho matcher >> {hz.q(env.log)}\nexit 0\n")
             wrapper = hz.omvm_wrapper(Path(td), hz.BOARD_OVERRIDE + PROBE)
@@ -68,7 +70,7 @@ class WrapperOverrideTests(unittest.TestCase):
     def test_need_hw_refusal_is_testable(self):
         r, _ = self.probe(b"acme,x86-box\0", "__probe_need_hw", OMVM_UNSUPPORTED_HW=None)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("needs an Apple M1 or M2 Mac", r.stderr)
+        self.assertIn("needs an Apple Silicon Mac running Omarchy, M1 or M2 tested", r.stderr)
         r, _ = self.probe(b"acme,x86-box\0", "__probe_need_hw", OMVM_UNSUPPORTED_HW="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("not an M1/M2 Mac", r.stdout)
@@ -76,6 +78,20 @@ class WrapperOverrideTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("NEED_HW=ok", r.stdout)
         self.assertNotIn("not an M1/M2 Mac", r.stdout + r.stderr)
+
+    def test_need_hw_on_an_untested_chip_follows_the_kernel(self):
+        m3 = (("chip", "M3"), ("chip_tested", "0"))
+        r, _ = self.probe(hz.J504, "__probe_need_hw", kvm=m3, OMVM_UNSUPPORTED_HW=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("NEED_HW=ok", r.stdout)
+        self.assertIn("macOS VMs are untested on this Mac's chip (M3) and will most likely fail; continuing", r.stdout)
+        r, _ = self.probe(hz.J504, "__probe_need_hw", kvm=m3 + (("apple_pauth", False),), OMVM_UNSUPPORTED_HW=None)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("this Mac's chip (M3) doesn't give VMs Apple's pointer-authentication registers", r.stderr)
+        self.assertNotIn("NEED_HW=ok", r.stdout)
+        r, _ = self.probe(hz.J504, "__probe_need_hw", kvm=(("nisv_ldst", None),), OMVM_UNSUPPORTED_HW=None)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot ask /dev/kvm", r.stderr)
 
     def test_overrides_sit_after_the_originals_and_before_dispatch(self):
         with tempfile.TemporaryDirectory() as td:

@@ -32,10 +32,12 @@ guests on Omarchy with omvm, follow this.
    `KVM_CAP_ARM_APPLE_PAUTH` means the running kernel lacks the macOS-guest
    KVM support: it needs a `linux-aurora` 7.3 with the `feat/kvm-nisv-emulation`
    and `feat/kvm-apple-pauth` branches (README "Kernel"), and Apple PAuth also
-   needs an M1/M2 host with KVM in VHE mode. A failure saying this Mac's chip
-   doesn't give VMs Apple's pointer-authentication registers means an M3, M4
-   or later Mac: macOS VMs need an M1 or M2, no kernel fixes it; tell the user
-   and stop. Nothing goes on the kernel command
+   needs KVM in VHE mode. A failure saying this Mac's chip doesn't give VMs
+   Apple's pointer-authentication registers means a Mac other than M1 or M2
+   whose kernel doesn't offer Apple PAuth: macOS VMs need an M1 or M2; tell
+   the user and stop. A warning that macOS VMs are untested on this Mac's chip
+   (M3, say) means the kernel offers both capabilities there: omvm goes on,
+   but tell the user the guest will most likely fail. Nothing goes on the kernel command
    line: QEMU enables both capabilities per VM. Ask the user before building or
    installing a kernel, changing the Limine default or rebooting. A warning
    about old `kvm.*` switches in the Limine drop-in means `omvm kvm-params

@@ -148,10 +148,14 @@ hw_supported() {
     done < "$src"
     return 1
 }
+apple_silicon() { has_compatible apple,arm-platform; }
 need_hw() {
+    local msg
     hw_supported && return 0
     if [ "${OMVM_UNSUPPORTED_HW:-}" = 1 ]; then warn "not an M1/M2 Mac: going ahead (OMVM_UNSUPPORTED_HW=1)"; return 0; fi
-    die "omvm needs an Apple M1 or M2 Mac running Omarchy (macOS guests run under KVM on the vmapple machine)"
+    apple_silicon || die "omvm needs an Apple Silicon Mac running Omarchy, M1 or M2 tested (macOS guests run under KVM on the vmapple machine)"
+    msg="$(kvm_problem apple_pauth)" || die "$msg"
+    kvm_untested_warn
 }
 
 APPLE_SERVICES_SUPPORT_FILE=apple-services-support.json
@@ -366,16 +370,25 @@ kvm_cap_name() {
     apple_pauth) echo "KVM_CAP_ARM_APPLE_PAUTH (0x1001)" ;;
     esac
 }
-kvm_chip_unsupported() { [ "$(kvm_cap chip_pauth unknown)" = 0 ]; }
-kvm_chip_line() {
+kvm_chip_untested() { [ "$(kvm_cap chip_tested unknown)" = 0 ]; }
+kvm_chip_words() {
     local chip; chip="$(kvm_cap chip unknown)"
-    if [ "$chip" = unknown ]; then chip="this Mac's chip"; else chip="this Mac's chip ($chip)"; fi
-    echo "$chip doesn't give VMs Apple's pointer-authentication registers; macOS VMs need an M1 or M2 Mac (see README \"Requirements\")"
+    if [ "$chip" = unknown ]; then echo "this Mac's chip"; else echo "this Mac's chip ($chip)"; fi
+}
+kvm_chip_line() {
+    echo "$(kvm_chip_words) doesn't give VMs Apple's pointer-authentication registers; macOS VMs need an M1 or M2 Mac (see README \"Requirements\")"
+}
+kvm_untested_line() { echo "macOS VMs are untested on $(kvm_chip_words) and will most likely fail${1-}"; }
+KVM_UNTESTED_WARNED=0
+kvm_untested_warn() {
+    [ "$KVM_UNTESTED_WARNED" = 0 ] || return 0
+    KVM_UNTESTED_WARNED=1
+    warn "$(kvm_untested_line "; continuing")"
 }
 kvm_problem() {
     local v; v="$(kvm_cap "$1")"
     [ "$v" = 1 ] && return 0
-    case "$1/$v/$(kvm_cap chip_pauth unknown)" in
+    case "$1/$v/$(kvm_cap chip_tested unknown)" in
     */unreadable/*)
         echo "cannot ask /dev/kvm which macOS-guest capabilities the kernel has (${KVM_CAPS_READ#unreadable }): check access to /dev/kvm" ;;
     nisv_ldst/*)
@@ -385,7 +398,7 @@ kvm_problem() {
     apple_pauth/*/1)
         echo "the running kernel ($(uname -r)) lacks macOS-guest KVM support: it does not offer $(kvm_cap_name apple_pauth) on this $(kvm_cap chip unknown) (or KVM is not in VHE mode, or nested); boot a linux-aurora with the macOS-guest KVM support; see README \"Kernel\"" ;;
     apple_pauth/*)
-        echo "the running kernel ($(uname -r)) does not offer $(kvm_cap_name apple_pauth): it lacks the Apple PAuth KVM support, or this host can't use it (M1/M2 only, KVM in VHE mode, not nested); see README \"Kernel\"" ;;
+        echo "the running kernel ($(uname -r)) does not offer $(kvm_cap_name apple_pauth): it lacks the Apple PAuth KVM support, or this host can't use it (M1/M2 tested, M3 untested; KVM in VHE mode, not nested); see README \"Kernel\"" ;;
     esac
     return 1
 }
@@ -393,10 +406,11 @@ kvm_ok_line() { ok "$(kvm_cap_name "$1"): offered by the running kernel"; }
 need_kvm_caps() {
     local p msg
     kvm_caps_read
-    if [ "$(kvm_cap apple_pauth)" = 0 ] && kvm_chip_unsupported; then die "$(kvm_chip_line)"; fi
+    if [ "$(kvm_cap apple_pauth)" = 0 ] && kvm_chip_untested; then die "$(kvm_chip_line)"; fi
     for p in "${KVM_CAPS[@]}"; do
         msg="$(kvm_problem "$p")" || die "$msg"
     done
+    if kvm_chip_untested; then kvm_untested_warn; fi
 }
 as_root_for() {
     local d; d="$(dirname -- "$1")"; shift
@@ -414,6 +428,7 @@ cmd_kvm_params() {
         for p in "${KVM_CAPS[@]}"; do
             if v="$(kvm_problem "$p")"; then kvm_ok_line "$p"; else bad "$v"; rc=1; fi
         done
+        if [ "$rc" = 0 ] && kvm_chip_untested; then warn "$(kvm_untested_line)"; fi
         ok "no kernel command line switches needed: QEMU's vmapple machine enables both capabilities per VM"
         if legacy_kvm_dropin; then
             warn "$LIMINE_DROPIN still adds the old kvm.emulate_nisv_ldst/kvm.apple_pauth switches, which kernels with the capabilities don't have: omvm kvm-params undo"
@@ -544,7 +559,7 @@ cmd_doctor() {
     if [ "$(uname -m)" = aarch64 ] && hw_supported; then
         ok "supported Apple Silicon: $soc"
     elif [ "$(uname -m)" = aarch64 ] && grep -qs 'apple,arm-platform' /proc/device-tree/compatible; then
-        bad "Apple Silicon ${soc:-?} is not supported (M1 and M2 only)"; fails=1
+        warn "Apple Silicon ${soc:-?}: macOS VMs are tested on M1 and M2; M3 is untested and M4 and later are not expected to work"
     else bad "not an Apple Silicon Mac running Linux"; fails=1; fi
     if pacman -Q linux-aurora >/dev/null 2>&1; then ok "Omarchy kernel: $(pacman -Q linux-aurora)"
     else warn "linux-aurora not installed (non-Omarchy hosts: build the kernel yourself)"; fi
@@ -552,10 +567,12 @@ cmd_doctor() {
     { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } && ok "/dev/kvm accessible" || { bad "no /dev/kvm access"; fails=1; }
     local p msg
     kvm_caps_read
+    local kvm_fails=0
     for p in "${KVM_CAPS[@]}"; do
         if msg="$(kvm_problem "$p")"; then kvm_ok_line "$p"
-        else bad "$msg"; fails=1; fi
+        else bad "$msg"; kvm_fails=1; fails=1; fi
     done
+    if [ "$kvm_fails" = 0 ] && kvm_chip_untested; then warn "$(kvm_untested_line)"; fi
     if legacy_kvm_dropin; then warn "$LIMINE_DROPIN still adds the old kvm.* switches: omvm kvm-params undo"; fi
     local q="$UPSTREAM/build/qemu-fleet/vendor/qemu/build/qemu-system-aarch64"
     if [ -x "$q" ]; then ok "QEMU fork built"

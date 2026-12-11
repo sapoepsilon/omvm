@@ -55,13 +55,13 @@ class ProbeTests(unittest.TestCase):
                 mock.patch.object(CAPS, "chip", return_value=("M3", False)), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(CAPS.main(["kvm-caps.py"]), 0)
-        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 0\nchip M3\nchip_pauth 0\n")
+        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 0\nchip M3\nchip_tested 0\n")
         out = io.StringIO()
         with mock.patch.object(CAPS, "probe", return_value={"nisv_ldst": True, "apple_pauth": True}), \
                 mock.patch.object(CAPS, "chip", return_value=("unknown", None)), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(CAPS.main(["kvm-caps.py"]), 0)
-        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 1\nchip unknown\nchip_pauth unknown\n")
+        self.assertEqual(out.getvalue(), "nisv_ldst 1\napple_pauth 1\nchip unknown\nchip_tested unknown\n")
         err = io.StringIO()
         with mock.patch.object(CAPS, "probe", side_effect=PermissionError(13, "Permission denied")), \
                 contextlib.redirect_stderr(err):
@@ -94,14 +94,16 @@ class ChipTests(unittest.TestCase):
     def midr(part, implementer=0x61):
         return (implementer << 24) | (0xF << 16) | (part << 4) | 1
 
-    def test_m1_max_cores_get_pauth(self):
+    def test_m1_and_m2_cores_are_tested(self):
         self.assertEqual(self.chip([self.midr(0x028), self.midr(0x029)], compatible=["apple,j314c", "apple,t6001", "apple,arm-platform"]),
                          ("M1 Max", True))
         self.assertEqual(self.chip([self.midr(0x032), self.midr(0x033)]), ("M2", True))
 
-    def test_m3_and_m4_cores_do_not(self):
+    def test_m3_and_later_cores_are_not(self):
         self.assertEqual(self.chip([self.midr(0x048), self.midr(0x049)], compatible=["apple,j504", "apple,t8122"]),
                          ("M3", False))
+        for soc, name in (("t6030", "M3 Pro"), ("t6031", "M3 Max"), ("t6032", "M3 Ultra"), ("t6034", "M3 Max")):
+            self.assertEqual(self.chip(compatible=[f"apple,{soc}"]), (name, False))
         self.assertEqual(self.chip([self.midr(0x052)], compatible=["apple,t6041"]), ("M4 Max", False))
         self.assertEqual(self.chip([self.midr(0x052)]), ("unknown", False))
         self.assertEqual(self.chip([self.midr(0x022), self.midr(0xd0b, implementer=0x41)]), ("unknown", False))
@@ -154,6 +156,19 @@ class KvmParamsCommandTests(unittest.TestCase):
         r = self.h.run("kvm-params", "status")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("cannot ask /dev/kvm", r.stdout)
+
+    def test_status_on_an_m3_with_both_offered_warns(self):
+        self.h.set_kvm("chip", "M3 Pro")
+        self.h.set_kvm("chip_tested", "0")
+        r = self.h.run("kvm-params", "status")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("! macOS VMs are untested on this Mac's chip (M3 Pro) and will most likely fail", r.stdout)
+        self.assertNotIn("✗", r.stdout)
+        self.h.set_kvm("apple_pauth", False)
+        r = self.h.run("kvm-params", "status")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("this Mac's chip (M3 Pro) doesn't give VMs", r.stdout)
+        self.assertNotIn("untested", r.stdout)
 
     def test_status_points_at_an_old_drop_in(self):
         self.write_dropin(OLD_DROPIN)
@@ -258,22 +273,31 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(self.marker(out, "KVM_CAP_ARM_APPLE_PAUTH (0x1001): offered"), "✓")
         out = self.doctor(apple_pauth=False)
         self.assertEqual(self.marker(out, "does not offer KVM_CAP_ARM_APPLE_PAUTH (0x1001)"), "✗")
-        self.assertIn("M1/M2 only, KVM in VHE mode", out)
+        self.assertIn("M1/M2 tested, M3 untested; KVM in VHE mode", out)
 
     def test_pauth_missing_on_an_m3_names_the_chip(self):
-        out = self.doctor(apple_pauth=False, chip="M3", chip_pauth="0")
+        out = self.doctor(apple_pauth=False, chip="M3", chip_tested="0")
         self.assertEqual(self.marker(out, "this Mac's chip (M3) doesn't give VMs Apple's pointer-authentication "
                                           "registers; macOS VMs need an M1 or M2 Mac"), "✗")
         self.assertNotIn("does not offer KVM_CAP_ARM_APPLE_PAUTH", out)
         self.assertEqual(self.marker(out, "KVM_CAP_ARM_NISV_LDST (0x1000): offered"), "✓")
-        out = self.doctor(apple_pauth=False, chip="unknown", chip_pauth="0")
+        out = self.doctor(apple_pauth=False, chip="unknown", chip_tested="0")
         self.assertEqual(self.marker(out, "this Mac's chip doesn't give VMs"), "✗")
 
     def test_pauth_missing_on_an_m1_blames_the_kernel(self):
-        out = self.doctor(apple_pauth=False, chip="M1 Max", chip_pauth="1")
+        out = self.doctor(apple_pauth=False, chip="M1 Max", chip_tested="1")
         self.assertEqual(self.marker(out, "lacks macOS-guest KVM support: it does not offer "
                                           "KVM_CAP_ARM_APPLE_PAUTH (0x1001) on this M1 Max"), "✗")
         self.assertNotIn("doesn't give VMs", out)
+
+    def test_both_offered_on_an_m3_is_a_warning(self):
+        out = self.doctor(chip="M3", chip_tested="0")
+        self.assertEqual(self.marker(out, "macOS VMs are untested on this Mac's chip (M3) and will most likely fail"), "!")
+        self.assertEqual(self.marker(out, "KVM_CAP_ARM_APPLE_PAUTH (0x1001): offered"), "✓")
+        self.assertNotIn("doesn't give VMs", out)
+        self.assertNotIn("continuing", out)
+        out = self.doctor(chip="M1 Max", chip_tested="1")
+        self.assertNotIn("untested on this Mac's chip", out)
 
     def test_an_old_drop_in_is_a_warning(self):
         out = self.doctor(dropin=OLD_DROPIN)
@@ -298,13 +322,31 @@ class StartGateTests(unittest.TestCase):
         self.assertNotIn("virsh start", self.h.calls())
 
     def test_start_on_an_m3_names_the_chip_before_the_kernel(self):
-        for name, value in (("nisv_ldst", False), ("apple_pauth", False), ("chip", "M4 Pro"), ("chip_pauth", "0")):
+        for name, value in (("nisv_ldst", False), ("apple_pauth", False), ("chip", "M4 Pro"), ("chip_tested", "0")):
             self.h.set_kvm(name, value)
         r = self.h.run("start", "macos")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("this Mac's chip (M4 Pro) doesn't give VMs Apple's pointer-authentication registers; "
                       "macOS VMs need an M1 or M2 Mac", r.stderr)
         self.assertNotIn("lacks KVM_CAP_ARM_NISV_LDST", r.stderr)
+        self.assertNotIn("virsh start", self.h.calls())
+
+    def test_start_on_an_m3_with_both_offered_warns_and_goes_on(self):
+        self.h.set_kvm("chip", "M3")
+        self.h.set_kvm("chip_tested", "0")
+        r = self.h.run("start", "macos")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("macOS VMs are untested on this Mac's chip (M3) and will most likely fail; continuing", r.stdout)
+        self.assertEqual(self.h.state("macos"), "running")
+
+    def test_start_on_an_m3_without_pauth_names_the_chip(self):
+        for name, value in (("apple_pauth", False), ("chip", "M3"), ("chip_tested", "0")):
+            self.h.set_kvm(name, value)
+        r = self.h.run("start", "macos")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("this Mac's chip (M3) doesn't give VMs Apple's pointer-authentication registers; "
+                      "macOS VMs need an M1 or M2 Mac", r.stderr)
+        self.assertNotIn("untested", r.stdout + r.stderr)
         self.assertNotIn("virsh start", self.h.calls())
 
     def test_virt_restart_checks_before_the_shutdown(self):
