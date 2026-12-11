@@ -159,8 +159,9 @@
       "path": "patches/standalone-fairplay/uid1-provider/omvm-uid1-provider.c",
       "git_mode": "100644",
       "source_sha256": "af0eeb017c990056a84f6dfc6b6fd0fb9fde8e712c70ad029356b2cbe00e479a",
-      "published_sha256": "af0eeb017c990056a84f6dfc6b6fd0fb9fde8e712c70ad029356b2cbe00e479a",
-      "source_bytes_preserved": true
+      "published_sha256": "960f8e84ff737c85a700b69b174442afadaf678f48f2aa061a357587073af397",
+      "source_bytes_preserved": false,
+      "change": "2026-12-10 kernel 7.3 fix: the 7.3 crypto@39b060000 node has no reg-names, so the engine and key-disable banks are matched by name only when reg-names is present and otherwise by index 0 and 1, the order of the apple,aes binding; the exact start and size checks are unchanged."
     },
     {
       "path": "patches/standalone-fairplay/uid1-provider/omvm_uid1_uapi.h",
@@ -246,7 +247,7 @@
     {
       "check": "upstream_overlay_reconstruction",
       "passed": true,
-      "byte_identical_files": 9,
+      "byte_identical_files": 8,
       "documentation_only_variants": [
         "patches/identity-20261110/README.md",
         "patches/identity-20261110/hostcfg-contract.md",
@@ -266,9 +267,10 @@
         "patches/identity-20261110/qemu-aes-command-context.patch",
         "patches/identity-20261110/virtio-qmp-backend-features.patch",
         "patches/identity-20261110/vmapple.c",
-        "patches/standalone-fairplay/ipatool-linux-experiment.patch"
+        "patches/standalone-fairplay/ipatool-linux-experiment.patch",
+        "patches/standalone-fairplay/uid1-provider/omvm-uid1-provider.c"
       ],
-      "variant_categories_note": "The three variant lists are disjoint and together name every added_files entry with source_bytes_preserved false. documentation_only_variants: only prose differs (publication generalization and later documentation updates). integration_context_variants: only patch context differs. post_publication_fix_variants: code, data or patch text changed by the audit rounds of 2026-12-08 (rounds 1-3) and 2026-12-09 (rounds 4-6; the export patch by the 2026-12-09 regeneration from the kernel) and, for the export patch, baseline and README, the 2026-12-10 kernel 7.3 resync); the ipatool patch also carries the generalized README paragraph."
+      "variant_categories_note": "The three variant lists are disjoint and together name every added_files entry with source_bytes_preserved false. documentation_only_variants: only prose differs (publication generalization and later documentation updates). integration_context_variants: only patch context differs. post_publication_fix_variants: code, data or patch text changed by the audit rounds of 2026-12-08 (rounds 1-3) and 2026-12-09 (rounds 4-6; the export patch by the 2026-12-09 regeneration from the kernel) and, for the export patch, baseline and README, the 2026-12-10 kernel 7.3 resync; for omvm-uid1-provider.c, the 2026-12-10 7.3 reg-names fix); the ipatool patch also carries the generalized README paragraph."
     },
     {
       "check": "restored_shell_syntax_and_python_ast",
@@ -306,7 +308,7 @@
     "Darwin relay compilation was not repeated.",
     "2026-12-08: the kernel patches of that date (SEP prerequisites, AES snapshot 0001-0004, UID1 DT; all removed on 2026-12-10) were re-applied to the then-pinned base b798f2b0c767e3d780896cff2f57e19e412bf954 and the changed drivers compiled for arm64 with LLVM=1; the QEMU identity files of that date compiled with -Werror against the reconstructed tree; the ipatool patches built and tested (amd64, arm64 under qemu-user). No guest boot, hardware run or sign-in was repeated. The SEP part of that compile covered a superseded prototype only: the SEP patches regenerated on 2026-12-09 were checked byte for byte against the kernel source commit and not compiled.",
     "2026-12-09: the Round 5 revisions of apple-identity.c and dma-mailbox.c were published without a compile (docs/log.md). The Round 6 revisions now published (apple-identity.c, apple-identity.h, vmapple.c, and dma-mailbox.c and dma-mailbox.h unchanged since Round 5) and cfg-host-identity.patch applied to the tree's cfg.c were compiled on 2026-12-09 with -Werror and with -Wall -Wextra against the reconstructed tree, with the published headers taking precedence over the tree's copies (-iquote). identity_swpka_derive_key was also built against GnuTLS 3.8.3 (refuses, no crash) and 3.8.13 (key equals an independent reimplementation of its scalar and public point). qemu-aes-command-context.patch and apple-fairplay.c were not recompiled. No guest was booted.",
-    "2026-12-10 kernel 7.3 resync: the kernel base moved to linux-aurora integration/aurora-7.3 13297cb490f2f46f67ad17c74886578ffd456371. aes-snapshot/ (0001-0004 and README), uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch and prerequisites/linux-sep-prerequisites.patch were removed as superseded by that base; export-attestation.patch was regenerated as `git diff` from that base to the unpublished a0e14f3750e9cf1c563eb3e16d5d4a75d570dba8 and checked byte for byte against it, and not compiled (prerequisites/provenance.json kernel_rust_compile). omvm-uid1-provider.c, omvm_uid1_uapi.h and the Makefile are unchanged."
+    "2026-12-10 kernel 7.3 resync: the kernel base moved to linux-aurora integration/aurora-7.3 13297cb490f2f46f67ad17c74886578ffd456371. aes-snapshot/ (0001-0004 and README), uid1-provider/0001-arm64-dts-apple-j314c-add-aes-irq.patch and prerequisites/linux-sep-prerequisites.patch were removed as superseded by that base; export-attestation.patch was regenerated as `git diff` from that base to the unpublished a0e14f3750e9cf1c563eb3e16d5d4a75d570dba8 and checked byte for byte against it, and not compiled (prerequisites/provenance.json kernel_rust_compile). omvm_uid1_uapi.h and the Makefile are unchanged; omvm-uid1-provider.c was later changed to map its banks by index when reg-names is absent."
   ],
   "privacy_review": {
     "scope": "All publication overlay files, including documentation embedded in patches.",

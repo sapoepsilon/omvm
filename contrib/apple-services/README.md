@@ -73,7 +73,7 @@ cannot restore the factory model and the script says how to fall back. A
 `MACOSVM_HWMODEL_B64` you pass is decode-checked before the restore and
 cannot be combined with `MACOSVM_FACTORY_HWMODEL=1`.
 
-The reconstructed tree is not the tested source checkpoint. Only 9 of the 24
+The reconstructed tree is not the tested source checkpoint. Only 8 of the 24
 added files still match the checkpoint byte for byte; provenance.json records
 every other one as a variant with a change note. Four documents and a README
 paragraph inside the cumulative ipatool patch were generalized for
@@ -87,7 +87,8 @@ non-locking reply-shape failures, initialization without a dirty marker,
 retryable lock contention and added tests). No guest boot or sign-in has
 exercised these fixes. The 2026-12-10 resync also removed the AES snapshot
 series, the UID1 device-tree IRQ patch and the Linux SEP prerequisite patch,
-which the 7.3 kernel base supersedes. Additional prerequisite deltas are
+which the 7.3 kernel base supersedes, and made the UID1 provider map its
+register banks by index when the 7.3 node has no `reg-names`. Additional prerequisite deltas are
 recorded separately. The source overlay does not
 recreate the omitted operational documents. Historical comments in the source
 snapshots still name research notes outside this overlay; those references are

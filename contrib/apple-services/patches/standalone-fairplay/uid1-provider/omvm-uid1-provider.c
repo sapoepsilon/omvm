@@ -837,7 +837,9 @@ static void __iomem *uid1_map(struct platform_device *pdev, unsigned int index,
 {
 	struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, index);
 
-	if (!r || r != platform_get_resource_byname(pdev, IORESOURCE_MEM, name) ||
+	if (!r ||
+	    (of_property_present(pdev->dev.of_node, "reg-names") &&
+	     r != platform_get_resource_byname(pdev, IORESOURCE_MEM, name)) ||
 	    r->start != start || resource_size(r) != size)
 		return IOMEM_ERR_PTR(-EINVAL);
 	return devm_ioremap_resource(&pdev->dev, r);
