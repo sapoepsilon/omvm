@@ -188,7 +188,8 @@ sequential; fake clients do not establish live latency.
 
 The kernel provider targets the documented T6001/J314c resources. After a
 hardware session it retains the module, power, DMA and IRQ ownership until a
-full platform reset, vetoes system sleep and has no supported ordinary unload
+full platform reset. Only an idle READY session can suspend to idle.
+Deep sleep and hibernation remain blocked. There is no supported unload
 or reset/abort path. Do not generalize it to another board or interpret source
 checks as hardware activation approval. No installation, service activation,
 VM start or hardware operation is part of applying this overlay.

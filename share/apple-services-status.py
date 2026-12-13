@@ -195,7 +195,7 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
         action, button, badge = "disable", "Disable SEP", "Apple Services (SEP)"
         if host_ready and enrolled is True:
             kind = "success"
-            subtitle = "Active · SEP & UID1 ready" + (" · serial ok" if has_serial else "") + " · blocks suspend"
+            subtitle = "Active · SEP & UID1 ready" + (" · serial ok" if has_serial else "") + " · sleep limited"
         else:
             kind = "warning"
             issues = list(missing)
@@ -218,7 +218,7 @@ def status(vm, *, vm_dir, tier, board_compatible, xml, config_dir, apple_qemu,
                         "Imported · needs " + " & ".join(missing_runtime) + " / enroll")
         elif runtime_ready:
             action, button, kind = "enable", "Enable SEP", "muted"
-            subtitle = "Ready to enable · restarts VM & blocks suspend"
+            subtitle = "Ready to enable · restarts VM · sleep limited"
         else:
             action, button, kind = "enable_blocked", "Enable SEP", "warning"
             subtitle = "Enrolled · inactive: " + ", ".join(missing_runtime)

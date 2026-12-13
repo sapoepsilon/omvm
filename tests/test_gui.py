@@ -1083,7 +1083,7 @@ class GuiWindowRegressionTests(unittest.TestCase):
             "button_label": "Enable SEP",
             "badge_text": "Basic",
             "badge_kind": "muted",
-            "subtitle": "Ready to enable · restarts VM & blocks suspend",
+            "subtitle": "Ready to enable · restarts VM · sleep limited",
             "details": "SEP ok · UID1 ok · QEMU ok · Enrolled ok",
         }
 
@@ -1227,7 +1227,7 @@ class GuiWindowRegressionTests(unittest.TestCase):
                     "button_label": "Disable SEP",
                     "badge_text": "Apple Services (SEP)",
                     "badge_kind": "success",
-                    "subtitle": "Active · SEP & UID1 ready · blocks suspend",
+                    "subtitle": "Active · SEP & UID1 ready · sleep limited",
                     "details": "SEP ok · UID1 ok · QEMU ok · Enrolled ok",
                 }
             return {
@@ -1238,7 +1238,7 @@ class GuiWindowRegressionTests(unittest.TestCase):
                 "button_label": "Enable SEP",
                 "badge_text": "Basic",
                 "badge_kind": "muted",
-                "subtitle": "Ready to enable · restarts VM & blocks suspend",
+                "subtitle": "Ready to enable · restarts VM · sleep limited",
                 "details": "SEP ok · UID1 ok · QEMU ok · Enrolled ok",
             }
 

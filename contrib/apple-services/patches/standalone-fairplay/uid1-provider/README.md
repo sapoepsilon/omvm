@@ -85,21 +85,26 @@ permanently poisons the session; its DMA is never freed, unmapped or reported
 as cancelled. Input or capability rejection before submission does not claim
 that a hardware operation occurred.
 
-## Diagnostic lifetime limitation
+## Suspend and ownership
 
-The first explicit hardware session permanently pins the module and retains
-power, DMA storage and the IRQ action **even after success**. It vetoes system
-sleep until a full platform reset. It does not implement reset/abort, ordinary
-post-session unloading or production power management. Supplier/DT removal
-and kexec are excluded from the controlled workflow. Normal driver bind/unbind controls
-are suppressed, but this is not a guarantee against privileged supplier removal.
+The first hardware session pins the module and retains DMA storage and the
+IRQ until platform reset. A READY, idle provider can enter suspend-to-idle.
+The PM notifier excludes new operations across the transition. The device
+checks the FIFO, pending reads and interrupt status before stopping the
+engine. On resume it restores power and runs the hardware CBC known-answer
+tests without changing the initialized software contexts.
+
+An in-flight request, partial initialization or uncertain completion blocks
+sleep. A failed restart or self-test requires a normal reboot. Deep sleep
+and hibernation remain unsupported after activation. Do not force unload,
+reset the device, remove its suppliers or use kexec.
 
 ## Validation and provenance
 
 The userspace patch includes fake-device client tests for syscall errors,
 immutable fields, node identity, buffer ownership and serialized close. Review
 command layout, range bounds, timeout/error/stale-tag rejection, failure
-copyback, retained ownership and sleep veto against the exact kernel build
+copyback, retained ownership and suspend admission against the exact kernel build
 before any hardware operation. Synthetic tests do not establish hardware or
 account-provisioning behavior.
 

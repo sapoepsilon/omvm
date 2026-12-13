@@ -1455,7 +1455,7 @@ def main_gui():
                 self.confirm("Disable Apple Services (SEP)?", body, "Disable SEP",
                              lambda: self.switch_tier("basic"), destructive=True)
             elif act == "enable":
-                body = ("Warning: omvm-uid1-provider blocks laptop suspend/sleep while active.\n\n"
+                body = ("Apple Services can prevent sleep. Deep sleep and hibernation are unavailable after activation.\n\n"
                         + (f"{VM} will be stopped, switched to apple-services tier, and restarted."
                            if running else f"{VM} will be configured for the apple-services tier."))
                 self.confirm("Enable Apple Services (SEP)?", body, "Enable SEP",
@@ -1464,7 +1464,7 @@ def main_gui():
                 cmd = f"OMVM_VM={shlex.quote(VM)} {SEP_TOOL} apple-services enable"
                 self.confirm(
                     "Enroll & Enable Apple Services?",
-                    "Warning: omvm-uid1-provider blocks laptop suspend/sleep once enabled.\n\n"
+                    "Apple Services can prevent sleep. Deep sleep and hibernation are unavailable after activation.\n\n"
                     f"Opens a terminal to run (with sudo):\n{cmd}",
                     "Open Terminal",
                     lambda: self.launch_sep_terminal(

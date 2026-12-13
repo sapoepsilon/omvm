@@ -160,7 +160,7 @@ covers VMs outside `$OMVM_IMAGES`.
 | Two concurrent guests | Two live guests/helpers, third-slot refusal and overlapping uncached Apple Account requests passed | New helper binaries built and installed; simultaneous first-time sign-in, live AES contention, messaging in both guests and two-VM host reboot untested |
 | Keychain / Contact Key Verification | Encrypted-data trust unresolved; work deferred | Not supported by current acceptance claims |
 | First-attempt sign-in | Diagnostic added; cause/remedy and clean flow unproven | Saved-log replay is not a sign-in test |
-| Desktop / suspend | Desktop regression checks still needed; provider vetoes system sleep after activation | Not ready for general desktop deployment |
+| Desktop / suspend | Idle READY provider supports s2idle on J314c. Deep sleep and hibernation remain blocked after activation | Not ready for general desktop deployment |
 
 The runtime result used the reviewed M1 Max/J314c configuration, the pinned
 `7.2.11-15vmapple-1-ARCH` kernel and a macOS 27.3 development guest. Broader board,
@@ -211,7 +211,7 @@ identity signing and FairPlay service execution on Linux.
   Published source contains no captured values, but prototype runtime logs may
   contain private material. See the [prerequisite caveats](../contrib/apple-services/prerequisites/README.md).
 - **Host integration:** the provider retains hardware ownership until a normal
-  platform reset and vetoes sleep. There is no supported hot-unload/reset path.
+  platform reset. Only idle, fully initialized sessions may use s2idle. There is no supported hot-unload/reset path.
   Decide the supported desktop behavior before offering it as an ordinary
   Omarchy package.
 - **Attribution and distribution:** retain [licensing boundaries](../LICENSING.md)

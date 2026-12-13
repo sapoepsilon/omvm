@@ -2,9 +2,6 @@
 /*
  * Controlled T6001 UID1 / fixed DSB-decrypt experiment. NOT a general AES driver.
  * Probe/status do not read/write AES registers or submit operations.
- * After explicit SELFTEST starts a session, retain module/PM/DMA until reset,
- * including on success. No cancellation, reset, stop, or post-session teardown.
- * Supplier removal, DT removal, kexec and system sleep are outside this workflow.
  */
 #include <crypto/hash.h>
 #include <crypto/skcipher.h>
@@ -39,6 +36,7 @@ MODULE_PARM_DESC(j314c_irq_diagnostic,
 	"Explicit J314c-only AIC2 mapping when DT IRQ is absent; retained until reset");
 
 #define AES_CONTROL 0x08
+#define AES_CONTROL_STOP BIT(1)
 #define AES_READY 0x0c
 #define AES_IRQ_STATUS 0x18
 #define AES_IRQ_MASK 0x1c
@@ -293,26 +291,11 @@ static int uid1_capability(struct uid1_provider *a, void __user *arg)
 	return copy_to_user(arg, &capability, sizeof(capability)) ? -EFAULT : 0;
 }
 
-static int uid1_start_session(struct uid1_provider *a)
+static int uid1_start_engine(struct uid1_provider *a)
 {
 	u32 status, fifo, tag;
 	int ret;
 
-	if (a->engine_started)
-		return 0;
-	ret = uid1_alloc_dma(a);
-	if (ret)
-		return ret;
-	if (!try_module_get(THIS_MODULE)) {
-		uid1_free_dma_before_session(a);
-		return -ENODEV;
-	}
-	WRITE_ONCE(a->pinned, true);
-	/* No module_put after this point, even for a failed session. */
-	ret = pm_runtime_resume_and_get(a->dev);
-	if (ret < 0)
-		goto poison;
-	WRITE_ONCE(a->power_held, true);
 	ret = uid1_check_ready(a, false);
 	if (ret)
 		goto poison;
@@ -344,6 +327,32 @@ static int uid1_start_session(struct uid1_provider *a)
 poison:
 	uid1_poison(a, ret);
 	return ret;
+}
+
+static int uid1_start_session(struct uid1_provider *a)
+{
+	int ret;
+
+	if (a->engine_started)
+		return 0;
+	if (a->pinned)
+		return -EIO;
+	ret = uid1_alloc_dma(a);
+	if (ret)
+		return ret;
+	if (!try_module_get(THIS_MODULE)) {
+		uid1_free_dma_before_session(a);
+		return -ENODEV;
+	}
+	WRITE_ONCE(a->pinned, true);
+	/* No module_put after this point, even for a failed session. */
+	ret = pm_runtime_resume_and_get(a->dev);
+	if (ret < 0) {
+		uid1_poison(a, ret);
+		return ret;
+	}
+	WRITE_ONCE(a->power_held, true);
+	return uid1_start_engine(a);
 }
 
 static void uid1_fifo_word(struct uid1_provider *a, u32 word)
@@ -568,13 +577,11 @@ out:
 	return ret;
 }
 
-static int uid1_selftest(struct uid1_provider *a)
+static int uid1_hardware_kat(struct uid1_provider *a)
 {
 	u8 result[16];
 	int ret;
 
-	if (a->state != OMVM_UID1_UNTESTED)
-		return -EALREADY;
 	ret = uid1_hardware_block(a, false, kat_plain, kat_iv, result);
 	if (!ret && crypto_memneq(result, kat_cipher, 16)) {
 		ret = -EBADMSG;
@@ -594,6 +601,16 @@ static int uid1_selftest(struct uid1_provider *a)
 		}
 		memzero_explicit(result, sizeof(result));
 	}
+	return ret;
+}
+
+static int uid1_selftest(struct uid1_provider *a)
+{
+	int ret;
+
+	if (a->state != OMVM_UID1_UNTESTED)
+		return -EALREADY;
+	ret = uid1_hardware_kat(a);
 	if (!ret) {
 		ret = uid1_software_kat(a);
 		if (ret)
@@ -740,8 +757,10 @@ static int uid1_pm_event(struct notifier_block *nb, unsigned long event, void *u
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
-		if (a->busy || a->pinned || a->power_held ||
-		    a->state == OMVM_UID1_POISONED)
+		if (a->busy || a->active || a->state == OMVM_UID1_POISONED ||
+		    ((a->pinned || a->power_held) &&
+		     (event != PM_SUSPEND_PREPARE || a->state != OMVM_UID1_READY ||
+		      !a->pinned || !a->power_held || !a->engine_started)))
 			ret = notifier_from_errno(-EBUSY);
 		else
 			a->pm_transition = true;
@@ -755,6 +774,61 @@ static int uid1_pm_event(struct notifier_block *nb, unsigned long event, void *u
 	spin_unlock_irqrestore(&a->state_lock, flags);
 	return ret;
 }
+
+static int uid1_suspend(struct device *dev)
+{
+	struct uid1_provider *a = dev_get_drvdata(dev);
+	u32 fifo, tag, status;
+	int ret;
+
+	if (!a->pinned)
+		return 0;
+	if (!a->pm_transition || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    a->state != OMVM_UID1_READY || a->busy || a->active || a->irq_enabled ||
+	    !a->engine_started || !a->power_held)
+		return -EBUSY;
+
+	fifo = readl(a->engine + AES_FIFO_STATUS);
+	tag = readl(a->engine + AES_TAG_STATUS);
+	status = readl(a->engine + AES_IRQ_STATUS);
+	if (fifo == U32_MAX || tag == U32_MAX || ((fifo >> 8) & 0xff) ||
+	    (tag & AES_READS_PENDING) || (status & (AES_ERROR_MASK | AES_COMPLETE)))
+		return -EBUSY;
+
+	writel(0, a->engine + AES_IRQ_MASK);
+	writel(AES_CONTROL_STOP, a->engine + AES_CONTROL);
+	status = readl(a->engine + AES_IRQ_STATUS);
+	a->engine_started = false;
+	if (status & (AES_ERROR_MASK | AES_COMPLETE)) {
+		uid1_poison(a, -EIO);
+		return -EIO;
+	}
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		uid1_poison(a, ret);
+	return ret;
+}
+
+static int uid1_resume(struct device *dev)
+{
+	struct uid1_provider *a = dev_get_drvdata(dev);
+	int ret;
+
+	if (!a->pinned || a->engine_started)
+		return 0;
+	if (uid1_poisoned(a))
+		return -EIO;
+	ret = pm_runtime_force_resume(dev);
+	if (!ret)
+		ret = uid1_start_engine(a);
+	if (!ret)
+		ret = uid1_hardware_kat(a);
+	if (ret)
+		uid1_poison(a, ret);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(uid1_pm_ops, uid1_suspend, uid1_resume);
 
 static long uid1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -1043,6 +1117,7 @@ static struct platform_driver uid1_driver = {
 	.driver = {
 		.name = "omvm-uid1-provider",
 		.of_match_table = uid1_match,
+		.pm = pm_sleep_ptr(&uid1_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };

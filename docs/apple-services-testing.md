@@ -42,9 +42,13 @@ separate offline test pass; a non-root success with skips is not full coverage.
       Messages. Record any account-update notice separately from login state.
 - [ ] Exercise the normal Omarchy desktop: terminal, launcher, workspace
       switching, network and audio still work while the guest is running.
-- [ ] Record the known suspend limitation. The activated provider vetoes host
-      sleep; do not count that as a normal suspend pass or try forced suspend,
-      module removal, hardware reset, or kexec as a workaround.
+- [ ] On J314c check s2idle before loading UID1, after binding it, and
+      after Apple Services has initialized it. Verify the kernel success
+      counter advances on each wake with no new failures or boot changes.
+      Check the display, USB input, network, storage, guest SSH and Apple
+      Services after resume. Record the wake source and kernel warnings.
+      A failed or uncertain operation must still block sleep. Never force
+      suspend, remove the module, reset the engine or use kexec.
 
 ## 2. Fresh iMessage exchange
 
